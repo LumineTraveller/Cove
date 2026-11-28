@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MonitorPlay } from '@phosphor-icons/react';
 import { bindScreenVideo, type ScreenVideoSizeListener, type ScreenVideoStatus } from './screenVideoPlayback';
 import { bindFramePresentation } from '../diagnostics/framePresentation';
+import { LOCAL_SCREEN_EXIT_KEY } from '../../../../electron/remote-control-keys';
 import {
   normalizedVideoPoint,
+  RemoteKeyboardSender,
   RemotePointerSender,
   type RemoteControlInput,
 } from '../../remote-control/remoteControl';
@@ -82,9 +84,9 @@ export function RemoteScreenVideo({
   const { videoRef, ready, failed, retry } = useScreenVideo(stream, true, diagnosticsEnabled, onSize);
   const canControl = controlling && ready;
   const inputSender = useMemo(() => new RemotePointerSender(onInput), [onInput]);
+  const keyboardSender = useMemo(() => new RemoteKeyboardSender(input => inputSender.send(input)), [inputSender]);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const rawMouseActive = useRef(false);
-  const pressedKeys = useRef(new Set<string>());
   const pressedButtons = useRef(new Map<'left' | 'right' | 'middle', { x: number; y: number }>());
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
   const point = useCallback((event: { clientX: number; clientY: number }) => {
@@ -127,19 +129,52 @@ export function RemoteScreenVideo({
       inputSender.cancel();
     };
   }, [canControl, inputSender, point, rememberPoint]);
-  const release = useCallback(() => {
+  const releaseButtons = useCallback(() => {
     inputSender.cancel();
-    pressedKeys.current.forEach((code) => inputSender.send({ type: 'key', code, down: false }));
     pressedButtons.current.forEach((mapped, button) =>
       inputSender.send({ type: 'button', button, down: false, ...mapped }),
     );
-    pressedKeys.current.clear();
     pressedButtons.current.clear();
   }, [inputSender]);
+  const releaseFocus = useCallback(() => {
+    window.coveRemoteControl?.setKeyboardCapture?.(false);
+    releaseButtons();
+    keyboardSender.release();
+  }, [releaseButtons, keyboardSender]);
   useEffect(() => {
-    if (!canControl) release();
-    return release;
-  }, [canControl, release]);
+    const surface = surfaceRef.current;
+    if (!canControl || !surface) return;
+    const bridge = window.coveRemoteControl;
+    const focused = () => document.hasFocus() && document.activeElement === surface;
+    const syncFocus = () => { if (focused()) bridge?.setKeyboardCapture?.(true); };
+    const onVisibility = () => { if (document.hidden) releaseFocus(); };
+    const onLocalExit = (event: KeyboardEvent) => {
+      if ((event.code || event.key) === LOCAL_SCREEN_EXIT_KEY && focused()) surface.blur();
+    };
+    const unsubscribe = bridge?.onKeyboardInput?.(input => {
+      if (focused()) keyboardSender.handle(input);
+    });
+    const shortcutUnsubscribe = bridge?.onSystemShortcut?.(shortcut => {
+      if (focused()) keyboardSender.sendSystemShortcut(shortcut);
+    });
+    window.addEventListener('focus', syncFocus);
+    window.addEventListener('blur', releaseFocus);
+    window.addEventListener('keydown', onLocalExit, true);
+    document.addEventListener('visibilitychange', onVisibility);
+    syncFocus();
+    return () => {
+      unsubscribe?.();
+      shortcutUnsubscribe?.();
+      window.removeEventListener('focus', syncFocus);
+      window.removeEventListener('blur', releaseFocus);
+      window.removeEventListener('keydown', onLocalExit, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+      releaseFocus();
+    };
+  }, [canControl, keyboardSender, releaseFocus]);
+  useEffect(() => {
+    if (canControl && document.hasFocus()) surfaceRef.current?.focus({ preventScroll: true });
+  }, [canControl]);
   return (
     <div
       ref={surfaceRef}
@@ -188,8 +223,8 @@ export function RemoteScreenVideo({
         pressedButtons.current.delete(button);
         inputSender.send({ type: 'button', button, down: false, ...releasePoint });
       }}
-      onPointerCancel={release}
-      onLostPointerCapture={release}
+      onPointerCancel={releaseButtons}
+      onLostPointerCapture={releaseButtons}
       onWheel={(event) => {
         if (!canControl) return;
         const p = point(event);
@@ -203,20 +238,17 @@ export function RemoteScreenVideo({
         });
       }}
       onKeyDown={(event) => {
-        if (!canControl || event.repeat) return;
+        if (!canControl || !keyboardSender.handle({ code: event.code, down: true, repeat: event.repeat })) return;
         event.preventDefault();
         event.stopPropagation();
-        pressedKeys.current.add(event.code);
-        inputSender.send({ type: 'key', code: event.code, down: true });
       }}
       onKeyUp={(event) => {
-        if (!canControl) return;
+        if (!canControl || !keyboardSender.handle({ code: event.code, down: false, repeat: false })) return;
         event.preventDefault();
         event.stopPropagation();
-        pressedKeys.current.delete(event.code);
-        inputSender.send({ type: 'key', code: event.code, down: false });
       }}
-      onBlur={release}
+      onFocus={() => { if (canControl) window.coveRemoteControl?.setKeyboardCapture?.(true); }}
+      onBlur={releaseFocus}
       onContextMenu={(event) => canControl && event.preventDefault()}
     >
       <video ref={videoRef} autoPlay muted playsInline />

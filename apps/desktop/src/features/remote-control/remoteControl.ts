@@ -1,3 +1,7 @@
+import {
+  isRemoteKeyCode, LOCAL_SCREEN_EXIT_KEY, REMOTE_SYSTEM_SHORTCUTS, type RemoteKeyboardEvent, type RemoteShortcutEvent,
+} from '../../../electron/remote-control-keys';
+
 export type RemoteControlInput =
   | { type: 'pointer'; x: number; y: number }
   | { type: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
@@ -8,6 +12,62 @@ export type RemoteControlInput =
 // Bound mouse traffic to 125Hz, leaving headroom under the server's 240/s
 // input limit for button, wheel and keyboard edges. No synthetic positions.
 export const REMOTE_POINTER_INTERVAL_MS = 8;
+
+export class RemoteKeyboardSender {
+  private readonly held = new Set<string>();
+  private altTabActive = false;
+
+  constructor(private readonly send: (input: Extract<RemoteControlInput, { type: 'key' }>) => void) {}
+
+  handle({ code, down, repeat }: RemoteKeyboardEvent): boolean {
+    if (code === LOCAL_SCREEN_EXIT_KEY) return false;
+    if (!isRemoteKeyCode(code)) return true;
+    if (this.altTabActive && (code === 'AltLeft' || code === 'AltRight')) return true;
+    if (down) {
+      // Ignore typematic messages for a key already held when the surface got focus.
+      if (!repeat || this.held.has(code)) {
+        this.held.add(code);
+        this.send({ type: 'key', code, down: true });
+      }
+    } else if (this.held.delete(code)) {
+      this.send({ type: 'key', code, down: false });
+    }
+    return true;
+  }
+
+  sendSystemShortcut(shortcut: RemoteShortcutEvent) {
+    if (shortcut === 'AltTabReleased') {
+      if (!this.altTabActive) return;
+      this.altTabActive = false;
+      for (const code of ['AltLeft', 'AltRight']) {
+        if (this.held.delete(code)) this.send({ type: 'key', code, down: false });
+      }
+      return;
+    }
+    const switchWindows = shortcut === 'AltTab' || shortcut === 'AltShiftTab';
+    if (switchWindows) this.altTabActive = true;
+    const keys = REMOTE_SYSTEM_SHORTCUTS[shortcut];
+    const trigger = keys[keys.length - 1];
+    const temporary: string[] = [];
+    for (const modifier of keys.slice(0, -1)) {
+      const left = `${modifier}Left`;
+      if (this.held.has(left) || this.held.has(`${modifier}Right`)) continue;
+      if (switchWindows && modifier === 'Alt') this.held.add(left);
+      else temporary.push(left);
+      this.send({ type: 'key', code: left, down: true });
+    }
+    if (this.held.delete(trigger)) this.send({ type: 'key', code: trigger, down: false });
+    this.send({ type: 'key', code: trigger, down: true });
+    this.send({ type: 'key', code: trigger, down: false });
+    for (const code of temporary.reverse()) this.send({ type: 'key', code, down: false });
+  }
+
+  release() {
+    this.altTabActive = false;
+    for (const code of this.held) this.send({ type: 'key', code, down: false });
+    this.held.clear();
+  }
+}
 
 /** Leading/trailing pointer throttle; every non-pointer is an ordering barrier. */
 export class RemotePointerSender {

@@ -68,7 +68,8 @@ export function ShareStatusBarV2({
           cooldownSeconds={remoteCooldownSeconds} onRemote={onRemote} onStopRemote={onStopRemote}
           pictureInPicture={pictureInPicture} />
         <div className="fullscreen-stack">
-          <button disabled={floating} onClick={appFullscreen ? onAppFull : onFull}>
+          <button disabled={floating} onClick={appFullscreen ? onAppFull : onFull}
+            title={appFullscreen ? '退出全屏（F11）' : undefined}>
             <SquaresFour size={17} />
             {appFullscreen ? '退出全屏' : '全屏'}
           </button>

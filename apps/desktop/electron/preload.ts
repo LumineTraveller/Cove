@@ -4,6 +4,7 @@ import type { UpdateState } from "./updater-core";
 import type { UpdateSettings, UpdateSettingsResult } from "./update-settings-types";
 import type { RemoteControlActivation } from "./remote-control-activation";
 import type { RemoteControlInput } from "./remote-control";
+import type { RemoteKeyboardEvent, RemoteShortcutEvent } from "./remote-control-keys";
 import type { InstallationIntegrityState } from './integrity-state';
 
 let screenActivitySequence = 0;
@@ -493,6 +494,13 @@ contextBridge.exposeInMainWorld("coveWindow", {
   isMaximized: (): Promise<boolean> => ipcRenderer.invoke("cove:window:is-maximized"),
   close: (): Promise<boolean> => ipcRenderer.invoke("cove:window:close"),
   focus: (): Promise<boolean> => ipcRenderer.invoke("cove:window:focus"),
+  setScreenFullscreen: (active: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("cove:window:screen-fullscreen", active),
+  onScreenFullscreen: (listener: (active: boolean) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, active: boolean) => listener(active);
+    ipcRenderer.on("cove:window:screen-fullscreen-changed", handler);
+    return () => ipcRenderer.off("cove:window:screen-fullscreen-changed", handler);
+  },
   onState: (listener: (maximized: boolean) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, maximized: boolean) => listener(maximized);
     ipcRenderer.on("cove:window-state", handler);
@@ -530,6 +538,18 @@ contextBridge.exposeInMainWorld("coveSecurity", {
 
 contextBridge.exposeInMainWorld("coveRemoteControl", {
   supported: process.platform === "win32",
+  setKeyboardCapture: (active: boolean): void =>
+    ipcRenderer.send("cove:remote-control:keyboard-capture", active),
+  onKeyboardInput: (listener: (input: RemoteKeyboardEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, input: RemoteKeyboardEvent) => listener(input);
+    ipcRenderer.on("cove:remote-control:keyboard-input", handler);
+    return () => ipcRenderer.off("cove:remote-control:keyboard-input", handler);
+  },
+  onSystemShortcut: (listener: (shortcut: RemoteShortcutEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, shortcut: RemoteShortcutEvent) => listener(shortcut);
+    ipcRenderer.on("cove:remote-control:system-shortcut", handler);
+    return () => ipcRenderer.off("cove:remote-control:system-shortcut", handler);
+  },
   setActive: (sessionId: string | null): Promise<RemoteControlActivation> =>
     ipcRenderer.invoke("cove:remote-control:set-active", sessionId),
   sendInput: (sessionId: string, input: RemoteControlInput): Promise<boolean> =>

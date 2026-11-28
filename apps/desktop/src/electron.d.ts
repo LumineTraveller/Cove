@@ -1,4 +1,5 @@
 import type { RemoteControlActivation } from '../electron/remote-control-activation';
+import type { RemoteKeyboardEvent, RemoteShortcutEvent } from '../electron/remote-control-keys';
 import type { ApplicationAudioSource } from './features/media/application-audio/applicationAudio';
 import type { RemoteControlInput } from './features/remote-control/remoteControl';
 import type { UpdateState } from './features/updates/update';
@@ -32,6 +33,8 @@ interface CoveWindowApi {
   focus(): Promise<boolean>;
   onState(listener: (maximized: boolean) => void): () => void;
   onResize?(listener: (active: boolean) => void): () => void;
+  setScreenFullscreen?(active: boolean): Promise<boolean>;
+  onScreenFullscreen?(listener: (active: boolean) => void): () => void;
 }
 
 interface CoveClipboardApi {
@@ -73,6 +76,9 @@ interface CoveRemoteControlApi {
   setActive(sessionId: string | null): Promise<RemoteControlActivation>;
   sendInput(sessionId: string, input: RemoteControlInput): Promise<boolean>;
   onEmergencyStop(listener: (reason?: string) => void): () => void;
+  setKeyboardCapture?(active: boolean): void;
+  onKeyboardInput?(listener: (input: RemoteKeyboardEvent) => void): () => void;
+  onSystemShortcut?(listener: (shortcut: RemoteShortcutEvent) => void): () => void;
 }
 
 declare global {

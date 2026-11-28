@@ -82,6 +82,7 @@ export function createScreenEncodingPlan({
   nativeResolution = false,
   rampGuard = false,
   gpuEncoding = false,
+  gameMode = false,
 }: {
   preset: ScreenPreset;
   maxFps: ScreenFps;
@@ -91,6 +92,7 @@ export function createScreenEncodingPlan({
   nativeResolution?: boolean;
   rampGuard?: boolean;
   gpuEncoding?: boolean;
+  gameMode?: boolean;
 }): ScreenEncodingPlan {
   const definition = SCREEN_PRESETS[preset];
   const width = positiveDimension(sourceWidth, definition.width);
@@ -109,10 +111,10 @@ export function createScreenEncodingPlan({
     outputHeight: nativeResolution ? Math.round(height) : evenFloor(height / scaleResolutionDownBy),
     scaleResolutionDownBy,
     fps: profile.fps,
-    contentHint: activity === 'motion' ? 'motion' : 'detail',
+    contentHint: activity === 'motion' && !gameMode ? 'motion' : 'detail',
     degradationPreference: gpuEncoding
       ? 'maintain-framerate-and-resolution'
-      : !nativeResolution && activity === 'motion' && !rampGuard
+      : !nativeResolution && activity === 'motion' && !rampGuard && !gameMode
         ? 'maintain-framerate'
         : 'maintain-resolution',
   };

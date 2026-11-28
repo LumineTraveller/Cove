@@ -15,6 +15,9 @@ export class RemoteInputQueue {
   private inFlight: number | null = null;
   private timeout: ReturnType<typeof setTimeout> | null = null;
   private ready = false;
+  private desktopPaused = false;
+  private readonly heldInputs = new Set<string>();
+  private readonly ignoredInputs = new Set<string>();
   private blocked = false;
   private closed = false;
 
@@ -34,6 +37,19 @@ export class RemoteInputQueue {
 
   enqueue(input: RemoteControlInput): boolean {
     if (this.closed) return false;
+    if (input.type === 'key' || input.type === 'button') {
+      const id = input.type === 'key' ? input.code : input.button;
+      if (!input.down) {
+        this.heldInputs.delete(id);
+        if (this.ignoredInputs.delete(id)) return true;
+      } else if (this.desktopPaused || this.ignoredInputs.has(id)) {
+        this.ignoredInputs.add(id);
+        return true;
+      } else {
+        this.heldInputs.add(id);
+      }
+    }
+    if (this.desktopPaused) return true;
     const last = this.pending[this.pending.length - 1];
     if (input.type === 'pointer' && last?.input.type === 'pointer') {
       last.input = input;
@@ -47,6 +63,18 @@ export class RemoteInputQueue {
     }
     this.pump();
     return !this.closed;
+  }
+
+  setDesktopPaused(paused: boolean) {
+    if (this.closed || this.desktopPaused === paused) return;
+    this.desktopPaused = paused;
+    if (paused) {
+      this.pending = [];
+      for (const id of this.heldInputs) this.ignoredInputs.add(id);
+      this.heldInputs.clear();
+    } else {
+      this.pump();
+    }
   }
 
   acknowledge(sequence: number) {
@@ -65,7 +93,7 @@ export class RemoteInputQueue {
   private readonly onError = () => this.fail('远程输入管道已断开，已停止控制');
 
   private pump() {
-    if (this.closed || !this.ready || this.blocked || this.inFlight !== null) return;
+    if (this.closed || !this.ready || this.desktopPaused || this.blocked || this.inFlight !== null) return;
     let next = this.pending.shift();
     while (next && this.now() - next.at > MAX_INPUT_AGE_MS) {
       if (next.input.type !== 'pointer') {
@@ -105,6 +133,8 @@ export class RemoteInputQueue {
     if (this.closed) return;
     this.closed = true;
     this.pending = [];
+    this.heldInputs.clear();
+    this.ignoredInputs.clear();
     this.inFlight = null;
     this.clearTimeout();
     this.writer.off('drain', this.onDrain);

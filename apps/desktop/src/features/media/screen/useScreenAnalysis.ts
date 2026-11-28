@@ -69,6 +69,7 @@ export function useScreenAnalysis(deps: useScreenAnalysisDependencies) {
         sourceHeight: settings?.height,
         nativeResolution,
         gpuEncoding: producer?.appData?.gpuEncoding === true,
+        gameMode: producer?.appData?.adaptation === 'game',
         rampGuard: Date.now() < deps.screenRampGuardUntil.current,
       });
       plan.contentHint = nativeScreenContentHint(track, plan.contentHint);

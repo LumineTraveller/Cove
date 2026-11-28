@@ -67,13 +67,13 @@ export function ShareViewV2({
     screenContainerRef,
     screenMaximized,
     nativeFullscreen,
+    exitFullscreen,
     toggleFullscreen,
     toggleNativeFullscreen,
   } = useScreenFullscreen(Boolean(rtc.localScreen || rtc.remoteScreen));
   const sharer = sharerName;
   const end = () => {
-    if (nativeFullscreen) void toggleNativeFullscreen();
-    if (screenMaximized) toggleFullscreen();
+    void exitFullscreen().catch(error => console.warn('[screen] 退出全屏失败', error));
     onEnd();
   };
   const volumeTarget = displayedSelf ? 'self' : 'remote';
@@ -91,8 +91,14 @@ export function ShareViewV2({
     }
   };
   return (
-    <div className={`share-view ${screenMaximized ? 'screen-maximized' : ''}`}>
+    <div className={`share-view ${nativeFullscreen ? 'application-fullscreen-view' : screenMaximized ? 'screen-maximized' : ''}`}>
       <div ref={screenContainerRef} className="video-surface">
+        {nativeFullscreen && (
+          <button type="button" className="screen-fullscreen-exit" title="退出全屏（F11）"
+            onClick={() => void exitFullscreen().catch(error => console.warn('[screen] 退出全屏失败', error))}>
+            退出全屏 <kbd>F11</kbd>
+          </button>
+        )}
         <div className="video-content" ref={videoHostRef}>
           {remote ? (
             <RemoteScreenVideo

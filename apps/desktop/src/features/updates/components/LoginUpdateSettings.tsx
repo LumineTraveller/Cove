@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { UpdateCenter } from './UpdateCenter';
-import type { ClientUpgradeRequirement } from '../clientVersion';
+import { CLIENT_VERSION, type ClientUpgradeRequirement } from '../clientVersion';
 import { UPDATE_SETTINGS_OPEN_EVENT } from '../update';
 
 function UpdateSettingsDialog({ onClose, requiredUpgrade, onRetryVersion }: {
@@ -28,9 +28,10 @@ function UpdateSettingsDialog({ onClose, requiredUpgrade, onRetryVersion }: {
   </dialog>;
 }
 
-export function LoginUpdateSettings({ requiredUpgrade, onRetryVersion }: {
+export function LoginUpdateSettings({ requiredUpgrade, onRetryVersion, inBrand = false }: {
   requiredUpgrade?: ClientUpgradeRequirement;
   onRetryVersion?: () => Promise<unknown>;
+  inBrand?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -41,8 +42,12 @@ export function LoginUpdateSettings({ requiredUpgrade, onRetryVersion }: {
   }, []);
   const close = () => { setOpen(false); triggerRef.current?.focus(); };
   return <>
-    <button ref={triggerRef} type="button" className="auth-update-trigger" aria-haspopup="dialog"
-      aria-expanded={open} onClick={() => setOpen(true)}><RefreshCw size={16} />更新设置</button>
+    <button ref={triggerRef} type="button"
+      className={`auth-update-trigger${inBrand ? ' auth-update-trigger-in-brand' : ''}`}
+      aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
+      {inBrand ? <><span className="auth-update-version">v{CLIENT_VERSION}</span><span>检查更新</span></>
+        : <><RefreshCw size={16} />更新设置</>}
+    </button>
     {open && <UpdateSettingsDialog onClose={close} requiredUpgrade={requiredUpgrade} onRetryVersion={onRetryVersion} />}
   </>;
 }

@@ -375,12 +375,12 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
           startupStage = '等待屏幕采集轨道就绪';
           await waitForMediaTrackWarmup(track);
           ensureCurrent();
-          track.contentHint = gameMode ? 'motion' : 'detail';
           const { width, height } = track.getSettings();
           initialPlan = createScreenEncodingPlan({
             preset, maxFps: currentFps, activity: initialActivity,
-            sourceWidth: width, sourceHeight: height, nativeResolution,
+            sourceWidth: width, sourceHeight: height, nativeResolution, gameMode,
           });
+          track.contentHint = initialPlan.contentHint;
         }
         let stream = acquiredStream!;
         let videoTrack = stream.getVideoTracks()[0];
@@ -523,7 +523,10 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
         deps.videoCounterPrev.current = null;
         deps.remoteLossPrev.current = null;
         if (!deps.screenDemandActiveRef.current) producer.pause();
-        deps.armScreenRampGuard(preset, currentFps, nativeResolution);
+        // The ramp timer deliberately restores the motion policy for ordinary
+        // shares. Game mode keeps the sharpness policy even after startup.
+        if (gameMode) deps.clearScreenRampGuard();
+        else deps.armScreenRampGuard(preset, currentFps, nativeResolution);
         deps.applyScreenActivity(preset, currentFps, initialActivity, nativeResolution);
         if (gameMode) deps.stopScreenAnalysis();
         else deps.startScreenAnalysis(stream, preset, currentFps, nativeResolution);
@@ -748,7 +751,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
           const { width, height } = videoTrack.getSettings();
           const plan = createScreenEncodingPlan({
             preset, maxFps: currentFps, activity: gameMode ? 'motion' : 'active',
-            sourceWidth: width, sourceHeight: height, nativeResolution, gpuEncoding,
+            sourceWidth: width, sourceHeight: height, nativeResolution, gpuEncoding, gameMode,
           });
           if (stream !== previousStream) {
             ensureCurrent();
@@ -790,7 +793,8 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
           deps.setScreenNativeResolution(nativeResolution);
           // Replace the previous guard timer too, so its callback cannot restore
           // the old FPS/preset after a quick change during the startup grace period.
-          deps.armScreenRampGuard(preset, currentFps, nativeResolution);
+          if (gameMode) deps.clearScreenRampGuard();
+          else deps.armScreenRampGuard(preset, currentFps, nativeResolution);
           deps.applyScreenActivity(
             preset,
             currentFps,
@@ -845,6 +849,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
     [
       deps.applyScreenActivity,
       deps.armScreenRampGuard,
+      deps.clearScreenRampGuard,
       deps.closeScreenAudio,
       deps.fps,
       deps.inVoice,

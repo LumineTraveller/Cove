@@ -1,16 +1,79 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { RemoteKeyboardSender, type RemoteControlInput } from '../src/features/remote-control/remoteControl';
 
-test('Windows helper starts, acknowledges consumption and stops without consuming later input', { skip: process.platform !== 'win32' }, () => {
-  const build = spawnSync(process.execPath, [fileURLToPath(new URL('../electron/build-remote-input.cjs', import.meta.url))], {
+test('Windows shortcut filter is focus-scoped, repeat-safe, and preserves reserved local input', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-shortcut-test-'));
+  const fixture = path.join(temp, 'shortcut-test.cs');
+  const executable = path.join(temp, 'shortcut-test.exe');
+  t.after(() => {
+    fs.rmSync(fixture, { force: true });
+    fs.rmSync(executable, { force: true });
+    fs.rmdirSync(temp);
+  });
+  fs.writeFileSync(fixture, `
+using System;
+using System.Collections.Generic;
+
+internal static class ShortcutTest {
+    public static int Main() {
+        var filter = new RemoteShortcutFilter();
+        var sent = new List<SystemShortcut>();
+        var expected = new[] {SystemShortcut.AltTab, SystemShortcut.AltTab, SystemShortcut.AltTabReleased,
+            SystemShortcut.WinDesktop, SystemShortcut.WinExplorer, SystemShortcut.TaskManager};
+        Func<SystemShortcut, bool> emit = chord => { sent.Add(chord); return true; };
+        bool mark;
+        Func<uint, bool, bool> key = (vk, up) => {
+            bool handled;
+            return filter.Consume(vk, up, true, emit, out handled);
+        };
+        filter.SeedModifiers(vk => vk == 0xA4);
+        if (filter.Consume(9, false, false, emit, out mark)) return 1;
+        if (filter.Consume(9, false, true, _ => false, out mark)) return 2;
+        if (!key(9, false) || !key(9, false) || !key(9, true)) return 3;
+        if (key(0xA4, true) || key(0xA4, true)) return 4;
+        if (key(0x5B, false) || !filter.Consume(0x44, false, true, emit, out mark) || !mark ||
+            !key(0x44, false) || !key(0x44, true)) return 5;
+        if (key(0x5C, false) || key(0x5B, true) || !key(0x45, false) || !key(0x45, true) ||
+            key(0x4C, false) || key(0x5C, true) || key(0x44, false)) return 6;
+        if (key(0xA2, false) || key(0xA1, false) || !key(0x1B, false) || !key(0x1B, true) ||
+            key(0xA1, true) || key(0xA4, false) || key(0x2E, false) || key(0xA4, true) ||
+            key(0xA2, true) || key(0x7A, false) || key(0x1B, false)) return 7;
+        return String.Join(",", sent) == String.Join(",", expected) ? 0 : 7;
+    }
+}
+`);
+  const compiler = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+  const source = fileURLToPath(new URL('../electron/remote-shortcut-helper.cs', import.meta.url));
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 10_000 } as const;
+  const built = spawnSync(compiler, ['/nologo', '/target:exe', '/platform:x64', '/main:ShortcutTest',
+    `/out:${executable}`, source, fixture], options);
+  assert.equal(built.status, 0, built.error?.message ?? built.stdout + built.stderr);
+  const run = spawnSync(executable, [], options);
+  assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
+});
+
+test('Windows helper starts, acknowledges consumption and stops without consuming later input', { skip: process.platform !== 'win32' }, t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-input-test-'));
+  const executable = path.join(directory, 'remote-input-helper.exe');
+  t.after(() => {
+    fs.rmSync(executable, { force: true });
+    fs.rmSync(path.join(directory, 'remote-shortcut-helper.exe'), { force: true });
+    fs.rmdirSync(directory);
+  });
+  const build = spawnSync(process.execPath, [fileURLToPath(new URL('../electron/build-remote-input.cjs', import.meta.url)), directory], {
     encoding: 'utf8', windowsHide: true, timeout: 10_000,
   });
-  assert.equal(build.status, 0, build.stderr || build.error?.message);
-  const executable = fileURLToPath(new URL('../build/remote-input-helper.exe', import.meta.url));
+  assert.equal(build.status, 0, build.error?.message ?? build.stdout + build.stderr);
   // Unknown input types are intentional no-ops. Never move the user's pointer
   // or inject a key/button while validating the native process protocol.
   for (const [input, expected] of [
@@ -22,12 +85,15 @@ test('Windows helper starts, acknowledges consumption and stops without consumin
       encoding: 'utf8', windowsHide: true, timeout: 3000,
     });
     assert.equal(run.status, 0, run.stderr || run.error?.message);
-    assert.deepEqual(run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line)), expected);
+    const responses = run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    // A headless Windows runner can also report desktop availability.
+    assert.deepEqual(responses.filter(packet =>
+      typeof packet.desktopPaused !== 'boolean' || Object.keys(packet).length !== 1), expected);
   }
 });
 
 test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel, keys and stop release order',
-  { skip: process.platform !== 'win32' }, () => {
+  { skip: process.platform !== 'win32', timeout: 15000 }, async () => {
     const source = fs.readFileSync(fileURLToPath(new URL('../electron/remote-input-helper.cs', import.meta.url)), 'utf8');
     const nativeBoundary = '[DllImport("user32.dll", SetLastError = true)]\n    private static extern uint SendInput(uint count, INPUT[] inputs, int size);';
     const normalized = source.replace(/\r\n/g, '\n');
@@ -38,13 +104,19 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         var input = inputs[0];
         var record = new { injected = new { type = input.type,
             flags = input.type == 0 ? input.U.mi.dwFlags : input.U.ki.dwFlags,
-            x = input.U.mi.dx, y = input.U.mi.dy, key = input.U.ki.wVk } };
+            x = input.U.mi.dx, y = input.U.mi.dy, scan = input.U.ki.wScan, vk = input.U.ki.wVk } };
         Console.WriteLine(new JavaScriptSerializer().Serialize(record));
         return count;
-    }`).replace('        StartMouseActivityHook();', '        // No global hook in this owned fixture.');
+    }`).replace('        StartMouseActivityHook();', '        // No global hook in this owned fixture.')
+      .replace('private static bool InputDesktopIsActive() {', `private static bool InputDesktopIsActive() {
+        var signal = Environment.GetEnvironmentVariable("COVE_FIXTURE_DESKTOP_SIGNAL");
+        if (signal != null) return !System.IO.File.Exists(signal);`)
+      .replace('IsHigherIntegrityWindow(target)', 'false');
     const artifacts = fileURLToPath(new URL('../../../runtime/', import.meta.url));
     fs.mkdirSync(artifacts, { recursive: true });
     const temp = fs.mkdtempSync(path.join(artifacts, 'cove-native-input-fixture-'));
+    const signal = path.join(temp, 'desktop-away');
+    const fixtureEnv = { ...process.env, COVE_FIXTURE_DESKTOP_SIGNAL: signal };
     try {
       const fixtureSource = path.join(temp, 'fixture.cs');
       const executable = path.join(temp, 'fixture.exe');
@@ -56,7 +128,7 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
       const run = (messages: object[]) => {
         const child = spawnSync(executable, ['0'], { input: messages.map(message => JSON.stringify(message)).join('\n') + '\n',
-          encoding: 'utf8', windowsHide: true, timeout: 3000 });
+          encoding: 'utf8', windowsHide: true, timeout: 3000, env: fixtureEnv });
         assert.equal(child.status, 0, child.stderr);
         return child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
       };
@@ -76,15 +148,40 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       const injected = output.filter(row => row.injected).map(row => row.injected);
       assert.deepEqual(injected.map(row => [row.type, row.flags]), [
         [0, 0x8001], [0, 0x8001], [0, 2], [0, 0x8001], [0, 0x8001], [0, 0x800],
-        [1, 0], [0, 0x8001], [0, 4], [1, 2], [0, 0x8001],
+        [1, 8], [0, 0x8001], [0, 4], [1, 10], [0, 0x8001],
       ]);
       assert.equal(injected[0].x, 16384); assert.equal(injected[0].y, 32768);
+      const keyboard = run([
+        { code: 'ControlRight', down: true },
+        { code: 'KeyW', down: true },
+        { code: 'KeyW', down: true },
+        { code: 'KeyW', down: false },
+        { code: 'Enter', down: true },
+        { code: 'NumpadEnter', down: true },
+        { code: 'Enter', down: false },
+        { code: 'NumpadEnter', down: false },
+        { code: 'ControlRight', down: false },
+      ].map((input, index) => ({ ...input, type: 'key', seq: index + 1 })));
+      assert.deepEqual(keyboard.filter(row => row.injected).map(row => [row.injected.scan, row.injected.flags]),
+        [[0x1D, 9], [0x11, 8], [0x11, 8], [0x11, 10], [0x1C, 8], [0x1C, 9], [0x1C, 10], [0x1C, 11], [0x1D, 11]]);
+      const edges: RemoteControlInput[] = [];
+      const sender = new RemoteKeyboardSender(input => edges.push(input));
+      sender.sendSystemShortcut('AltTab');
+      sender.sendSystemShortcut('AltTabReleased');
+      sender.sendSystemShortcut('WinDesktop');
+      sender.sendSystemShortcut('TaskManager');
+      const shortcuts = run(edges.map((input, index) => ({ ...input, seq: index + 1 })));
+      assert.deepEqual(shortcuts.filter(row => row.injected).map(row => [row.injected.vk, row.injected.scan, row.injected.flags]), [
+        [0, 0x38, 8], [0, 0x0F, 8], [0, 0x0F, 10], [0, 0x38, 10],
+        [0x5B, 0, 1], [0, 0x20, 8], [0, 0x20, 10], [0x5B, 0, 3],
+        [0, 0x1D, 8], [0, 0x2A, 8], [0, 0x01, 8], [0, 0x01, 10], [0, 0x2A, 10], [0, 0x1D, 10],
+      ]);
       const held = run([{ type: 'key', code: 'ShiftLeft', down: true, seq: 1 },
         { type: 'button', button: 'left', down: true, x: .5, y: .5, seq: 2 }, { type: 'stop' },
         { type: 'pointer', x: 1, y: 1, seq: 3 }]);
       assert.deepEqual(held.filter(row => row.seq).map(row => row.seq), [1, 2]);
       assert.deepEqual(held.filter(row => row.injected).slice(-2).map(row => [row.injected.type, row.injected.flags]),
-        [[1, 2], [0, 4]], 'stop releases held key and mouse button before exiting');
+        [[1, 10], [0, 4]], 'stop releases held key and mouse button before exiting');
       // A rejected real OS boundary must produce a failure, never a successful
       // consumption ACK. The fixture remains a recorder and injects nothing.
       const rejectedSource = stubbed.replace('private static uint SendInput(',
@@ -101,15 +198,15 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         { type: 'key', code: 'ShiftLeft', down: true, seq: 1 },
         { type: 'pointer', x: .75, y: .25, seq: 2 },
       ].map(message => JSON.stringify(message)).join('\n') + '\n',
-        encoding: 'utf8', windowsHide: true, timeout: 3000 });
+        encoding: 'utf8', windowsHide: true, timeout: 3000, env: fixtureEnv });
       assert.equal(rejectedChild.status, 0, rejectedChild.stderr);
       const rejected = rejectedChild.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
       assert.equal(rejected.filter(row => row.seq).length, 0);
       assert.deepEqual(rejected.filter(row => row.error), [{ error: true }]);
       assert.deepEqual(rejected.filter(row => row.injected).map(row => [row.injected.type, row.injected.flags]),
-        [[1, 0], [1, 2]], 'failed press stops input and still attempts a held-key release');
+        [[1, 8]], 'a rejected first press is never recorded as held');
       fs.writeFileSync(rejectedPath, stubbed.replace('return count;',
-        'return input.type == 1 && input.U.ki.dwFlags == 2 && input.U.ki.wVk == 0xA0 ? 0U : count;'));
+        'return input.type == 1 && input.U.ki.dwFlags == 10 && input.U.ki.wScan == 0x2A ? 0U : count;'));
       const releaseBuild = spawnSync(compiler, ['/nologo', '/target:exe', '/optimize+', '/platform:x64',
         `/out:${rejectedExecutable}`, '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', rejectedPath],
         { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
@@ -120,12 +217,49 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         { type: 'button', button: 'left', down: true, x: .5, y: .5, seq: 3 },
         { type: 'stop' },
       ].map(message => JSON.stringify(message)).join('\n') + '\n',
-        encoding: 'utf8', windowsHide: true, timeout: 3000 });
+        encoding: 'utf8', windowsHide: true, timeout: 3000, env: fixtureEnv });
       assert.equal(releaseFailure.status, 0);
       const released = releaseFailure.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
       assert.deepEqual(released.filter(row => row.error), [{ error: true }]);
       assert.deepEqual(released.filter(row => row.injected).slice(-3).map(row => [row.injected.type, row.injected.flags]),
-        [[1, 2], [1, 2], [0, 4]], 'one rejected key release must not skip another key or the mouse release');
+        [[1, 10], [1, 10], [0, 4]], 'one rejected key release must not skip another key or the mouse release');
+
+      const paused = spawn(executable, ['0'], {
+        windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+        env: fixtureEnv,
+      });
+      const deadline = setTimeout(() => paused.kill(), 5000);
+      const exited = once(paused, 'exit');
+      const journal = createInterface({ input: paused.stdout })[Symbol.asyncIterator]();
+      const read = async () => {
+        const entry = await journal.next();
+        assert.equal(entry.done, false, 'native input fixture exited early');
+        return JSON.parse(entry.value);
+      };
+      const send = (input: object) => paused.stdin.write(JSON.stringify(input) + '\n');
+      try {
+        assert.deepEqual(await read(), { ready: true });
+        send({ type: 'key', code: 'AltLeft', down: true, seq: 1 });
+        assert.equal((await read()).injected.scan, 0x38);
+        assert.deepEqual(await read(), { seq: 1 });
+        fs.writeFileSync(signal, '');
+        assert.deepEqual(await read(), { desktopPaused: true });
+        send({ type: 'key', code: 'Escape', down: true, seq: 2 });
+        assert.deepEqual(await read(), { seq: 2 }, 'input must be dropped and acknowledged while away');
+        fs.unlinkSync(signal);
+        const releasedAlt = (await read()).injected;
+        assert.deepEqual([releasedAlt.scan, releasedAlt.flags], [0x38, 10]);
+        assert.deepEqual(await read(), { desktopPaused: false });
+        send({ type: 'key', code: 'Enter', down: true, seq: 3 });
+        assert.equal((await read()).injected.scan, 0x1C);
+        assert.deepEqual(await read(), { seq: 3 });
+        paused.stdin.end('{"type":"stop"}\n');
+        assert.equal((await read()).injected.flags, 10);
+        assert.deepEqual(await exited, [0, null]);
+      } finally {
+        clearTimeout(deadline);
+        if (paused.exitCode === null && !paused.killed) paused.kill();
+      }
     } finally {
       // Retain this small fixture beside the other diagnostic evidence. The
       // active cleanup inventory is read-only and owns any later removal.

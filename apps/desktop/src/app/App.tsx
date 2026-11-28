@@ -1006,13 +1006,13 @@ export default function App() {
     return (
       <main className="auth-page">
         <WindowTitleBar showBrand={false} />
-        <LoginUpdateSettings requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
         <UpdateCenter allowDetails={false} serverURL={updateServerURL} requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
         <div className="auth-shell">
           <section className="auth-showcase" aria-label="Cove 产品介绍">
             <div className="auth-brand">
               <img src="./assets/cove-icon.png" alt="Cove" />
               <span>Cove</span>
+              <LoginUpdateSettings inBrand requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
             </div>
             {/* 装饰性循环动画：静音、循环播放，且不进无障碍树。
                 muted 必须保留 —— 否则 Electron 的自动播放会被拦下。 */}

@@ -89,6 +89,7 @@ test('real publishing hooks carry selected 120 through normal/game start and sou
     armScreenRampGuard: (preset: ScreenPreset, fps: ScreenFps, native: boolean) => {
       guards.push([preset, fps, native]); analysis.armScreenRampGuard(preset, fps, native);
     },
+    clearScreenRampGuard: analysis.clearScreenRampGuard,
     applyScreenActivity: (preset: ScreenPreset, fps: ScreenFps, activity: ScreenActivity, native: boolean) => {
       activities.push([preset, fps, activity, native]); analysis.applyScreenActivity(preset, fps, activity, native);
     },
@@ -115,13 +116,19 @@ test('real publishing hooks carry selected 120 through normal/game start and sou
   assert.equal(state.preset, '1080p');
   assert.equal(state.nativeResolution, false);
   assert.deepEqual(activities[1], ['1080p', 120, 'motion', false]);
-  assert.deepEqual(guards, [['1080p', 120, true], ['1080p', 120, false]], 'source update replaces old startup callback preferences');
+  assert.deepEqual(guards, [['1080p', 120, true]], 'game mode removes the ordinary startup timer');
   assert.equal(analysisStops, 1, 'game mode keeps the selected cadence without idle analysis');
   assert.equal(analyses.length, 1);
   assert.equal(producer.appData.maxFps, 120);
   assert.equal(tracks[0].readyState, 'ended');
   assert.equal(senderParameters.encodings[0].maxFramerate, 120, 'real analysis hook updates the RTP sender too');
   assert.equal(senderParameters.encodings[0].maxBitrate, 200_000_000);
+  const gameScale = senderParameters.encodings[0].scaleResolutionDownBy;
+  context.mock.timers.tick(5_000);
+  assert.equal(senderParameters.degradationPreference, 'maintain-resolution');
+  assert.equal(senderParameters.encodings[0].maxFramerate, 120);
+  assert.equal(senderParameters.encodings[0].scaleResolutionDownBy, gameScale);
+  assert.equal(producer.track.contentHint, 'detail');
   await publishing.updateScreenShare('720p', 60, false, true, false);
   assert.equal(senderParameters.encodings[0].maxFramerate, 60);
   context.mock.timers.tick(4_000);

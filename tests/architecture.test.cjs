@@ -292,6 +292,16 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
     ...mobilePreparedSoundpackReleaseOverrides(contracts.nativeExtensionEvidence.mobilePreparedSoundpackRelease,originalHashes,integratedOverrides),
   ]);
   applyMobileViewerUpdateOverrides(contracts.nativeExtensionEvidence.mobileViewerUpdate,overrides);
+  const remoteInputPath = 'apps/desktop/electron/remote-input-helper.cs';
+  const remoteInput = contracts.nativeExtensionEvidence.desktopRemoteInput;
+  assert.equal(remoteInput.baseCommit,'6b0b18f65fbc32806e0748da133f24de632c5201');
+  assert.equal(remoteInput.path,remoteInputPath);
+  assert.equal(remoteInput.baseSha256,'88d1330ffe1985ee4c112ac6246b3bb49f95da71ae07fcfe24c5467625bd088a');
+  assert.equal(originalHashes.get(remoteInputPath),remoteInput.baseSha256);
+  assert.equal(remoteInput.sha256,'cf9283a6466a0ed9a2dda71b815cad1dd519abf0dffc3cbda8c1e9666d532cec');
+  assert.ok(remoteInput.reason.trim());
+  assert.ok(!overrides.has(remoteInputPath));
+  overrides.set(remoteInputPath,remoteInput.sha256);
   for(const file of contracts.native){
     const buffer=fs.readFileSync(path.join(root,file.path));
     let content=file.path.endsWith('.wasm')?buffer:buffer.toString('utf8').replace(/\r\n/g,'\n');

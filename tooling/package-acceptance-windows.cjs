@@ -131,6 +131,7 @@ function compileHelpers(desktop) {
   return [
     ['annotation-window-helper', []],
     ['remote-input-helper', ['System.Web.Extensions.dll', 'System.Windows.Forms.dll']],
+    ['remote-shortcut-helper', []],
     ['application-audio-helper', ['System.Web.Extensions.dll', 'System.Drawing.dll']],
     ['screen-audio-loopback', []],
   ].map(([name, references]) => {

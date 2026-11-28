@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { RemoteInputQueue } from '../electron/remote-input-queue';
+import { isRemoteKeyCode } from '../electron/remote-control-keys';
 import type { RemoteInputController } from '../electron/remote-control';
 
 // Run the production controller with fake process pipes: no Windows input is
@@ -46,6 +47,7 @@ function harness(t: TestContext) {
       if (name === 'fs') return { existsSync: () => true };
       if (name === 'path') return path;
       if (name === './remote-input-queue') return { RemoteInputQueue };
+      if (name === './remote-control-keys') return { isRemoteKeyCode };
       throw new Error(`Unexpected dependency: ${name}`);
     },
     process: { platform: 'win32', pid: 123 }, Buffer,
@@ -58,6 +60,42 @@ function harness(t: TestContext) {
 
 const key = { type: 'key' as const, code: 'KeyA', down: true };
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+
+test('a protected desktop pauses the session and discards old inputs before resuming on the same helper', async t => {
+  const h = harness(t);
+  const ready = h.controller.setActive('session-one');
+  const proc = h.children[0];
+  proc.ready();
+  assert.equal(await ready, true);
+  assert.equal(h.controller.send('session-one', key), true);
+  assert.equal(h.controller.send('session-one', { type: 'pointer', x: 1, y: 1 }), true);
+  proc.stdout.emit('data', Buffer.from('{"desktopPaused":true}\n{"seq":1}\n'));
+  assert.equal(h.controller.send('session-one', { ...key, code: 'KeyB' }), true);
+  t.mock.timers.tick(4000);
+  assert.equal(proc.writes.length, 1);
+  assert.deepEqual(h.failures, []);
+  proc.stdout.emit('data', Buffer.from('{"desktopPaused":false}\n'));
+  assert.equal(h.controller.send('session-one', key), true, 'a held-key repeat is dropped');
+  assert.equal(h.controller.send('session-one', { ...key, code: 'KeyB' }), true, 'a press made while paused is not replayed');
+  h.controller.send('session-one', { ...key, down: false });
+  h.controller.send('session-one', key);
+  assert.deepEqual(proc.writes, [{ ...key, seq: 1 }, { ...key, seq: 2 }]);
+  proc.ack(2);
+  assert.equal(h.children.length, 1);
+});
+
+test('a confirmed higher-integrity window stops input with a local Windows authorization message', async t => {
+  const h = harness(t);
+  const ready = h.controller.setActive('session-one');
+  const proc = h.children[0];
+  proc.ready();
+  assert.equal(await ready, true);
+  assert.equal(h.controller.send('session-one', key), true);
+  proc.stdout.emit('data', Buffer.from('{"error":true,"reason":"higher_integrity_window"}\n'));
+  assert.match(h.failures[0], /被控方以管理员身份/);
+  assert.equal(h.controller.send('session-one', key), false);
+  assert.deepEqual(proc.writes.at(-1), { type: 'stop' });
+});
 
 test('controller buffers until ready and revocation discards pending input without restarting', async t => {
   const h = harness(t);

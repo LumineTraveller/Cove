@@ -123,6 +123,7 @@ async function main() {
   const manifest = JSON.parse(manifestBytes);
   for (const required of ['Cove.exe', 'resources/app.asar', 'resources/elevate.exe',
     'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe', 'resources/application-audio-helper.exe',
+    'resources/remote-shortcut-helper.exe',
     'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node']) {
     assert(manifest.files.some(file => file.path === required), required);
   }

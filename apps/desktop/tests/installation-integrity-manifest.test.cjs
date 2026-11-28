@@ -40,6 +40,7 @@ function fixture(t) {
     'ffmpeg.dll', 'icudtl.dat', 'resources.pak', 'version', 'locales/en-US.pak',
     'resources/app.asar', 'resources/app-update.yml', 'resources/default_app.asar',
     'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe',
+    'resources/remote-shortcut-helper.exe',
     'resources/application-audio-helper.exe', 'resources/elevate.exe',
     'resources/app.asar.unpacked/node_modules/loopback-capture/build/Release/capture.node',
   ]) write(file);

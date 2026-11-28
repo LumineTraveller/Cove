@@ -1,6 +1,73 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizedVideoPoint, remoteMouseButton, RemotePointerSender, type RemoteControlInput } from '../src/features/remote-control/remoteControl';
+import { normalizedVideoPoint, remoteMouseButton, RemoteKeyboardSender, RemotePointerSender, type RemoteControlInput } from '../src/features/remote-control/remoteControl';
+import { sanitizeRemoteControlInput } from '../../server/src/features/remote-control/remoteControl';
+
+test('remote key repeat and chord edges are ordered, with F11 reserved for the local viewer', () => {
+  const sent: RemoteControlInput[] = [];
+  const keyboard = new RemoteKeyboardSender(input => sent.push(input));
+  const press = (code: string, down = true, repeat = false) => keyboard.handle({ code, down, repeat });
+  assert.equal(press('KeyW', true, true), true, 'stray repeat is consumed before local shortcuts');
+  assert.equal(press('F11'), false);
+  assert.equal(press('F11', false), false);
+  assert.equal(press('Unidentified'), true);
+  press('ControlRight');
+  press('KeyW');
+  press('KeyW', true, true);
+  press('KeyW', false);
+  press('Escape');
+  press('Escape', false);
+  keyboard.release();
+  press('ControlRight', false);
+  assert.deepEqual(sent, [
+    { type: 'key', code: 'ControlRight', down: true },
+    { type: 'key', code: 'KeyW', down: true },
+    { type: 'key', code: 'KeyW', down: true },
+    { type: 'key', code: 'KeyW', down: false },
+    { type: 'key', code: 'Escape', down: true },
+    { type: 'key', code: 'Escape', down: false },
+    { type: 'key', code: 'ControlRight', down: false },
+  ]);
+});
+
+test('system shortcuts use the existing relay and retain physically held modifiers', () => {
+  const sent: [string, boolean][] = [];
+  const keyboard = new RemoteKeyboardSender(input => {
+    assert.deepEqual(sanitizeRemoteControlInput(input), input);
+    sent.push([input.code, input.down]);
+  });
+  keyboard.sendSystemShortcut('WinDesktop');
+  keyboard.sendSystemShortcut('TaskManager');
+  keyboard.handle({ code: 'AltRight', down: true, repeat: false });
+  keyboard.sendSystemShortcut('AltTab');
+  keyboard.sendSystemShortcut('AltShiftTab');
+  keyboard.handle({ code: 'AltRight', down: false, repeat: false });
+  assert.deepEqual(sent.at(-1), ['ShiftLeft', false], 'the native release completes the switch');
+  keyboard.sendSystemShortcut('AltTabReleased');
+  keyboard.sendSystemShortcut('AltTabReleased');
+  keyboard.release();
+  assert.deepEqual(sent, [
+    ['MetaLeft', true], ['KeyD', true], ['KeyD', false], ['MetaLeft', false],
+    ['ControlLeft', true], ['ShiftLeft', true], ['Escape', true], ['Escape', false],
+    ['ShiftLeft', false], ['ControlLeft', false],
+    ['AltRight', true], ['Tab', true], ['Tab', false],
+    ['ShiftLeft', true], ['Tab', true], ['Tab', false], ['ShiftLeft', false],
+    ['AltRight', false],
+  ]);
+});
+
+test('Alt+Tab releases a synthesized Alt even when Electron never receives a modifier edge', () => {
+  const sent: [string, boolean][] = [];
+  const keyboard = new RemoteKeyboardSender(input => sent.push([input.code, input.down]));
+  keyboard.sendSystemShortcut('AltTab');
+  keyboard.sendSystemShortcut('AltTab');
+  keyboard.sendSystemShortcut('AltTabReleased');
+  keyboard.sendSystemShortcut('WinDesktop');
+  assert.deepEqual(sent, [
+    ['AltLeft', true], ['Tab', true], ['Tab', false], ['Tab', true], ['Tab', false], ['AltLeft', false],
+    ['MetaLeft', true], ['KeyD', true], ['KeyD', false], ['MetaLeft', false],
+  ]);
+});
 
 test('pointer throttle sends the first event immediately and the newest tail without further movement', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

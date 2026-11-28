@@ -8,6 +8,7 @@ const EMBEDDED_MANIFEST_PATH = 'resources/cove-integrity.json';
 const REQUIRED_FILES = [
   'Cove.exe', 'resources/app.asar',
   'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe',
+  'resources/remote-shortcut-helper.exe',
   'resources/application-audio-helper.exe', 'resources/screen-audio-loopback.exe', 'resources/elevate.exe',
   'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node',
 ];

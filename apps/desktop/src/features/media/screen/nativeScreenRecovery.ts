@@ -129,7 +129,7 @@ export async function prepareNativeScreen(
       ...(gameMode ? { gameMode: true } : {}),
       ...(cpuNv12 ? { cpuNv12: true } : {}),
       ...(conservativeDelivery ? { conservativeDelivery: true, useGenerator: true } : {}),
-      contentHint: gameMode ? 'motion' : 'detail',
+      contentHint: 'detail',
       isCurrent: current, signal,
       onAttemptStopped: attempt => { failure.attempt = attempt; },
     });
@@ -151,7 +151,7 @@ export async function prepareNativeScreen(
           }
           if (track.readyState === 'live') {
             const plan = createScreenEncodingPlan({
-              preset, maxFps: fps, activity: mode, sourceWidth: width, sourceHeight: height, nativeResolution, gpuEncoding,
+              preset, maxFps: fps, activity: mode, sourceWidth: width, sourceHeight: height, nativeResolution, gpuEncoding, gameMode,
             });
             track.contentHint = nativeScreenContentHint(track, plan.contentHint);
             return { capture, plan };

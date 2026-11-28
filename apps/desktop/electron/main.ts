@@ -44,6 +44,8 @@ import {
   type RemoteControlActivation,
   type RemoteControlInput,
 } from "./remote-control";
+import { LOCAL_SCREEN_EXIT_KEY, type RemoteKeyboardEvent } from "./remote-control-keys";
+import { RemoteShortcutCapture } from "./remote-shortcut-capture";
 import {
   ApplicationAudioCaptureController,
   listApplicationAudioSources,
@@ -120,6 +122,12 @@ const devRendererURL = process.env.COVE_DEV_RENDERER_URL || 'http://127.0.0.1:55
 let updaterController: AutoUpdaterController | null = null;
 let integrityController: ReturnType<typeof createInstallationIntegrityController> | null = null;
 let mainWindow: BrowserWindow | null = null;
+const remoteKeyboardWindows = new WeakSet<BrowserWindow>();
+const remoteShortcuts = new RemoteShortcutCapture();
+
+function releaseRemoteKeyboard(win: BrowserWindow) {
+  if (remoteKeyboardWindows.delete(win)) remoteShortcuts.stop();
+}
 const nativeTimingEnabled = nativeCaptureEnabled && process.env.COVE_NATIVE_GPU_CAPTURE_TIMING === '1';
 let nativeTimingLogger: ReturnType<typeof createNativeScreenTimingLogger> | undefined;
 const nativeCompletionPreference = process.env.COVE_NATIVE_GPU_CAPTURE_COMPLETION;
@@ -234,6 +242,7 @@ function createWindow() {
   mainWindow = win;
   installNativeResizeState(win);
   win.on("closed", () => {
+    releaseRemoteKeyboard(win);
     nativeScreenCapture.reset();
     annotationOverlay.setCaptureSource(null);
     if (mainWindow === win) mainWindow = null;
@@ -247,6 +256,14 @@ function createWindow() {
   };
   win.on("maximize", notifyWindowState);
   win.on("unmaximize", notifyWindowState);
+  const notifyScreenFullscreen = (active: boolean) => {
+    if (!win.isDestroyed()) win.webContents.send("cove:window:screen-fullscreen-changed", active);
+  };
+  win.on("enter-full-screen", () => notifyScreenFullscreen(true));
+  win.on("leave-full-screen", () => notifyScreenFullscreen(false));
+  win.on("blur", () => releaseRemoteKeyboard(win));
+  win.webContents.on("did-start-navigation", () => releaseRemoteKeyboard(win));
+  win.webContents.on("render-process-gone", () => releaseRemoteKeyboard(win));
 
   Menu.setApplicationMenu(null);
 
@@ -265,14 +282,25 @@ function createWindow() {
   });
 
   // F12 / Ctrl+Shift+I 切换开发者工具（正式版也能用，方便排查音视频问题）
-  win.webContents.on("before-input-event", (_e, input) => {
+  win.webContents.on("before-input-event", (event, input) => {
+    if (win.isFocused() && remoteKeyboardWindows.has(win) && input.code !== LOCAL_SCREEN_EXIT_KEY) {
+      event.preventDefault();
+      // Win-key chords are routed by the native filter. The local shell still
+      // receives its own modifier state and any system-reserved combinations.
+      if (process.platform === 'win32' &&
+          (input.code === 'MetaLeft' || input.code === 'MetaRight' ||
+           (input.meta && input.type === 'keyDown'))) return;
+      const remoteInput: RemoteKeyboardEvent = { code: input.code, down: input.type === "keyDown", repeat: input.isAutoRepeat };
+      win.webContents.send("cove:remote-control:keyboard-input", remoteInput);
+      return;
+    }
     if (input.type !== "keyDown") return;
     const f12 = input.key === "F12";
     const ctrlI =
       (input.control || input.meta) &&
       input.shift &&
       input.key.toLowerCase() === "i";
-    if (f12 || ctrlI) win.webContents.toggleDevTools();
+    if ((f12 || ctrlI) && !input.isAutoRepeat) win.webContents.toggleDevTools();
   });
 
   if (isDev) {
@@ -473,6 +501,13 @@ app.whenReady().then(() => {
     const win = BrowserWindow.fromWebContents(event.sender);
     return Boolean(win && !win.isDestroyed() && win.isMaximized());
   });
+  ipcMain.handle("cove:window:screen-fullscreen", (event, active: unknown) => {
+    const win = mainWindow;
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
+        typeof active !== "boolean") return false;
+    win.setFullScreen(active);
+    return true;
+  });
   ipcMain.handle("cove:window:close", (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return false;
@@ -568,6 +603,17 @@ app.whenReady().then(() => {
       }
     },
   );
+  ipcMain.on("cove:remote-control:keyboard-capture", (event, active: unknown) => {
+    const win = mainWindow;
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
+        typeof active !== "boolean") return;
+    if (!active || !win.isFocused()) { releaseRemoteKeyboard(win); return; }
+    remoteKeyboardWindows.add(win);
+    remoteShortcuts.start(win.getNativeWindowHandle(), shortcut => {
+      if (win.isDestroyed() || !win.isFocused() || !remoteKeyboardWindows.has(win)) return;
+      win.webContents.send("cove:remote-control:system-shortcut", shortcut);
+    });
+  });
   ipcMain.handle(
     "cove:remote-control:set-active",
     async (event, sessionId: unknown): Promise<RemoteControlActivation> => {
@@ -779,6 +825,7 @@ app.whenReady().then(() => {
 });
 
 app.on("will-quit", () => {
+  remoteShortcuts.stop();
   nativeScreenCapture.reset();
   annotationOverlay.setCaptureSource(null);
   applicationAudioCapture.stop();

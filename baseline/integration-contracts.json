@@ -1220,6 +1220,13 @@
     "node_modules/yocto-queue": "0.1.0"
   },
   "nativeExtensionEvidence": {
+    "desktopRemoteInput": {
+      "baseCommit": "6b0b18f65fbc32806e0748da133f24de632c5201",
+      "path": "apps/desktop/electron/remote-input-helper.cs",
+      "baseSha256": "88d1330ffe1985ee4c112ac6246b3bb49f95da71ae07fcfe24c5467625bd088a",
+      "sha256": "cf9283a6466a0ed9a2dda71b815cad1dd519abf0dffc3cbda8c1e9666d532cec",
+      "reason": "Preserve physical scan codes and Windows modifier identity, identify higher-integrity input rejection, and suspend input while the capture desktop is unavailable."
+    },
     "screenEncoderRelease": {
       "baseCommit": "eda5986",
       "releaseVersion": "0.8.2",

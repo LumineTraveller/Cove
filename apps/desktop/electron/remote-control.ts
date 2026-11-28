@@ -3,6 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { RemoteInputQueue } from './remote-input-queue';
+import { isRemoteKeyCode } from './remote-control-keys';
 
 export type { RemoteControlActivation } from './remote-control-activation';
 
@@ -14,7 +15,6 @@ export type RemoteControlInput =
 
 const finiteUnit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-const safeKey = /^(?:Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Enter|Escape|Backspace|Tab|Space|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Backquote)$/;
 
 export function isRemoteControlInput(value: unknown): value is RemoteControlInput {
   if (!value || typeof value !== 'object') return false;
@@ -25,7 +25,7 @@ export function isRemoteControlInput(value: unknown): value is RemoteControlInpu
   if (input.type === 'wheel') return typeof input.deltaX === 'number' && Number.isFinite(input.deltaX) && Math.abs(input.deltaX) <= 1200
     && typeof input.deltaY === 'number' && Number.isFinite(input.deltaY) && Math.abs(input.deltaY) <= 1200
     && finiteUnit(input.x) && finiteUnit(input.y);
-  return input.type === 'key' && typeof input.code === 'string' && safeKey.test(input.code) && typeof input.down === 'boolean';
+  return input.type === 'key' && isRemoteKeyCode(input.code) && typeof input.down === 'boolean';
 }
 
 export class RemoteInputController {
@@ -75,8 +75,16 @@ export class RemoteInputController {
           const line = output.slice(0, newline);
           output = output.slice(newline + 1);
           try {
-            const message = JSON.parse(line) as { ready?: boolean; seq?: number; error?: boolean };
-            if (message.error) { this.fail(helper, '远程输入执行失败，控制已终止'); return; }
+            const message = JSON.parse(line) as {
+              ready?: boolean; seq?: number; error?: boolean; reason?: string; desktopPaused?: boolean;
+            };
+            if (message.error) {
+              this.fail(helper, message.reason === 'higher_integrity_window'
+                ? '当前界面需要管理员权限。请由被控方以管理员身份重新打开 Cove，再开始共享。'
+                : 'Windows 拒绝了远程输入，控制已终止。');
+              return;
+            }
+            if (typeof message.desktopPaused === 'boolean') this.queue?.setDesktopPaused(message.desktopPaused);
             if (message.ready && this.resolveReadiness) {
               // The old helper's ReleaseAll must finish before a new helper
               // injects a press, otherwise that old release can undo the press.

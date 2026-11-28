@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -24,7 +25,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { applyAudioElementOutput, DEFAULT_AUDIO_DEVICE_ID } from '../../media/audio/audioDevices';
+import { DEFAULT_AUDIO_DEVICE_ID } from '../../media/audio/audioDevices';
 import { encodeAudioBufferSegment } from '../audioTrim';
 import { soundpackDownloadFileName } from '../soundpackDownload';
 import { readAccountSession } from '../../accounts/accountAuth';
@@ -35,6 +36,8 @@ import { addSoundpackGroup, canAddSoundpackGroup, flattenSoundpackGroups, readSo
 import { AudioTrimEditor } from './AudioTrimEditor';
 import { serverFetch } from '../../connection/serverSecurity';
 import { getProfileDisplayName, type ProfileRemarks } from '../../profiles/profileRemarks';
+import { SoundpackPlaybackCache, type SoundpackPlayerLease } from '../soundpackPlayback';
+import { streamSoundpack } from '../streamSoundpack';
 
 interface Soundpack {
   id: string;
@@ -70,6 +73,19 @@ interface Props {
 }
 
 const SOUNDPACK_VOLUME_KEY = 'cove:soundpack-volume';
+const SOUNDPACK_OVERLAP_KEY = 'cove:soundpack-overlap';
+const MAX_SOUNDPACK_PLAYBACKS = 8;
+
+interface SoundpackPlayback {
+  soundId: string;
+  cancelDownload(): void;
+  player?: SoundpackPlayerLease;
+}
+
+function loadSoundpackOverlap() {
+  try { return localStorage.getItem(SOUNDPACK_OVERLAP_KEY) === 'true'; }
+  catch { return false; }
+}
 function loadSoundpackFavorites(storageKey: string) {
   try {
     const stored = JSON.parse(
@@ -138,12 +154,14 @@ function RoomSoundPackPanel({
     completed: number;
     total: number;
   } | null>(null);
-  const [playingId, setPlayingId] = useState<string | null>(null);
+  const [playingIds, setPlayingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingRename, setPendingRename] = useState<Soundpack | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [soundpackVolume, setSoundpackVolume] = useState(loadSoundpackVolume);
+  const [allowOverlap, setAllowOverlap] = useState(loadSoundpackOverlap);
+  const overlapRef = useRef(allowOverlap);
   const [favoriteIds, setFavoriteIds] = useState<string[]>(() => loadSoundpackFavorites(favoriteStorageKey));
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
   const [internalQuickOpen, setInternalQuickOpen] = useState(false);
@@ -168,10 +186,8 @@ function RoomSoundPackPanel({
   const [downloadNotice, setDownloadNotice] = useState('');
   const cardMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioObjectUrlRef = useRef<string | null>(null);
-  const playbackRequestRef = useRef(0);
-  const playbackAbortRef = useRef<AbortController | null>(null);
+  const playbacksRef = useRef(new Set<SoundpackPlayback>());
+  const recentSoundIds = useRef<string[]>([]);
   const inVoiceRef = useRef(inVoice);
   inVoiceRef.current = inVoice;
   const lifetimeRef = useRef(createSoundpackRoomLifetime(roomId));
@@ -188,6 +204,8 @@ function RoomSoundPackPanel({
   const managementPopoverRef = useRef<HTMLElement>(null);
   const quickPopoverRef = useRef<HTMLDivElement>(null);
   const soundpackVolumeRef = useRef(soundpackVolume);
+  const outputDeviceRef = useRef(outputDeviceId);
+  outputDeviceRef.current = outputDeviceId;
   const packsRef = useRef<Soundpack[]>([]);
   const groupsRef = useRef(groups);
   groupsRef.current = groups;
@@ -195,6 +213,39 @@ function RoomSoundPackPanel({
   const groupScopeRef = useRef(groupStorageKey);
   groupScopeRef.current = groupStorageKey;
   const mountedRef = useRef(true);
+  const publishPlaying = useCallback(() => {
+    if (mountedRef.current) {
+      setPlayingIds(new Set(Array.from(playbacksRef.current, entry => entry.soundId)));
+    }
+  }, []);
+  const stopPlaybacks = useCallback((matches: (entry: SoundpackPlayback) => boolean = () => true) => {
+    const playbacks = playbacksRef.current;
+    let changed = false;
+    for (const entry of playbacks) {
+      if (!matches(entry)) continue;
+      playbacks.delete(entry);
+      changed = true;
+      entry.player?.release();
+      entry.cancelDownload();
+    }
+    if (changed) publishPlaying();
+  }, [publishPlaying]);
+  const soundpackFetch = useCallback((target: string, init: RequestInit = {}) => {
+    const session = readAccountSession(serverURL);
+    if (!session || session.accountId !== accountId) return Promise.reject(new Error('账号认证已失效，请重新登录'));
+    return serverFetch(serverURL, target, soundpackRequestInit(session.token,
+      { ...init, signal: init.signal ?? lifetimeRef.current.signal }));
+  }, [serverURL, accountId]);
+  const cache = useMemo(() => new SoundpackPlaybackCache(
+    (soundId, init) => soundpackFetch(soundpackRoomFilePath(soundId, roomId, 'playback'), init),
+  ), [soundpackFetch, roomId]);
+  const syncPlaybackSession = useCallback(() => {
+    const session = readAccountSession(serverURL);
+    const token = session?.accountId === accountId ? session.token : null;
+    if (cache.setSession(token)) stopPlaybacks();
+    return Boolean(token);
+  }, [accountId, cache, serverURL, stopPlaybacks]);
+
   useEffect(() => {
     if (!lifetimeRef.current.active()) lifetimeRef.current = createSoundpackRoomLifetime(roomId);
     const lifetime = lifetimeRef.current;
@@ -202,31 +253,14 @@ function RoomSoundPackPanel({
     return () => {
       mountedRef.current = false;
       lifetime.cancel();
-      playbackRequestRef.current += 1;
-      playbackAbortRef.current?.abort();
-      playbackAbortRef.current = null;
+      stopPlaybacks();
+      cache.clear();
       packsRef.current = [];
       uploadQueueRef.current = [];
       uploadQueueIndexRef.current = 0;
-      const audio = audioRef.current;
-      if (audio) {
-        audio.onended = null;
-        audio.onerror = null;
-        audio.pause();
-        audio.src = '';
-      }
-      audioRef.current = null;
-      if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
-      audioObjectUrlRef.current = null;
     };
-  }, [roomId]);
+  }, [roomId, stopPlaybacks, cache]);
   const soundpackScrollRef = useRef<HTMLDivElement>(null);
-  const soundpackFetch = useCallback((target: string, init: RequestInit = {}) => {
-    const session = readAccountSession(serverURL);
-    if (!session || session.accountId !== accountId) return Promise.reject(new Error('账号认证已失效，请重新登录'));
-    return serverFetch(serverURL, target, soundpackRequestInit(session.token,
-      { ...init, signal: init.signal ?? lifetimeRef.current.signal }));
-  }, [serverURL, accountId]);
   const saveGroups = useCallback((next: SoundpackGroup[]) => {
     if (!mountedRef.current || !lifetimeRef.current.active() || groupScopeRef.current !== groupStorageKey) return;
     groupsRef.current = next;
@@ -350,23 +384,22 @@ function RoomSoundPackPanel({
     return () => window.clearTimeout(timer);
   }, [downloadNotice]);
   useEffect(() => {
-    if (!audioRef.current) return;
-    applyAudioElementOutput(audioRef.current, outputDeviceId).catch((error) => {
-      console.warn('[soundpack] 切换正在播放的语音包输出设备失败', error);
-    });
-  }, [outputDeviceId]);
+    cache.changeOutput(outputDeviceId);
+    for (const { player } of playbacksRef.current) void player?.setOutput(outputDeviceId);
+  }, [cache, outputDeviceId]);
 
   useEffect(() => {
     if (inVoice) return;
-    playbackRequestRef.current += 1;
-    playbackAbortRef.current?.abort();
-    audioRef.current?.pause();
-    if (audioRef.current) audioRef.current.src = '';
-    audioRef.current = null;
-    if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
-    audioObjectUrlRef.current = null;
-    setPlayingId(null);
-  }, [inVoice]);
+    stopPlaybacks();
+    cache.clear();
+  }, [inVoice, stopPlaybacks, cache]);
+
+  useEffect(() => {
+    if (!inVoice || !listReady || roomDisabled || !syncPlaybackSession()) return;
+    const byId = new Map(packs.map(pack => [pack.id, pack]));
+    const known = [...new Set([...favoriteIds, ...recentSoundIds.current, ...byId.keys()])];
+    cache.prefetch(known.flatMap(id => byId.get(id) ?? []).slice(0, 6));
+  }, [inVoice, listReady, roomDisabled, packs, favoriteIds, syncPlaybackSession, cache]);
 
   useEffect(
     () => () => {
@@ -382,12 +415,25 @@ function RoomSoundPackPanel({
     const normalized = Math.min(100, Math.max(0, value));
     soundpackVolumeRef.current = normalized;
     setSoundpackVolume(normalized);
-    if (audioRef.current) audioRef.current.volume = normalized / 100;
+    for (const { player } of playbacksRef.current) {
+      if (player) player.audio.volume = normalized / 100;
+    }
     try {
       localStorage.setItem(SOUNDPACK_VOLUME_KEY, String(normalized));
     } catch {
       /* 本地存储不可用时仍保留本次会话设置。 */
     }
+  };
+
+  const updateSoundpackOverlap = (enabled: boolean) => {
+    overlapRef.current = enabled;
+    setAllowOverlap(enabled);
+    if (!enabled) {
+      const entries = Array.from(playbacksRef.current);
+      const latest = entries[entries.length - 1];
+      stopPlaybacks(entry => entry !== latest);
+    }
+    try { localStorage.setItem(SOUNDPACK_OVERLAP_KEY, String(enabled)); } catch { }
   };
 
   useEffect(() => {
@@ -439,68 +485,60 @@ function RoomSoundPackPanel({
   });
 
   const playSound = useCallback(
-    (soundId: string) => {
+    (soundId: string, filename?: string) => {
       const lifetime = lifetimeRef.current;
       const sound = packsRef.current.find((pack) => pack.id === soundId);
-      if (!sound || sound.roomId !== roomId || !inVoiceRef.current || !lifetime.active()) return;
-      const revision = ++playbackRequestRef.current;
-      playbackAbortRef.current?.abort();
-      const controller = new AbortController();
-      playbackAbortRef.current = controller;
-      const abort = () => controller.abort();
-      lifetime.signal.addEventListener('abort', abort, { once: true });
-      const current = () => lifetime.active() && revision === playbackRequestRef.current && inVoiceRef.current;
-      const previous = audioRef.current;
-      if (previous) {
-        // 摘掉回调再清空 src：空 src 会让资源选择失败并在该元素上触发 error，
-        // 若此时回调还在，它会清掉下面即将设置的 playingId（表现为暂停图标闪现）。
-        previous.onended = null;
-        previous.onerror = null;
-        previous.pause();
-        previous.src = '';
+      if (!sound || sound.roomId !== roomId || !inVoiceRef.current || !lifetime.active() || !syncPlaybackSession()) return;
+      recentSoundIds.current = [soundId, ...recentSoundIds.current.filter(id => id !== soundId)].slice(0, 6);
+      const request = cache.request({ id: soundId, filename: filename ?? sound.filename });
+      const playbacks = playbacksRef.current;
+      if (!overlapRef.current) stopPlaybacks();
+      else if (playbacks.size >= MAX_SOUNDPACK_PLAYBACKS) {
+        const oldest = playbacks.values().next().value;
+        stopPlaybacks(entry => entry === oldest);
       }
-      audioRef.current = null;
-      if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
-      audioObjectUrlRef.current = null;
-      setPlayingId(soundId);
+      const playback: SoundpackPlayback = { soundId, cancelDownload: request.cancel };
+      const current = () => playbacks.has(playback) && lifetime.active() && inVoiceRef.current;
+      const finish = () => stopPlaybacks(entry => entry === playback);
+      playbacks.add(playback);
+      publishPlaying();
+      const play = async (player: SoundpackPlayerLease, onError?: () => void) => {
+        playback.player = player;
+        player.audio.volume = soundpackVolumeRef.current / 100;
+        player.audio.onended = finish;
+        player.audio.onerror = onError ?? null;
+        await player.setOutput(outputDeviceRef.current);
+        if (current()) await player.audio.play();
+      };
       void (async () => {
         try {
-          const response = await soundpackFetch(soundpackRoomFilePath(soundId, roomId, 'playback'), { signal: controller.signal });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
+          const stream = await request.stream;
           if (!current()) return;
-          const objectUrl = URL.createObjectURL(blob);
-          const audio = new Audio(objectUrl);
-          audioObjectUrlRef.current = objectUrl;
-          audio.volume = soundpackVolumeRef.current / 100;
-          audioRef.current = audio;
-          const finish = () => {
-            if (audioRef.current !== audio) return;
-            audio.onended = null;
-            audio.onerror = null;
-            audio.pause();
-            audio.src = '';
-            audioRef.current = null;
-            URL.revokeObjectURL(objectUrl);
-            audioObjectUrlRef.current = null;
-            if (current()) setPlayingId(null);
-          };
-          audio.onended = finish;
-          audio.onerror = finish;
-          await applyAudioElementOutput(audio, outputDeviceId).catch(() => undefined);
-          if (!current() || audioRef.current !== audio) return;
-          await audio.play().catch(finish);
-        } catch {
-          if (current()) {
-            setPlayingId(null);
-            setDownloadNotice('无法播放当前房间的语音包，请重试');
+          if (stream) {
+            let started = false;
+            try {
+              const player = streamSoundpack(stream);
+              await Promise.all([
+                play(player).then(() => { started = true; if (current()) player.audio.onerror = finish; }),
+                player.complete,
+              ]);
+              return;
+            } catch (error) {
+              playback.player?.release();
+              playback.player = undefined;
+              if (!stream.body?.locked) void stream.body?.cancel().catch(() => undefined);
+              if (started) throw error;
+            }
           }
-        } finally {
-          lifetime.signal.removeEventListener('abort', abort);
+          const asset = await request.ready;
+          if (current()) await play(asset.borrow(), finish);
+        } catch {
+          if (current()) setDownloadNotice('无法播放当前房间的语音包，请重试');
+          finish();
         }
       })();
     },
-    [roomId, soundpackFetch, outputDeviceId],
+    [roomId, syncPlaybackSession, cache, stopPlaybacks, publishPlaying],
   );
 
   useEffect(() => {
@@ -516,9 +554,9 @@ function RoomSoundPackPanel({
       if (!observeRoomEvent(sound)) return;
       setPacks((previous) => [sound, ...previous.filter((pack) => pack.id !== sound.id)]);
     };
-    const onPlay = (event: { roomId?: string; soundId: string; }) => {
+    const onPlay = (event: { roomId?: string; soundId: string; filename?: string }) => {
       if (!lifetime.accepts(event) || roomDisabled || confirmedListScopeRef.current !== groupStorageKey) return;
-      if (inVoice) playSound(event.soundId);
+      if (inVoice) playSound(event.soundId, event.filename);
     };
     const onNormalized = ({
       roomId: eventRoomId,
@@ -532,6 +570,8 @@ function RoomSoundPackPanel({
       originalFilename: string;
     }) => {
       if (!observeRoomEvent({ roomId: eventRoomId })) return;
+      stopPlaybacks(entry => entry.soundId === soundId);
+      cache.invalidate(soundId);
       setPacks((previous) =>
         previous.map((sound) =>
           sound.id === soundId ? { ...sound, filename, originalFilename } : sound,
@@ -542,23 +582,8 @@ function RoomSoundPackPanel({
       if (!observeRoomEvent({ roomId: eventRoomId })) return;
       setPacks((previous) => previous.filter((sound) => sound.id !== soundId));
       setFavoriteIds((previous) => previous.filter((id) => id !== soundId));
-      setPlayingId((current) => {
-        if (current !== soundId) return current;
-        const playing = audioRef.current;
-        if (playing) {
-          // 与 playSound 同理：先摘回调再清空 src，避免过期 error 再次触发。
-          playing.onended = null;
-          playing.onerror = null;
-          playing.pause();
-          playing.src = '';
-        }
-        audioRef.current = null;
-        playbackRequestRef.current += 1;
-        playbackAbortRef.current?.abort();
-        if (audioObjectUrlRef.current) URL.revokeObjectURL(audioObjectUrlRef.current);
-        audioObjectUrlRef.current = null;
-        return null;
-      });
+      stopPlaybacks(entry => entry.soundId === soundId);
+      cache.invalidate(soundId);
       setPendingRename((current) => (current?.id === soundId ? null : current));
     };
     const onRenamed = ({ soundId, name, roomId: eventRoomId }: { soundId: string; name: string; roomId?: string; }) => {
@@ -580,7 +605,7 @@ function RoomSoundPackPanel({
       socket.off('soundpack:deleted', onDeleted);
       socket.off('soundpack:renamed', onRenamed);
     };
-  }, [socket, playSound, inVoice, saveGroups, roomDisabled, groupStorageKey]);
+  }, [socket, playSound, inVoice, saveGroups, roomDisabled, groupStorageKey, stopPlaybacks, cache]);
 
   const handlePlay = (sound: Soundpack) => {
     const lifetime = lifetimeRef.current;
@@ -1032,6 +1057,13 @@ function RoomSoundPackPanel({
     ? createPortal(<div ref={sortable.overlayRef} className="soundpack-group-drag-line" style={sortable.overlayStyle} aria-hidden="true"><span /></div>, document.body)
     : null;
 
+  const overlapToggle = (
+    <label className="soundpack-overlap-toggle" title="仅影响本机听到的语音包">
+      <input type="checkbox" checked={allowOverlap} onChange={event => updateSoundpackOverlap(event.target.checked)} />
+      <span>重叠播放</span>
+    </label>
+  );
+
   if (compact) {
     const compactPopoverStyle = popoverPosition
       ? {
@@ -1171,6 +1203,7 @@ function RoomSoundPackPanel({
                   aria-label="语音包音量"
                 />
                 <output>{soundpackVolume}%</output>
+                {overlapToggle}
               </div>
 
               <div className="soundpack-management-list" ref={soundpackScrollRef} data-soundpack-scroll>
@@ -1191,7 +1224,7 @@ function RoomSoundPackPanel({
                         {(groupIndex > 0 || (sortable.keyboardId === group.id && sortable.draggingGroupId === group.id)) && groupDivider(group.id)}
                         <div className="soundpack-items soundpack-group-items">
                           {group.soundIds.flatMap((id) => packsById.get(id) ? [packsById.get(id)!] : []).map((sound, index) => {
-                            const playing = playingId === sound.id;
+                            const playing = playingIds.has(sound.id);
                             const favoriteIndex = favoriteIds.indexOf(sound.id);
                             if (sound.id === sortable.draggingId && !sortable.keyboardId) {
                               return (
@@ -1516,13 +1549,13 @@ function RoomSoundPackPanel({
                   step="1"
                   value={soundpackVolume}
                   onChange={(event) => updateSoundpackVolume(Number(event.target.value))}
-                  className="h-1.5 min-w-24 flex-1 cursor-pointer accent-cyan-300"
+                  className="h-1.5 min-w-0 flex-1 cursor-pointer accent-cyan-300"
                   aria-label="本机语音包音量"
                 />
                 <span className="w-10 text-right text-sm tabular-nums text-cyan-100/75">
                   {soundpackVolume}%
                 </span>
-                <span className="hidden text-xs text-white/30 sm:inline">仅影响此设备</span>
+                {overlapToggle}
               </div>
 
               <div className="overflow-y-auto p-5" ref={soundpackScrollRef} data-soundpack-scroll>
@@ -1548,7 +1581,7 @@ function RoomSoundPackPanel({
                         {(groupIndex > 0 || (sortable.keyboardId === group.id && sortable.draggingGroupId === group.id)) && groupDivider(group.id)}
                         <div className="soundpack-group-items grid grid-cols-2 gap-3 sm:grid-cols-3">
                           {group.soundIds.flatMap((id) => packsById.get(id) ? [packsById.get(id)!] : []).map((sound, index) => {
-                            const playing = playingId === sound.id;
+                            const playing = playingIds.has(sound.id);
                             if (sound.id === sortable.draggingId && !sortable.keyboardId) {
                               return (
                                 <div
