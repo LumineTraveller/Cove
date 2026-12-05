@@ -59,12 +59,14 @@ export function ZoomableScreenVideo({
   interaction,
   overlay,
   onTap,
+  showVideo = true,
   showZoomControl = true,
 }: {
   streamURL: string;
   interaction?: ScreenTouchInteraction;
   overlay?: (viewport: Size, video?: Size) => ReactNode;
   onTap?: () => void;
+  showVideo?: boolean;
   showZoomControl?: boolean;
 }) {
   const surfaceRef = useRef<View>(null);
@@ -358,22 +360,24 @@ export function ZoomableScreenVideo({
             },
           ]}
         >
-          <RTCView
-            streamURL={streamURL}
-            objectFit="contain"
-            mirror={false}
-            style={StyleSheet.absoluteFill}
-            onDimensionsChange={event => {
-              const { width, height } = event.nativeEvent;
-              if (width > 0 && height > 0) {
-                video.current = { width, height };
-                setVideoSize({ width, height });
-                apply(
-                  clampZoom(transform.current, viewport.current, video.current),
-                );
-              }
-            }}
-          />
+          {showVideo && (
+            <RTCView
+              streamURL={streamURL}
+              objectFit="contain"
+              mirror={false}
+              style={StyleSheet.absoluteFill}
+              onDimensionsChange={event => {
+                const { width, height } = event.nativeEvent;
+                if (width > 0 && height > 0) {
+                  video.current = { width, height };
+                  setVideoSize({ width, height });
+                  apply(
+                    clampZoom(transform.current, viewport.current, video.current),
+                  );
+                }
+              }}
+            />
+          )}
           {overlay?.(surfaceSize, videoSize)}
         </Animated.View>
       </View>

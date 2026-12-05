@@ -108,6 +108,15 @@ test('two-finger movement zooms, reset restores, and a new stream clears the old
   await act(async () => surface().props.onResponderGrant(pinchEvent(100)));
   await act(async () => surface().props.onResponderMove(pinchEvent(250)));
   expect(renderer.root.findAllByType(TouchableOpacity)).toHaveLength(1);
+  await act(async () => {
+    renderer.update(<ZoomableScreenVideo streamURL="stream-a" showVideo={false} />);
+  });
+  expect(renderer.root.findAllByType('RTCView' as any)).toHaveLength(0);
+  await act(async () => {
+    renderer.update(<ZoomableScreenVideo streamURL="stream-a" />);
+  });
+  expect(renderer.root.findAllByType('RTCView' as any)).toHaveLength(1);
+  expect(renderer.root.findAllByType(TouchableOpacity)).toHaveLength(1);
   await act(async () =>
     renderer.update(<ZoomableScreenVideo streamURL="stream-b" />),
   );

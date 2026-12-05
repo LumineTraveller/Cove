@@ -442,8 +442,13 @@ describe('room audio settings', () => {
   });
   test('fullscreen gives video the full stage and opens volume only on demand', async () => {
     await watch();
+    const videoSurfaces = () =>
+      renderer.root.findAllByType('ZoomableScreenVideo' as any)
+        .filter(node => node.props.showVideo !== false);
+    expect(videoSurfaces()).toHaveLength(1);
     await act(async () => button('全屏观看共享').props.onPress());
     const modal = audioModal();
+    expect(videoSurfaces()).toEqual([modal.findByType('ZoomableScreenVideo' as any)]);
     expect(modal.props.statusBarTranslucent).toBe(true);
     expect(modal.props.navigationBarTranslucent).toBe(true);
     expect(
@@ -464,6 +469,8 @@ describe('room audio settings', () => {
     expect(
       modal.findAllByProps({ accessibilityLabel: '共享屏幕音量' }),
     ).toHaveLength(0);
+    await act(async () => button('关闭全屏共享').props.onPress());
+    expect(videoSurfaces()).toHaveLength(1);
   });
   test('fullscreen idles both buttons and the volume panel until the video is tapped', async () => {
     await watch();

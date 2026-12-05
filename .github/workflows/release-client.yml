@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -38,8 +40,17 @@ jobs:
           if (-not (Select-String -Path RELEASE_NOTES.md -SimpleMatch "Cove v$version" -Quiet)) {
             throw "RELEASE_NOTES.md does not describe Cove v$version"
           }
-          $includeServer = if ($serverVersion -eq $version) { 'true' } else { 'false' }
-          "include_server=$includeServer" >> $env:GITHUB_OUTPUT
+          if ($serverVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid server version $serverVersion" }
+          $includeServer = $serverVersion -eq $version
+          $previousTag = git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' 'HEAD^' 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $previousServerJson = git show "${previousTag}:apps/server/package.json"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read server version from $previousTag" }
+            $previousServer = ($previousServerJson | ConvertFrom-Json).version
+            $includeServer = $includeServer -or $serverVersion -ne $previousServer
+          }
+          "include_server=$($includeServer.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "server_version=$serverVersion" >> $env:GITHUB_OUTPUT
 
       - name: Install dependencies
         run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com && npm run build:packages
@@ -132,6 +143,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INCLUDE_SERVER: ${{ steps.versions.outputs.include_server }}
+          SERVER_VERSION: ${{ steps.versions.outputs.server_version }}
         run: |
           $version = node -p "require('./apps/desktop/package.json').version"
           $installer = "apps/desktop/dist-app/Cove-Setup-$version.exe"
@@ -140,7 +152,7 @@ jobs:
           $integrityManifest = "apps/desktop/dist-app/Cove-Integrity-$version-win32-x64.json"
           $releaseAssets = @($installer, $blockmap, $manifest, $integrityManifest)
           if ($env:INCLUDE_SERVER -eq 'true') {
-            $serverInstaller = "apps/server/dist-app/Cove-Server-Setup-$version.exe"
+            $serverInstaller = "apps/server/dist-app/Cove-Server-Setup-$($env:SERVER_VERSION).exe"
             $releaseAssets += @($serverInstaller, "$serverInstaller.blockmap")
           }
 
@@ -191,7 +203,8 @@ jobs:
           }
           [IO.File]::WriteAllText((Join-Path $verifyAssets 'release.json'), ($releaseApi | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
           $verifyOptions = @('--allow-draft')
-          if ($env:INCLUDE_SERVER -ne 'true') { $verifyOptions += '--desktop-only' }
+          if ($env:INCLUDE_SERVER -eq 'true') { $verifyOptions += "--server-version=$env:SERVER_VERSION" }
+          else { $verifyOptions += '--desktop-only' }
           node tools/verify-release-integrity.cjs $verifyAssets @verifyOptions
           if ($LASTEXITCODE -ne 0) { throw "Actual installer payload does not match the official inventory" }
           gh release edit $tag --draft=false --latest --title "Cove v$version" --notes-file RELEASE_NOTES.md --repo $repo

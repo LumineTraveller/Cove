@@ -1220,6 +1220,42 @@
     "node_modules/yocto-queue": "0.1.0"
   },
   "nativeExtensionEvidence": {
+    "mobileScreenPlayback": {
+      "baseCommit": "da250489c2480019b3994bacf6cd6aad95a3f814",
+      "modifiedOriginal": [
+        {
+          "path": "apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenModule.java",
+          "baseSha256": "3ab335a531c53aca3abd1a8d81d63d38c0e4589568d9ad57e8896d35cf68be84",
+          "sha256": "824ffec1652abd6743783b194b1c1d0d86ca729dd1fc7505b97676a9322e25ff",
+          "reason": "Expose Android decoder limits, paired screen receiver delay, and renderer counters through the existing native module."
+        },
+        {
+          "path": "apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitorFactory.java",
+          "baseSha256": "a461ccf7e660375e50fdc33a6df10d99b53f59b88c130ff9544fb75c15a69645",
+          "sha256": "ee911fff29d1e0d3e34df3bc38f3feedfc015a637d5776e09d7eb03bd84624ff",
+          "reason": "Count only completed Android WebRTC surface swaps for observed screen tracks."
+        }
+      ]
+    },
+    "mobileAv1Viewer": {
+      "baseCommit": "da250489c2480019b3994bacf6cd6aad95a3f814",
+      "modifiedOriginal": [
+        {
+          "path": "apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitor.java",
+          "baseSha256": "a981998950bfb7e1e18f5269da171e4ec0b74bbdb0c1755be45ea8ba7579f716",
+          "sha256": "93f9370defa18d59267486dbe9082913ef7ed72be50395130559ec8985e70199",
+          "reason": "Use the platform AV1 decoder factory in the existing WebRTC peer connection when available."
+        },
+        {
+          "path": "apps/mobile/android/build-logic/src/test/java/com/cove/instrumentation/ScreenSharingVisitorTest.java",
+          "baseSha256": "3b024cec405bd71926bb9445b0ed0b7b048e1d1b5f8b2a396cf6e72bd8a8a23c",
+          "sha256": "b95a9d0cfc57873673232cade6bc415800b539bb1cd498e96e3858b7468aed17",
+          "reason": "Verify that the AV1 decoder factory is applied to the WebRTC builder in the pinned dependency."
+        }
+      ],
+      "newSources": ["apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenDecoderFactory.java"],
+      "nativeTests": ["apps/mobile/android/app/src/test/java/com/oney/WebRTCModule/CoveScreenDecoderFactoryTest.java"]
+    },
     "desktopRemoteInput": {
       "baseCommit": "6b0b18f65fbc32806e0748da133f24de632c5201",
       "path": "apps/desktop/electron/remote-input-helper.cs",

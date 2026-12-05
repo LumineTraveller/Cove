@@ -12,6 +12,11 @@
     .\scripts\publish-release-to-cloud.ps1 -Tag v2.1.11 -DesktopOnly
 
     发布 Windows 客户端及更新清单。
+
+.EXAMPLE
+    .\scripts\publish-release-to-cloud.ps1 -Tag v2.1.13 -ServerVersion 2.1.11
+
+    同步桌面客户端和独立版本号的服务端安装包。
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +24,8 @@ param(
     [ValidatePattern('^v\d+\.\d+\.\d+$')]
     [string]$Tag,
     [switch]$DesktopOnly,
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$ServerVersion,
     [string]$GitHubRepo = 'LumineTraveller/Cove',
     [ValidatePattern('^[A-Za-z0-9._@:-]+$')]
     [string]$SshTarget = 'Cove_server',
@@ -36,6 +43,7 @@ if ($PublicBaseUrl.Scheme -ne 'https' -or -not $PublicBaseUrl.Host -or $PublicBa
 }
 $publicBase = $PublicBaseUrl.AbsoluteUri.TrimEnd('/')
 $version = $Tag.Substring(1)
+if (-not $ServerVersion) { $ServerVersion = $version }
 $httpHelper = Join-Path $PSScriptRoot 'release-http.cjs'
 $expectedNames = @(
     'latest.yml',
@@ -43,7 +51,7 @@ $expectedNames = @(
     "Cove-Setup-$version.exe.blockmap"
 )
 if (-not $DesktopOnly) {
-    $expectedNames += @("Cove-Server-Setup-$version.exe", "Cove-Server-Setup-$version.exe.blockmap")
+    $expectedNames += @("Cove-Server-Setup-$ServerVersion.exe", "Cove-Server-Setup-$ServerVersion.exe.blockmap")
 }
 # Historical joint releases may predate the integrity manifest.
 $integrityManifestName = "Cove-Integrity-$version-win32-x64.json"
@@ -170,7 +178,7 @@ try {
     $stagedAssetPaths = ($selectedAssets | ForEach-Object { "'$staging/$($_.name)'" }) -join ' '
     $remoteCommands += "sudo install -m 0644 '$releaseDir/Cove-Setup-$version.exe' '$RemoteRoot/downloads/Cove-Setup.exe'"
     if (-not $DesktopOnly) {
-        $remoteCommands += "sudo install -m 0644 '$releaseDir/Cove-Server-Setup-$version.exe' '$RemoteRoot/downloads/Cove-Server-Setup.exe'"
+        $remoteCommands += "sudo install -m 0644 '$releaseDir/Cove-Server-Setup-$ServerVersion.exe' '$RemoteRoot/downloads/Cove-Server-Setup.exe'"
     }
     $remoteCommands += @(
         "cd '$releaseDir' && sha256sum -c '$staging/SHA256SUMS'",

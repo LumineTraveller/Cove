@@ -4,6 +4,9 @@ import { useVoiceTeardown } from './voice/useVoiceTeardown';
 import { useMediaTransports } from './transport/useMediaTransports';
 import { useMobileScreenShare } from './screen/useMobileScreenShare';
 import { useScreenViewing } from './screen/useScreenViewing';
+import { useScreenPlayback } from './screen/useScreenPlayback';
+import { useScreenReceiveDiagnostics } from './diagnostics/screenReceiveDiagnostics';
+import type { MobileDiagnosticsInput } from './diagnostics/mobileDiagnostics';
 import { useVolumeControls } from './audio/useVolumeControls';
 import { useAudioDevices } from './audio/useAudioDevices';
 import { useVoiceJoin } from './voice/useVoiceJoin';
@@ -128,6 +131,9 @@ export function useMobileMedia(
   const pendingScreenAudioByPeer = useRef(new Map<string, string>());
   const watchingScreenPeerRef = useRef<string | null>(null);
   const screenReceiveVolumeRef = useRef(1);
+  const screenPlayback = useScreenPlayback(socket, roomId, availableScreensRef, consumers);
+  const screenStats = useScreenReceiveDiagnostics(remoteScreen, remoteScreen
+    ? consumers.current.get(remoteScreen.consumerId)?.consumer : undefined);
   const { storeAvailableScreen, removeAvailableScreen, clearAvailableScreens } =
     useAvailableScreens({
       setAvailableScreens,
@@ -181,6 +187,7 @@ export function useMobileMedia(
     sendTransport, recvTransport, teardown, setConnectionState, setError,
   });
   const { setupDevice, removeConsumer, consumeProducer } = useMediaTransports({
+    updateScreenPlayout: screenPlayback.update,
     deviceRef,
     sendTransport,
     recvTransport,
@@ -350,8 +357,20 @@ export function useMobileMedia(
       if (!inVoiceRef.current) return;
       await consumeProducer(producerId, peerId, kind, appData);
     };
-    const onConsumerClosed = ({ consumerId }: { consumerId: string }) =>
+    const onConsumerClosed = ({ consumerId, mobileVariantClosed }: {
+      consumerId: string; mobileVariantClosed?: boolean;
+    }) => {
+      const entry = consumers.current.get(consumerId);
       removeConsumer(consumerId);
+      if (!mobileVariantClosed || entry?.sourceType !== 'screen' ||
+          watchingScreenPeerRef.current !== entry.socketId ||
+          availableScreensRef.current.get(entry.socketId)?.videoProducerId !== entry.producerId) return;
+      const isCurrent = captureWatchGuard(entry.socketId);
+      void consumeProducer(entry.producerId, entry.socketId, 'video',
+        { type: 'screen', forceOriginal: true }, isCurrent).then(ok => {
+        if (!ok && isCurrent()) stopWatchingScreen();
+      });
+    };
     const onProducerClosed = ({
       producerId,
       peerId,
@@ -544,6 +563,26 @@ export function useMobileMedia(
     socket.emit('voice:mute-state', { roomId, muted: selfMutedRef.current });
   }, [roomId, socket]);
 
+  const collectMediaDiagnostics = async (): Promise<MobileDiagnosticsInput> => {
+    const viewing = screenStats();
+    return {
+      stage: { inVoice, watching: !!remoteScreen, sharing: screenShare.sharingScreen },
+      stats: {
+        send: null,
+        receive: viewing?.rtc,
+        screenSend: await screenShare.collectScreenStats().catch(() => null),
+      },
+      screenEncoder: screenShare.collectScreenEncodingDiagnostics(),
+      server: null,
+      ...(remoteScreen ? { screenReceive: {
+        playback: remoteScreen.playback,
+        playout: screenPlayback.describe(remoteScreen.socketId),
+        current: viewing?.recent.at(-1),
+        recent: [...(viewing?.recent ?? [])],
+      } } : {}),
+    };
+  };
+
   return {
     ...screenShare,
     screenWatchingBusy,
@@ -553,6 +592,8 @@ export function useMobileMedia(
     isForceMuted,
     voiceMembers,
     remoteScreen,
+    collectMediaDiagnostics,
+    setScreenRemoteControlActive: screenPlayback.setRemoteControlActive,
     availableScreens,
     applicationAudioShares,
     setApplicationAudioVolume,

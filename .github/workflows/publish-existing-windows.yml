@@ -88,8 +88,12 @@ jobs:
           $release = gh api $details.apiUrl | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or -not $release.draft -or $release.prerelease -or $release.tag_name -cne $tag) { throw 'Invalid draft metadata' }
           $version = $tag.Substring(1)
+          $serverData = gh api "repos/$repo/contents/apps/server/package.json?ref=$($run.head_sha)" --jq '.content'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the server version from the tested commit' }
+          $serverVersion = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($serverData -join ''))) | ConvertFrom-Json).version
+          if ($serverVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid tested server version' }
           $names = @("Cove-Setup-$version.exe", "Cove-Setup-$version.exe.blockmap", 'latest.yml',
-            "Cove-Server-Setup-$version.exe", "Cove-Server-Setup-$version.exe.blockmap", "Cove-Integrity-$version-win32-x64.json")
+            "Cove-Server-Setup-$serverVersion.exe", "Cove-Server-Setup-$serverVersion.exe.blockmap", "Cove-Integrity-$version-win32-x64.json")
           if ($release.assets.Count -ne $names.Count) { throw 'Unexpected existing assets' }
           foreach ($name in $names) {
             $asset = @($release.assets | Where-Object name -ceq $name)
@@ -107,6 +111,7 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "tag_object=$tagObject" >> $env:GITHUB_OUTPUT
           "assets=$assets" >> $env:GITHUB_OUTPUT
+          "server_version=$serverVersion" >> $env:GITHUB_OUTPUT
           "api_url=$($details.apiUrl)" >> $env:GITHUB_OUTPUT
           Write-Output "Validated source run $runId at $($run.head_sha); reusing $($release.assets.Count) existing assets. No rebuild."
 
@@ -117,8 +122,9 @@ jobs:
         shell: pwsh
         env:
           ASSET_DIRECTORY: ${{ steps.source.outputs.assets }}
+          SERVER_VERSION: ${{ steps.source.outputs.server_version }}
         run: |
-          node tools/verify-release-integrity.cjs $env:ASSET_DIRECTORY --allow-draft
+          node tools/verify-release-integrity.cjs $env:ASSET_DIRECTORY --allow-draft "--server-version=$env:SERVER_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Existing assets failed payload verification' }
 
       - name: Publish the unchanged verified draft

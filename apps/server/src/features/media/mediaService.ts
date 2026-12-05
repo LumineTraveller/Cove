@@ -5,6 +5,7 @@ import { peers } from './ms';
 import { summarizeRtpStat, summarizeTransportStat } from './mediaDiagnostics';
 
 import { OnDemandMediaType } from '../../models';
+import { mobileParent } from './mobileScreenVariant';
 
 export interface CreateMediaServiceDependencies {
   readonly isSocketMuted: (roomId: string, socketId: string) => boolean;
@@ -17,6 +18,7 @@ export interface CreateMediaServiceDependencies {
 }
 
 export function createMediaService(deps: CreateMediaServiceDependencies) {
+  const mobileIdle = new WeakMap<object, ReturnType<typeof setTimeout>>();
   function onDemandMediaType(value: unknown): OnDemandMediaType | null {
     return value === 'screen' || value === 'screen-audio' ? value : null;
   }
@@ -72,7 +74,8 @@ export function createMediaService(deps: CreateMediaServiceDependencies) {
         .filter((consumer) => {
           const owner = findProducerOwner(consumer.producerId);
           return (
-            (owner?.producer.appData as Record<string, unknown> | undefined)?.type === 'screen'
+            (owner?.producer.appData as Record<string, unknown> | undefined)?.type === 'screen' ||
+            !!mobileParent(owner?.producer)
           );
         })
         .map(async (consumer) => {
@@ -111,20 +114,48 @@ export function createMediaService(deps: CreateMediaServiceDependencies) {
   function syncOnDemandProducer(producerId: string) {
     const owner = findProducerOwner(producerId);
     if (!owner) return;
+    const parentId = mobileParent(owner.producer);
+    if (parentId) {
+      const producer = owner.producer;
+      const timer = mobileIdle.get(producer);
+      if (timer) clearTimeout(timer);
+      mobileIdle.delete(producer);
+      const inUse = () => [...peers.values()].some(peer => [...peer.consumers.values()].some(
+        consumer => !consumer.closed && consumer.producerId === producerId,
+      ));
+      if (!inUse()) {
+        const expire = setTimeout(() => {
+          mobileIdle.delete(producer);
+          if (producer.closed || inUse()) return;
+          producer.close();
+          deps.io.to(owner.socketId).emit('screen:mobile-track-close', { producerId });
+        }, 5000);
+        expire.unref();
+        mobileIdle.set(producer, expire);
+      }
+      syncOnDemandProducer(parentId);
+      return;
+    }
     const sourceType = onDemandMediaType((owner.producer.appData as Record<string, unknown>).type);
     if (!sourceType) return;
 
-    let viewerCount = 0;
+    const variants = sourceType === 'screen' ? new Set([...owner.peer.producers.values()]
+      .filter(producer => mobileParent(producer) === producerId).map(producer => producer.id)) : undefined;
+    let directCount = 0;
+    let mobileCount = 0;
     for (const peer of peers.values()) {
       for (const consumer of peer.consumers.values()) {
-        if (!consumer.closed && consumer.producerId === producerId) viewerCount += 1;
+        if (consumer.closed) continue;
+        if (consumer.producerId === producerId) directCount += 1;
+        else if (variants?.has(consumer.producerId)) mobileCount += 1;
       }
     }
     const forceMuted =
       sourceType === 'screen-audio' &&
       !!owner.peer.roomId &&
       deps.isSocketMuted(owner.peer.roomId, owner.socketId);
-    const active = viewerCount > 0 && !forceMuted;
+    const viewerCount = directCount + mobileCount;
+    const active = directCount > 0 && !forceMuted;
     if (active) owner.producer.resume().catch(() => {});
     else owner.producer.pause().catch(() => {});
 

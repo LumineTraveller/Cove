@@ -1,9 +1,58 @@
 package com.oney.WebRTCModule;
 import com.facebook.react.bridge.*;
+import java.lang.reflect.Method;
+import org.webrtc.CoveReceiverPlayout;
+import org.webrtc.PeerConnection;
+import org.webrtc.RtpReceiver;
 
 public final class CoveScreenModule extends ReactContextBaseJavaModule {
     public CoveScreenModule(ReactApplicationContext context) { super(context); }
     @Override public String getName() { return "CoveScreen"; }
+    @ReactMethod public void getScreenDecoderLimits(Promise promise) {
+        try { promise.resolve(CoveScreenDecoderLimits.read()); }
+        catch (RuntimeException error) { promise.reject("SCREEN_DECODER", error.getMessage(), error); }
+    }
+    @ReactMethod public void observeScreenFrames(String trackId, boolean enabled, Promise promise) {
+        CoveScreenRenderStats.observe(trackId, enabled);
+        promise.resolve(null);
+    }
+    @ReactMethod public void readScreenFrames(String trackId, Promise promise) {
+        promise.resolve(CoveScreenRenderStats.read(trackId));
+    }
+    @ReactMethod public void setScreenPlayoutDelay(int connectionId, String videoId, String audioId,
+                                                    int targetMs, Promise promise) {
+        ThreadUtils.runOnExecutor(() -> {
+            try {
+                WebRTCModule module = getReactApplicationContext().getNativeModule(WebRTCModule.class);
+                if (module == null || targetMs < -1 || targetMs > 120) {
+                    promise.resolve(false);
+                    return;
+                }
+                Method find = WebRTCModule.class.getDeclaredMethod("getPeerConnection", int.class);
+                find.setAccessible(true);
+                PeerConnection connection = (PeerConnection) find.invoke(module, connectionId);
+                if (connection == null) {
+                    promise.resolve(false);
+                    return;
+                }
+                RtpReceiver video = null;
+                RtpReceiver audio = null;
+                for (RtpReceiver receiver : connection.getReceivers()) {
+                    if (receiver.id().equals(videoId) && "video".equals(receiver.track().kind())) video = receiver;
+                    if (receiver.id().equals(audioId) && "audio".equals(receiver.track().kind())) audio = receiver;
+                }
+                if ((videoId != null && video == null) || (audioId != null && audio == null) ||
+                    (video == null && audio == null)) {
+                    promise.resolve(false);
+                    return;
+                }
+                CoveReceiverPlayout.apply(video, audio, targetMs);
+                promise.resolve(true);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                promise.reject("SCREEN_PLAYOUT", error.getMessage(), error);
+            }
+        });
+    }
     @ReactMethod public void getScreenEncoderCapabilities(Promise promise) {
         ThreadUtils.runOnExecutor(() -> {
             try { promise.resolve(CoveScreenRuntime.encoderCapabilities(getReactApplicationContext())); }

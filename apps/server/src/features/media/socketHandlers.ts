@@ -6,6 +6,9 @@ import { OnDemandMediaType } from '../../models';
 import { mediaGeneration, beginTransportRequest } from './mediaLifecycle';
 import { markScreenReplacement, screenPlaybackPolicy, screenProducerClosure } from './screenPublication';
 import { bindTransportIceRestart, restartTransportIce } from './transportIceRestart';
+import { chooseMobileScreenQuality, parseScreenDecodeLimits } from './mobileScreenQuality';
+import { mediaCodec, mobileParent, MOBILE_SCREEN_SOURCE, requestMobileScreenVariant } from './mobileScreenVariant';
+import type { ScreenPlaybackSelection } from '@cove/contracts';
 
 export interface RegisterMediaSocketHandlersDependencies {
   readonly mediaRouter?: Pick<import('mediasoup').types.Router, 'createWebRtcTransport' | 'canConsume'>;
@@ -281,10 +284,18 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
       if (!transport) return cb({ error: 'transport not found' });
       if (
         transport === peer.screenSendTransport &&
-        !['screen', 'screen-audio'].includes((appData as { type?: string })?.type ?? '')
+        !['screen', 'screen-audio', MOBILE_SCREEN_SOURCE].includes((appData as { type?: string })?.type ?? '')
       ) {
         return cb({ error: '共享通道仅用于屏幕及共享音频' });
       }
+      const metadata = (appData ?? {}) as Record<string, unknown>;
+      const variant = metadata.type === MOBILE_SCREEN_SOURCE;
+      const parent = variant && typeof metadata.parentProducerId === 'string'
+        ? peer.producers.get(metadata.parentProducerId) : undefined;
+      const validParent = () => parent && !parent.closed && peer.producers.get(parent.id) === parent &&
+        parent.appData.type === 'screen' && parent.appData.mobilePlayback === true;
+      if (variant && (kind !== 'video' || transport !== peer.screenSendTransport || !validParent()))
+        return cb({ error: '屏幕共享已结束' });
 
       let createdProducer: import('mediasoup').types.Producer | undefined;
       try {
@@ -294,7 +305,8 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           appData: appData as never,
         });
         createdProducer = producer;
-        if (!sessionIsCurrent(peer, roomId, generation) || transport.closed) {
+        if (!sessionIsCurrent(peer, roomId, generation) || transport.closed ||
+            (variant && (!validParent() || !['h264', 'vp8'].includes(mediaCodec(producer))))) {
           producer.close();
           return cb({ error: '语音会话已结束' });
         }
@@ -312,6 +324,8 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           for (const [existingId, existing] of peer.producers) {
             const existingAppData = existing.appData as Record<string, unknown>;
             if (existingAppData.type !== sourceType) continue;
+            if (variant && (mobileParent(existing) !== parent?.id || mediaCodec(existing) !== mediaCodec(producer)))
+              continue;
             if (sourceType === 'screen' && existingAppData.remoteControlActive === true)
               producerAppData.remoteControlActive = true;
             markScreenReplacement(existing, producerAppData.shareSessionId);
@@ -337,9 +351,15 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         const demandType = deps.onDemandMediaType(sourceType);
 
         const producerRoomId = peer.roomId;
-        if (producerRoomId) deps.broadcastRoomMembers(producerRoomId);
+        if (producerRoomId && !variant) deps.broadcastRoomMembers(producerRoomId);
         producer.observer.on('close', () => {
           peer.producers.delete(producer.id);
+          if (variant) return;
+          if (sourceType === 'screen') {
+            for (const child of peer.producers.values()) {
+              if (mobileParent(child) === producer.id) child.close();
+            }
+          }
           if (producerRoomId) deps.broadcastRoomMembers(producerRoomId);
           if (!demandType || !producerRoomId) return;
           if (demandType === 'screen')
@@ -389,7 +409,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         }
 
         // 通知同房间其他人有新 producer
-        if (roomId) {
+        if (roomId && !variant) {
           const voiceSet = deps.voiceRooms.get(roomId) ?? new Set();
           for (const mid of voiceSet) {
             if (mid !== deps.socket.id) {
@@ -404,7 +424,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         }
 
         cb({ producerId: producer.id });
-        if (demandType) deps.syncOnDemandProducer(producer.id);
+        if (demandType || variant) deps.syncOnDemandProducer(producer.id);
       } catch (e: unknown) {
         createdProducer?.close();
         if (createdProducer) peer.producers.delete(createdProducer.id);
@@ -444,7 +464,9 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
   deps.socket.on(
     'ms:consume',
     async (
-      { producerId, rtpCapabilities }: { producerId: string; rtpCapabilities: unknown },
+      { producerId, rtpCapabilities, screenDecodeLimits }: {
+        producerId: string; rtpCapabilities: unknown; screenDecodeLimits?: unknown;
+      },
       cb: (res: unknown) => void,
     ) => {
       const peer = peers.get(deps.socket.id);
@@ -454,68 +476,107 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
       const generation = mediaGeneration(peer);
 
       const owner = deps.findProducerOwner(producerId);
-      if (!owner || !peer.roomId || owner.peer.roomId !== peer.roomId)
+      if (!owner || !peer.roomId || owner.peer.roomId !== peer.roomId || mobileParent(owner.producer))
         return cb({ error: 'producer is not in your room' });
 
+      const parent = owner.producer;
+      const isScreen = parent.appData.type === 'screen' && parent.kind === 'video';
+      const current = () => sessionIsCurrent(peer, roomId, generation) && !transport.closed &&
+        peer.recvTransport === transport && owner.peer.roomId === roomId &&
+        peers.get(owner.socketId) === owner.peer && !parent.closed &&
+        owner.peer.producers.get(producerId) === parent;
+      let consumer: import('mediasoup').types.Consumer | undefined;
       try {
-        if (!(deps.mediaRouter ?? router).canConsume({ producerId, rtpCapabilities: rtpCapabilities as never }))
+        const canConsume = (id: string) => (deps.mediaRouter ?? router).canConsume({
+          producerId: id, rtpCapabilities: rtpCapabilities as never,
+        });
+        let selected = parent;
+        let temporalLayer: number | undefined;
+        const limits = isScreen ? parseScreenDecodeLimits(screenDecodeLimits) : [];
+        if (limits.length) {
+          const quality = chooseMobileScreenQuality({
+            codec: mediaCodec(parent), width: parent.appData.outputWidth, height: parent.appData.outputHeight,
+            fps: parent.appData.maxFps, producerType: parent.type,
+            scalabilityMode: parent.rtpParameters.encodings?.[0]?.scalabilityMode,
+            adaptive: parent.appData.mobilePlayback === true, limits,
+          });
+          if (quality.mode === 'temporal-layer') temporalLayer = quality.temporalLayer;
+          if (quality.mode === 'mobile') {
+            for (const codec of quality.codecs) {
+              const variant = await requestMobileScreenVariant(deps.io, owner.socketId, parent, owner.peer.producers, codec);
+              if (!current()) return cb({ error: '语音会话已结束' });
+              if (variant && !variant.closed && canConsume(variant.id)) {
+                selected = variant;
+                break;
+              }
+            }
+          }
+        }
+        if (!canConsume(selected.id))
           return cb({ error: 'cannot consume' });
-        const consumer = await transport.consume({
-          producerId,
+        const created = await transport.consume({
+          producerId: selected.id,
           rtpCapabilities: rtpCapabilities as never,
           paused: true, // 客户端设置好之后再 resume
+          ...(temporalLayer !== undefined ? { preferredLayers: { spatialLayer: 0, temporalLayer } } : {}),
         });
 
-        if (!sessionIsCurrent(peer, roomId, generation) || transport.closed ||
-            peer.recvTransport !== transport || owner.peer.roomId !== roomId ||
-            peers.get(owner.socketId) !== owner.peer || owner.producer.closed ||
-            owner.peer.producers.get(producerId) !== owner.producer) {
-          consumer.close();
+        consumer = created;
+        if (!current() || selected.closed || owner.peer.producers.get(selected.id) !== selected) {
+          created.close();
           return cb({ error: '语音会话已结束' });
         }
-        peer.consumers.set(consumer.id, consumer);
+        peer.consumers.set(created.id, created);
 
-        const consumedSourceType = (owner.producer.appData as Record<string, unknown>).type;
-        if (consumedSourceType === 'screen') {
-          consumer.on('score', (score) => {
+        if (isScreen) {
+          created.on('score', (score) => {
             console.log(
               '[media-diag] consumer-score',
               JSON.stringify({
                 peerId: deps.socket.id.slice(0, 8),
-                consumerId: consumer.id,
-                producerId,
+                consumerId: created.id,
+                producerId: selected.id,
                 score,
               }),
             );
           });
         }
 
-        consumer.on('transportclose', () => {
-          peer.consumers.delete(consumer.id);
-          deps.syncOnDemandProducer(producerId);
+        created.on('transportclose', () => {
+          peer.consumers.delete(created.id);
+          deps.syncOnDemandProducer(selected.id);
         });
-        consumer.on('producerclose', () => {
-          peer.consumers.delete(consumer.id);
+        created.on('producerclose', () => {
+          peer.consumers.delete(created.id);
           deps.socket.emit('ms:consumer-closed', {
-            consumerId: consumer.id,
+            consumerId: created.id,
             producerId,
             peerId: owner.socketId,
-            ...screenProducerClosure(owner.producer),
+            ...screenProducerClosure(parent),
+            ...(selected !== parent && !parent.closed ? { mobileVariantClosed: true } : {}),
           });
+          if (selected !== parent) deps.syncOnDemandProducer(producerId);
         });
 
         // Use the current policy even if it changed while this viewer joined voice.
-        if (consumedSourceType === 'screen')
-          deps.socket.emit('screen:playback-policy', screenPlaybackPolicy(owner.socketId, owner.producer));
+        if (isScreen)
+          deps.socket.emit('screen:playback-policy', screenPlaybackPolicy(owner.socketId, parent));
+        const screenPlayback: ScreenPlaybackSelection | undefined = limits.length ? {
+          mode: selected !== parent ? 'mobile' : temporalLayer !== undefined ? 'temporal-layer' : 'original',
+          codec: mediaCodec(selected),
+          ...(temporalLayer !== undefined ? { temporalLayer } : {}),
+        } : undefined;
         cb({
-          id: consumer.id,
-          producerId,
-          kind: consumer.kind,
-          rtpParameters: consumer.rtpParameters,
-          appData: consumer.appData,
+          id: created.id,
+          producerId: selected.id,
+          kind: created.kind,
+          rtpParameters: created.rtpParameters,
+          appData: created.appData,
+          ...(screenPlayback ? { screenPlayback } : {}),
         });
-        deps.syncOnDemandProducer(producerId);
+        deps.syncOnDemandProducer(selected.id);
       } catch (e: unknown) {
+        if (consumer) deps.closePeerConsumer(deps.socket.id, consumer.id);
         cb({ error: String(e) });
       }
     },

@@ -137,8 +137,10 @@ export function MobileDiagnostics({
     encodingPerformance.framesPerSecond ??
     undefined;
   const ready = sending ? report?.screenEncoder?.ready : undefined;
-  const display = (value: number | undefined, unit = '') =>
-    value === undefined ? '未提供' : `${Math.round(value * 10) / 10}${unit}`;
+  const viewing = report?.screenReceive;
+  const receive = viewing?.current;
+  const display = (value: number | null | undefined, unit = '') =>
+    value == null ? '未采集' : `${Math.round(value * 10) / 10}${unit}`;
   return (
     <Modal
       visible={visible}
@@ -149,10 +151,7 @@ export function MobileDiagnostics({
       <SafeAreaView style={styles.overlay}>
         <View style={styles.card}>
           <ScrollView contentContainerStyle={styles.content}>
-            <Text style={styles.title}>媒体状态</Text>
-            <Text style={styles.hint}>
-              显示设备提供的实际数据。刷新两次可计算码率、发送帧率与每帧编码耗时；未提供的指标保持空缺。
-            </Text>
+            <Text style={styles.title}>媒体诊断</Text>
             {busy && <ActivityIndicator color={colors.blue} />}
             {report && (
               <>
@@ -161,12 +160,30 @@ export function MobileDiagnostics({
                   {new Date(report.sampledAt).toLocaleTimeString('zh-CN')}
                 </Text>
                 <Text style={styles.hint}>
-                  RTT 是手机与 SFU 的往返时间，不是采集到显示的端到端延迟。
+                  RTT 衡量手机与转发服务器之间的往返时延。
                 </Text>
                 <View style={styles.metrics}>
                   <Text style={styles.metric}>
                     RTT　{display(mobileRoundTripTimeMs(report) ?? undefined, ' ms')}
                   </Text>
+                  {viewing && (
+                    <>
+                      <Text style={styles.metric}>
+                        码流　{viewing.playback?.mode === 'mobile' ? '手机适配' :
+                          viewing.playback?.mode === 'temporal-layer' ? '基础帧率层' : '原始共享'}
+                        {'　'}{video?.codec?.split('/')[1]?.toUpperCase() ?? viewing.playback?.codec?.toUpperCase()}
+                      </Text>
+                      <Text style={styles.metric}>解码器　{video?.decoderImplementation ?? '未采集'}</Text>
+                      <Text style={styles.metric}>收帧　{display(receive?.receivedFps, ' FPS')}</Text>
+                      <Text style={styles.metric}>解码　{display(receive?.decodedFps, ' FPS')}</Text>
+                      <Text style={styles.metric}>出屏　{display(receive?.presentedFps, ' FPS')}</Text>
+                      <Text style={styles.metric}>解码耗时　{display(receive?.decodeMsPerFrame, ' ms／帧')}</Text>
+                      <Text style={styles.metric}>最长出屏间隔　{display(receive?.longestPresentGapMs, ' ms')}</Text>
+                      <Text style={styles.metric}>平滑观看　{viewing.playout.targetMs < 0 ? '关闭'
+                        : viewing.playout.appliedMs === viewing.playout.targetMs
+                        ? `${viewing.playout.targetMs} ms` : '等待应用'}</Text>
+                    </>
+                  )}
                   <Text style={styles.metric}>
                     视频方向　
                     {sending
@@ -258,11 +275,8 @@ export function MobileDiagnostics({
                       : `${(bitrate / 1000).toFixed(1)} kbps`}
                   </Text>
                   <Text style={styles.metric}>
-                    收到／送出的视频帧　
-                    {display(
-                      video?.values.framesDecoded ??
-                        video?.values.framesEncoded,
-                    )}
+                    {sending ? '累计编码帧' : '累计收帧'}　
+                    {display(sending ? video?.values.framesEncoded : video?.values.framesReceived)}
                   </Text>
                   <Text style={styles.metric}>
                     丢包计数　{display(video?.values.packetsLost)}

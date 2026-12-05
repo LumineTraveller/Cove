@@ -34,6 +34,12 @@ class SoundpackCodecTestRunner : Instrumentation() {
         finish(0, result)
         return
       }
+      if (suite == "screenPlayback") {
+        result.putString("stream", com.oney.WebRTCModule.CoveReceiverPlayoutNativeTest.run(targetContext))
+        result.putInt("passed", 1)
+        finish(0, result)
+        return
+      }
       directory = File(targetContext.cacheDir, "soundpack-codec-test-${UUID.randomUUID()}").apply { check(mkdirs()) }
       val rate = 48000
       val pcm = ByteBuffer.allocate(rate * 2).order(ByteOrder.LITTLE_ENDIAN).apply {

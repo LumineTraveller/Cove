@@ -37,9 +37,15 @@ public class ScreenSharingVisitorTest {
                 if (insn instanceof MethodInsnNode) {
                     String owner = ((MethodInsnNode) insn).owner;
                     if (owner.equals(ScreenSharingVisitor.RUNTIME) || owner.equals(ScreenSharingVisitor.VIDEO_SOURCE_RUNTIME)) hooks++;
+                    if (owner.equals(ScreenSharingVisitor.DECODER_FACTORY)) {
+                        assertEquals("<init>", method.name);
+                        assertEquals("preferHardwareAv1", ((MethodInsnNode) insn).name);
+                        assertEquals("setVideoDecoderFactory", ((MethodInsnNode) insn.getNext()).name);
+                        hooks++;
+                    }
                 }
             }
-            assertEquals(target, target.equals(ScreenSharingVisitor.MODULE) ? 4 : 1, hooks);
+            assertEquals(target, target.equals(ScreenSharingVisitor.MODULE) ? 5 : 1, hooks);
             assertThrows(IllegalStateException.class, () -> transform(target, patched));
         }
     }

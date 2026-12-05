@@ -16,6 +16,101 @@ function deferred<TValue>() {
   return { promise, resolve };
 }
 
+test('one screen can serve the primary stream and an independent phone stream', { timeout: 18_000 }, async t => {
+  const worker = await createWorker({ logLevel: 'error' });
+  const router = await worker.createRouter({ mediaCodecs: [
+    { kind: 'video', mimeType: 'video/AV1', clockRate: 90000 },
+    { kind: 'video', mimeType: 'video/VP8', clockRate: 90000 },
+  ] });
+  const http = createServer();
+  const io = new Server(http);
+  const media = createMediaService({ io, isSocketMuted: () => false });
+  const roomId = 'mobile-quality-room';
+  const members = new Set<string>();
+  const voiceRooms = new Map([[roomId, members]]);
+  io.on('connection', socket => {
+    const peer = createPeer(socket.id);
+    peer.roomId = roomId;
+    members.add(socket.id);
+    socket.join(roomId);
+    registerMediaSocketHandlers({
+      socket, io, voiceRooms, ...media,
+      mediaRouter: {
+        canConsume: router.canConsume.bind(router),
+        createWebRtcTransport: () => router.createWebRtcTransport({ listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', port: 0 }] }),
+      },
+      endAnnotationSessionForSocket() {}, broadcastRoomMembers() {}, isSharingScreen: () => false,
+      stopRemoteControlForSocket() {}, isSocketMuted: () => false,
+    });
+    socket.emit('test:ready');
+  });
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const [publisher, desktop, phone] = Array.from({ length: 3 }, () => connect(url, { transports: ['websocket'] }));
+  t.after(async () => {
+    for (const client of [publisher, desktop, phone]) {
+      removePeer(client.id!);
+      client.disconnect();
+    }
+    worker.close();
+    await new Promise<void>(resolve => io.close(() => resolve()));
+  });
+  await Promise.all([publisher, desktop, phone].map(client => once(client, 'test:ready')));
+  const request = async (client: typeof publisher, event: string, data: unknown) => {
+    const reply = await client.timeout(8000).emitWithAck(event, data);
+    assert.ok(!reply?.error, JSON.stringify(reply));
+    return reply;
+  };
+  const publish = async (codec: 'av1' | 'vp8', transportId: string, ssrc: number, appData: object) => {
+    const capability = router.rtpCapabilities.codecs!.find(entry => entry.mimeType.toLowerCase() === `video/${codec}`)!;
+    return request(publisher, 'ms:produce', { transportId, kind: 'video', appData, rtpParameters: {
+      codecs: [{ mimeType: capability.mimeType, payloadType: capability.preferredPayloadType, clockRate: 90000 }],
+      encodings: [{ ssrc, scalabilityMode: 'L1T1' }],
+    } });
+  };
+  const send = await request(publisher, 'ms:create-transport', { direction: 'send' });
+  const primary = await publish('av1', send.id, 12112, {
+    type: 'screen', outputWidth: 1920, outputHeight: 1080, maxFps: 120, mobilePlayback: true, smoothPlayback: true,
+  });
+  const parent = peers.get(publisher.id!)!.producers.get(primary.producerId)!;
+  let phoneProducerId: string | undefined;
+  let requests = 0;
+  publisher.on('screen:mobile-track', async (selection, ack) => {
+    requests += 1;
+    try {
+      assert.deepEqual(selection, { producerId: parent.id, codec: 'vp8' });
+      const variantSend = await request(publisher, 'ms:create-transport', { direction: 'send', purpose: 'screen' });
+      const variant = await publish('vp8', variantSend.id, 13113, { type: 'screen-mobile', parentProducerId: parent.id });
+      phoneProducerId = variant.producerId;
+      ack({ producerId: phoneProducerId });
+    } catch (error) {
+      ack({ error: String(error) });
+    }
+  });
+  await Promise.all([desktop, phone].map(client => request(client, 'ms:create-transport', { direction: 'recv' })));
+  const subscription = { producerId: parent.id, rtpCapabilities: router.rtpCapabilities };
+  const desktopVideo = await request(desktop, 'ms:consume', subscription);
+  assert.equal(desktopVideo.producerId, parent.id);
+  assert.equal(requests, 0);
+  const policy = once(phone, 'screen:playback-policy');
+  const phoneVideo = await request(phone, 'ms:consume', { ...subscription, screenDecodeLimits: [
+    { codec: 'vp8', shortSide: 540, longSide: 960, fps: 30, hardware: false },
+  ] });
+  assert.equal(requests, 1);
+  assert.ok(phoneProducerId);
+  assert.equal(phoneVideo.producerId, phoneProducerId);
+  assert.deepEqual(phoneVideo.screenPlayback, { mode: 'mobile', codec: 'vp8' });
+  assert.deepEqual((await policy)[0], { peerId: publisher.id, producerId: parent.id, smoothPlayback: true, remoteControlActive: false });
+  const sources = await request(phone, 'ms:get-producers', {});
+  assert.deepEqual(sources.map((source: { producerId: string }) => source.producerId), [parent.id]);
+  await request(phone, 'ms:resume-consumer', { consumerId: phoneVideo.id });
+  await request(desktop, 'ms:resume-consumer', { consumerId: desktopVideo.id });
+  assert.equal(parent.paused, false);
+  assert.equal(parent.appData.maxFps, 120);
+  assert.equal(parent.appData.outputWidth, 1920);
+  assert.equal(parent.rtpParameters.codecs[0].mimeType, 'video/AV1');
+});
+
 test('native SFU allocations remain isolated across reordered ACKs, voice leave and socket recovery', { timeout: 20_000 }, async t => {
   const worker = await createWorker({ logLevel: 'error' });
   const router = await worker.createRouter({ mediaCodecs: [{ kind: 'audio', mimeType: 'audio/opus', clockRate: 48000, channels: 2 }] });

@@ -1,5 +1,5 @@
 // Read-only verification of already-built official Windows release assets.
-// Usage: node tools/verify-release-integrity.cjs ASSETS_DIR [--allow-draft] [--desktop-only]
+// Usage: node tools/verify-release-integrity.cjs ASSETS_DIR [--allow-draft] [--desktop-only | --server-version=X.Y.Z]
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -20,6 +20,8 @@ const desktopOnly = process.argv.includes('--desktop-only');
 const release = JSON.parse(fs.readFileSync(path.join(assets, 'release.json'), 'utf8'));
 assert.match(release.tag_name, /^v\d+\.\d+\.\d+$/);
 const version = release.tag_name.slice(1);
+const serverVersion = process.argv.find(arg => arg.startsWith('--server-version='))?.slice('--server-version='.length) ?? version;
+assert.match(serverVersion, /^\d+\.\d+\.\d+$/);
 const manifestName = `Cove-Integrity-${version}-win32-x64.json`;
 const installerName = `Cove-Setup-${version}.exe`;
 const report = { status: 'running', version, startedAt: new Date().toISOString(),
@@ -56,7 +58,7 @@ async function main() {
   report.tag = release.tag_name;
   assert.equal(release.prerelease, false);
   const expectedNames = [installerName, `${installerName}.blockmap`, 'latest.yml', manifestName];
-  if (!desktopOnly) expectedNames.push(`Cove-Server-Setup-${version}.exe`, `Cove-Server-Setup-${version}.exe.blockmap`);
+  if (!desktopOnly) expectedNames.push(`Cove-Server-Setup-${serverVersion}.exe`, `Cove-Server-Setup-${serverVersion}.exe.blockmap`);
   expectedNames.sort();
   assert.deepEqual(release.assets.map(item => item.name).sort(), expectedNames);
   for (const name of expectedNames) await download(name);

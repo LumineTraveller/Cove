@@ -29,6 +29,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  Activity,
   ArrowLeft,
   AudioLines,
   CheckCircle2,
@@ -55,6 +56,7 @@ import {
 } from 'lucide-react-native';
 import { ZoomableScreenVideo } from '../../media/screen/components/ZoomableScreenVideo';
 import { FullscreenScreenViewer } from './FullscreenScreenViewer';
+import { MobileDiagnostics } from '../../media/diagnostics/MobileDiagnosticsModal';
 import { ScreenShareControls } from './ScreenShareControls';
 import { useRemoteControlPolicy } from '../../remote-control/useRemoteControlPolicy';
 import type { AnnotationPoint } from '@cove/contracts';
@@ -214,6 +216,7 @@ export function RoomScreen({
   });
   const [remoteKeyboardOpen, setRemoteKeyboardOpen] = useState(false);
   const [remoteToolsOpen, setRemoteToolsOpen] = useState(false);
+  const [mediaDiagnosticsOpen, setMediaDiagnosticsOpen] = useState(false);
   const [remoteText, setRemoteText] = useState('');
   const remoteTextRef = useRef(remoteText);
   remoteTextRef.current = remoteText;
@@ -226,6 +229,10 @@ export function RoomScreen({
   const actions = useRef(remote);
   actions.current = remote;
   const controlling = Boolean(remote.session);
+  const setScreenRemoteControlActive = media.setScreenRemoteControlActive;
+  useEffect(() => {
+    setScreenRemoteControlActive?.(controlling);
+  }, [controlling, setScreenRemoteControlActive]);
   const setRemoteInputEnabled = remote.setInputEnabled;
   useEffect(() => {
     setRemoteInputEnabled(controlling && !fullscreen);
@@ -335,6 +342,7 @@ export function RoomScreen({
       key={screenURL}
       streamURL={screenURL}
       interaction={interaction}
+      showVideo={!fullscreen}
     />
   ) : media.availableScreens.length > 0 ? (
     <View style={styles.shareAvailable}>
@@ -560,6 +568,13 @@ export function RoomScreen({
                   {sharerName ?? '正在共享'}
                 </Text>
                 <View style={styles.screenActions}>
+                  <TouchableOpacity
+                    style={styles.expandButton}
+                    onPress={() => setMediaDiagnosticsOpen(true)}
+                    accessibilityLabel="媒体诊断"
+                  >
+                    <Activity size={18} color={colors.onVideo} />
+                  </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.expandButton}
                     onPress={() => setRemoteToolsOpen(value => !value)}
@@ -1025,6 +1040,13 @@ export function RoomScreen({
           streamURL={screenURL}
           volumeControls={screenVolumeControls}
           onClose={() => setFullscreen(false)}
+        />
+      )}
+      {mediaDiagnosticsOpen && (
+        <MobileDiagnostics
+          visible
+          collect={media.collectMediaDiagnostics}
+          onClose={() => setMediaDiagnosticsOpen(false)}
         />
       )}
 

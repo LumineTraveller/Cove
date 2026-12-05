@@ -98,8 +98,8 @@ android {
         applicationId "com.cove.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 20
-        versionName "0.8.7"
+        versionCode 21
+        versionName "0.8.8"
         testInstrumentationRunner "com.covemobile.SoundpackCodecTestRunner"
         buildConfigField "String", "COVE_UPDATE_DOWNLOAD_BASE_URL", groovy.json.JsonOutput.toJson(updateDownloadBaseUrl)
         buildConfigField "boolean", "COVE_ACCEPTANCE_BUILD", "false"
@@ -145,6 +145,23 @@ android {
         }
     }
 }
+
+def covePlaybackWebRtc = providers.provider {
+    configurations.getByName("debugRuntimeClasspath").incoming.artifactView {
+        componentFilter { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier &&
+            it.group == "org.jitsi" && it.module == "webrtc" }
+    }.files
+}
+def verifyPlaybackWebRtc = tasks.register("verifyPlaybackWebRtc") {
+    inputs.files(covePlaybackWebRtc)
+    doLast {
+        def aar = covePlaybackWebRtc.get().singleFile
+        def checksum = java.security.MessageDigest.getInstance("SHA-256").digest(aar.bytes).encodeHex().toString()
+        if (checksum != "653b0bf8a88f932c4e6f9f48066e6f482ff287e7a8c50be3d8dd9691e8d00743")
+            throw new GradleException("Review the Cove screen receiver ABI for the new WebRTC AAR")
+    }
+}
+tasks.named("preBuild").configure { dependsOn(verifyPlaybackWebRtc) }
 
 dependencies {
     // The pre-send hook is checked against this exact Java ABI. Review it on upgrades.

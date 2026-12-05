@@ -6,6 +6,7 @@ import org.objectweb.asm.*;
 public final class ScreenSharingVisitor extends ClassVisitor {
     public static final String RUNTIME = "com/oney/WebRTCModule/CoveScreenRuntime";
     public static final String VIDEO_SOURCE_RUNTIME = "com/oney/WebRTCModule/CoveScreenVideoSource";
+    public static final String DECODER_FACTORY = "com/oney/WebRTCModule/CoveScreenDecoderFactory";
     public static final String MODULE = "com/oney/WebRTCModule/WebRTCModule";
     public static final String GET_USER_MEDIA = "com/oney/WebRTCModule/GetUserMediaImpl";
     public static final String CREATE_VIDEO_TRACK_DESCRIPTOR = "(Lcom/oney/WebRTCModule/AbstractVideoCaptureController;)Lorg/webrtc/VideoTrack;";
@@ -43,7 +44,17 @@ public final class ScreenSharingVisitor extends ClassVisitor {
                 super.visitInsn(opcode);
             }
             @Override public void visitMethodInsn(int opcode, String owner, String method, String descriptor, boolean iface) {
-                if (owner.equals(RUNTIME) || owner.equals(VIDEO_SOURCE_RUNTIME)) duplicate = true;
+                if (owner.equals(RUNTIME) || owner.equals(VIDEO_SOURCE_RUNTIME) || owner.equals(DECODER_FACTORY)) duplicate = true;
+                if (target.equals(MODULE) && name.equals("<init>")
+                    && owner.equals("org/webrtc/PeerConnectionFactory$Builder") && method.equals("setVideoDecoderFactory")) {
+                    if (opcode != Opcodes.INVOKEVIRTUAL || iface ||
+                        !descriptor.equals("(Lorg/webrtc/VideoDecoderFactory;)Lorg/webrtc/PeerConnectionFactory$Builder;")) {
+                        throw new IllegalStateException("WebRTC video decoder factory ABI changed");
+                    }
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, DECODER_FACTORY, "preferHardwareAv1",
+                        "(Lorg/webrtc/VideoDecoderFactory;)Lorg/webrtc/VideoDecoderFactory;", false);
+                    hooks++;
+                }
                 if (target.equals(GET_USER_MEDIA) && name.equals("createVideoTrack") && desc.equals(CREATE_VIDEO_TRACK_DESCRIPTOR)
                     && owner.equals("org/webrtc/PeerConnectionFactory") && method.equals("createVideoSource")) {
                     if (opcode != Opcodes.INVOKEVIRTUAL || iface || !descriptor.equals("(Z)Lorg/webrtc/VideoSource;")) {
@@ -76,7 +87,7 @@ public final class ScreenSharingVisitor extends ClassVisitor {
         };
     }
     @Override public void visitEnd() {
-        int expected = target.equals(MODULE) ? 4 : 1; // two configuration returns, track lookup, PC creation
+        int expected = target.equals(MODULE) ? 5 : 1;
         if (duplicate || hooks != expected) throw new IllegalStateException("Screen sharing ABI integration requires review: " + target + " hooks=" + hooks);
         super.visitEnd();
     }

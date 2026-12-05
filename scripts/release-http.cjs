@@ -36,9 +36,14 @@ async function main() {
 
   try {
     const method = mode === 'head' ? 'HEAD' : 'GET';
+    const target = new URL(url);
+    const token = mode === 'json' && target.origin === 'https://api.github.com' &&
+      /^\/repos\/[^/]+\/[^/]+\/releases\/tags\/(?:mobile-)?v\d+\.\d+\.\d+$/.test(target.pathname)
+      ? process.env.COVE_RELEASE_GITHUB_TOKEN : undefined;
     const response = await fetch(url, {
       method,
-      headers: { 'User-Agent': userAgent },
+      headers: { 'User-Agent': userAgent, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      ...(token ? { redirect: 'error' } : {}),
       signal: AbortSignal.timeout(mode === 'download' ? 300_000 : 20_000),
       ...(dispatcher ? { dispatcher } : {}),
     });

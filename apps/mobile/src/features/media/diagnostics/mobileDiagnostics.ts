@@ -1,4 +1,5 @@
 import type { ScreenEncodingDiagnostics } from '../screen/screenSharing';
+import type { ScreenReceiveDiagnostics } from './screenReceiveDiagnostics';
 import { MEDIA_TIMING_DEFINITIONS, diagnosticRoundTripTimeMs, normalizeRecoveryDiagnostics, type RecoveryDiagnosticReport } from '@cove/client-core';
 
 export interface MobileDiagnosticsInput {
@@ -6,6 +7,7 @@ export interface MobileDiagnosticsInput {
   stats: { send: unknown; receive: unknown; screenSend: unknown };
   server: unknown;
   screenEncoder?: unknown;
+  screenReceive?: ScreenReceiveDiagnostics;
   recovery?: unknown;
 }
 export interface DiagnosticSample {
@@ -15,6 +17,8 @@ export interface DiagnosticSample {
   codec?: string;
   encoderImplementation?: string;
   powerEfficientEncoder?: boolean;
+  decoderImplementation?: string;
+  powerEfficientDecoder?: boolean;
   selected?: boolean;
   qualityLimitationReason?: 'none' | 'cpu' | 'bandwidth' | 'other';
   values: Record<string, number>;
@@ -27,6 +31,7 @@ export interface MobileDiagnosticReport {
   samples: DiagnosticSample[];
   server: unknown;
   screenEncoder?: ScreenEncodingDiagnostics;
+  screenReceive?: ScreenReceiveDiagnostics;
   metricDefinitions?: typeof MEDIA_TIMING_DEFINITIONS;
   recovery?: RecoveryDiagnosticReport;
 }
@@ -50,6 +55,10 @@ const numericKeys = new Set([
   'currentRoundTripTime',
   'totalRoundTripTime',
   'totalDecodeTime',
+  'jitterBufferDelay',
+  'jitterBufferEmittedCount',
+  'totalInterFrameDelay',
+  'freezeCount',
   'totalEncodeTime',
   'keyFramesDecoded',
   'keyFramesEncoded',
@@ -295,6 +304,10 @@ export function normalizeMobileDiagnostics(
         ...(typeof report.powerEfficientEncoder === 'boolean'
           ? { powerEfficientEncoder: report.powerEfficientEncoder }
           : {}),
+        ...(encoderImplementation(report.decoderImplementation)
+          ? { decoderImplementation: encoderImplementation(report.decoderImplementation) } : {}),
+        ...(typeof report.powerEfficientDecoder === 'boolean'
+          ? { powerEfficientDecoder: report.powerEfficientDecoder } : {}),
         ...(['none', 'cpu', 'bandwidth', 'other'].includes(
           String(report.qualityLimitationReason),
         )
@@ -319,6 +332,7 @@ export function normalizeMobileDiagnostics(
     },
     samples,
     server: safeServer(input.server),
+    ...(input.screenReceive ? { screenReceive: input.screenReceive } : {}),
     ...(input.recovery ? { recovery: normalizeRecoveryDiagnostics(input.recovery) } : {}),
     ...(safeScreenEncoder(input.screenEncoder)
       ? { screenEncoder: safeScreenEncoder(input.screenEncoder) }

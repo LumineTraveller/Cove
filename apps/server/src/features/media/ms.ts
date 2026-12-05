@@ -106,6 +106,7 @@
 import * as mediasoup from 'mediasoup';
 import { readListenAddress } from '../../listenAddress';
 import type { types as T } from 'mediasoup';
+import { MOBILE_SCREEN_SOURCE } from './mobileScreenVariant';
 
 export const MS_IP = process.env.MEDIASOUP_IP ?? '127.0.0.1';
 export const MS_LISTEN_IP = readListenAddress(process.env.MEDIASOUP_LISTEN_IP, 'MEDIASOUP_LISTEN_IP');
@@ -237,7 +238,7 @@ export function getRoomProducers(roomId: string, excludeId: string) {
   for (const [id, peer] of peers) {
     if (id === excludeId || peer.roomId !== roomId) continue;
     for (const [producerId, producer] of peer.producers) {
-      if (!producer.closed)
+      if (!producer.closed && producer.appData.type !== MOBILE_SCREEN_SOURCE)
         list.push({ producerId, peerId: id, kind: producer.kind, appData: producer.appData });
     }
   }

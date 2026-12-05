@@ -3,6 +3,8 @@ import { screenWatchError } from '../screen/screenWatchError';
 
 import type { Socket } from 'socket.io-client';
 import { Device } from 'mediasoup-client';
+import type { ScreenPlaybackSelection } from '@cove/contracts';
+import { getScreenDecoderLimits } from '../screen/screenPlaybackNative';
 import type { IceRecoveryRegistration } from '@cove/client-core';
 
 import { MediaStream, MediaStreamTrack } from 'react-native-webrtc';
@@ -17,6 +19,7 @@ import {
 } from '../mobileMediaSupport';
 
 export interface UseMediaTransportsDependencies {
+  readonly updateScreenPlayout?: (peerId: string) => Promise<void>;
   readonly deviceRef: import('react').RefObject<Device | null>;
   readonly sendTransport: import('react').RefObject<Transport | null>;
   readonly recvTransport: import('react').RefObject<Transport | null>;
@@ -82,6 +85,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
     screenReceiveVolumeRef,
     memberVolumesRef,
     setError,
+    updateScreenPlayout,
   } = deps;
 
   const setupDeviceOnce = useCallback(async () => {
@@ -206,6 +210,8 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
           current?.consumerId === consumerId ? null : current,
         );
       }
+      if (entry.sourceType === 'screen' || entry.sourceType === 'screen-audio')
+        void updateScreenPlayout?.(entry.socketId);
     },
     [
       applicationAudioVolumes,
@@ -213,6 +219,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
       consumers,
       setApplicationAudioShares,
       setRemoteScreen,
+      updateScreenPlayout,
       socket,
     ],
   );
@@ -252,12 +259,16 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
         closedProducers.current.has(producerId);
 
       try {
+        const query = appData.type === 'screen' && appData.forceOriginal !== true ? getScreenDecoderLimits() : undefined;
+        const screenDecodeLimits = query ? await query : undefined;
+        if (isStale()) return false;
         const params = await emitAsync<Record<string, unknown>>(
           socket,
           'ms:consume',
           {
             producerId,
             rtpCapabilities: device.rtpCapabilities,
+            ...(screenDecodeLimits?.length ? { screenDecodeLimits } : {}),
           },
         );
         serverConsumerId =
@@ -304,6 +315,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
             socketId: peerId,
             consumerId: consumer.id,
             stream,
+            playback: params.screenPlayback as ScreenPlaybackSelection | undefined,
           });
         }
         if (appData.type === 'screen-audio') {
@@ -336,6 +348,12 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
         }
         consumer.on('trackended', () => removeConsumer(consumer.id));
         consumer.on('transportclose', () => removeConsumer(consumer.id));
+        if (updateScreenPlayout && (sourceType === 'screen' || sourceType === 'screen-audio'))
+          await updateScreenPlayout(peerId);
+        if (isStale() || consumer.closed || incoming.closed) {
+          removeConsumer(consumer.id, true);
+          return false;
+        }
         // Attach the screen and apply receive volume before the first packets
         // arrive, rather than waiting an extra signalling RTT to prepare output.
         await emitAsync(socket, 'ms:resume-consumer', {
@@ -379,6 +397,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
       setError,
       setRemoteScreen,
       socket,
+      updateScreenPlayout,
     ],
   );
   return { setupDevice, removeConsumer, consumeProducer };

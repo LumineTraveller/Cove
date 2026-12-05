@@ -26,6 +26,7 @@ $selectionBlock = Read-FixtureBlock '$assetsByName = @{}' '$assetHashes = @{}'
 $remoteBlock = Read-FixtureBlock '    $remoteCommands = @(' "    Invoke-Checked 'ssh'"
 $headBlock = Read-FixtureBlock '    $downloadNames = @(' '    Write-Output '
 $version = '9.8.7'
+$ServerVersion = $version
 $desktopRequired = @('latest.yml', "Cove-Setup-$version.exe", "Cove-Setup-$version.exe.blockmap")
 $required = $desktopRequired + @("Cove-Server-Setup-$version.exe", "Cove-Server-Setup-$version.exe.blockmap")
 $integrityName = "Cove-Integrity-$version-win32-x64.json"
@@ -42,14 +43,18 @@ $cases = @(
     @{ name = 'new six assets'; names = ($required + $integrityName); count = 6; integrity = $true },
     @{ name = 'another architecture ignored'; names = ($required + "Cove-Integrity-$version-win32-arm64.json"); count = 5; integrity = $false },
     @{ name = 'wrong manifest case ignored'; names = ($required + $integrityName.ToLowerInvariant()); count = 5; integrity = $false },
-    @{ name = 'desktop-only release'; names = ($desktopRequired + $integrityName); count = 4; integrity = $true; desktopOnly = $true }
+    @{ name = 'desktop-only release'; names = ($desktopRequired + $integrityName); count = 4; integrity = $true; desktopOnly = $true },
+    @{ name = 'independent server version'; names = ($desktopRequired + $integrityName + 'Cove-Server-Setup-9.8.6.exe' + 'Cove-Server-Setup-9.8.6.exe.blockmap'); count = 6; integrity = $true; serverVersion = '9.8.6' }
 )
 foreach ($case in $cases) {
     $desktopOnly = [bool]$case.desktopOnly
+    $ServerVersion = if ($case.serverVersion) { $case.serverVersion } else { $version }
     $selected = Select-Fixture $case.names $desktopOnly
     Assert-Fixture ($selected.Count -eq $case.count) "$($case.name): wrong selected asset count"
     Assert-Fixture ((@($selected.name | Where-Object { $_ -ceq $integrityName }).Count -eq 1) -eq $case.integrity) "$($case.name): wrong optional manifest selection"
-    $mandatoryNames = if ($desktopOnly) { $desktopRequired } else { $required }
+    $mandatoryNames = if ($desktopOnly) { $desktopRequired } else {
+        $desktopRequired + @("Cove-Server-Setup-$ServerVersion.exe", "Cove-Server-Setup-$ServerVersion.exe.blockmap")
+    }
     foreach ($mandatory in $mandatoryNames) {
         Assert-Fixture (@($selected.name | Where-Object { $_ -ceq $mandatory }).Count -eq 1) "$($case.name): missing mandatory asset $mandatory"
     }
@@ -68,6 +73,9 @@ foreach ($case in $cases) {
     Assert-Fixture ($commands.Contains($integrityName) -eq $case.integrity) "$($case.name): wrong optional manifest in remote command strings"
     Assert-Fixture ($commands.Contains('/fixture/downloads/Cove-Setup.exe')) "$($case.name): fixed desktop download was omitted"
     Assert-Fixture ($commands.Contains('/fixture/downloads/Cove-Server-Setup.exe') -eq (-not $desktopOnly)) "$($case.name): incorrect fixed server download update"
+    if (-not $desktopOnly) {
+        Assert-Fixture ($commands.Contains("'/fixture/releases/v9.8.7/Cove-Server-Setup-$ServerVersion.exe' '/fixture/downloads/Cove-Server-Setup.exe'")) "$($case.name): wrong fixed server package"
+    }
 
     $heads = @(& {
         param($selectedAssets, $DesktopOnly)
@@ -89,6 +97,7 @@ foreach ($case in $cases) {
     Write-Output "PASS: $($case.name)"
 }
 
+$ServerVersion = $version
 $rejectedMissing = $false
 try { $null = Select-Fixture @($required | Where-Object { $_ -ne 'latest.yml' }) } catch { $rejectedMissing = $true }
 Assert-Fixture $rejectedMissing 'Missing mandatory historical asset was accepted'

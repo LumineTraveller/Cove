@@ -1,4 +1,5 @@
 import { request } from '@cove/client-core';
+import type { ScreenPlaybackSelection } from '@cove/contracts';
 
 import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import type { Socket } from 'socket.io-client';
@@ -18,6 +19,7 @@ export interface RemoteScreen {
   socketId: string;
   consumerId: string;
   stream: MediaStream;
+  playback?: ScreenPlaybackSelection;
 }
 
 export interface AvailableScreen {

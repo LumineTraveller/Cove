@@ -17,6 +17,7 @@ import {
 import { ApplicationAudioPipeline } from '../application-audio/applicationAudio';
 import { Av1ScreenInitializationError, createAv1ScreenSender } from './createAv1ScreenSender';
 import { screenPublicationCodecCandidates } from './screenCodecPolicy';
+import { useMobileScreenVariant } from './useMobileScreenVariant';
 import { getNativeScreenCaptureDiagnostics, type NativeCaptureCandidate } from './nativeScreenCapture';
 import { nativeScreenColorSpaceForCodecs } from './nativeScreenColorPolicy';
 import { prepareNativeScreen, selectNativeScreenDisplay,
@@ -142,6 +143,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
   const rendererActivity = useRef<{ operation: number; release(): void } | null>(null);
   const updateQueue = useRef<ScreenUpdateQueue | null>(null);
   const nativePublication = useRef<NativeScreenPublication | null>(null);
+  const refreshMobileVariant = useMobileScreenVariant(deps.socket, deps.deviceRef, deps.screenProducer, deps.localScreenRef);
 
   const ensureUpdateQueue = (producer: Producer, isCurrent: () => boolean): ScreenUpdateQueue => {
     const existing = updateQueue.current;
@@ -172,6 +174,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
 
   const watchPublishedTrack = (stream: MediaStream, producer: Producer, queue: ScreenUpdateQueue) => {
     const track = stream.getVideoTracks()[0];
+    refreshMobileVariant();
     const ownsTrack = () => queue.isCurrent() && deps.localScreenRef.current === stream;
     track.onended = () => {
       if (!ownsTrack()) return;
@@ -440,6 +443,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
                 preset,
                 nativeResolution,
                 gpuEncoding,
+                mobilePlayback: true,
                 smoothPlayback,
                 maxFps: currentFps,
                 outputWidth: initialPlan.outputWidth,

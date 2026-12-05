@@ -152,13 +152,33 @@ const mobileViewerUpdateAllowlist = new Map([
     sha256:'4df71f73273fc01af9c34b82caf07c022f21ba17a25cbd344eb1e6512ca7b10a',
   }],
 ]);
-function applyMobileViewerUpdateOverrides(evidence, overrides) {
-  assert.equal(evidence?.baseCommit,'ce8bb53dd56df32e9299923285a1136b01aa1f6d');
+const mobileAv1ViewerAllowlist = new Map([
+  ['apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitor.java', {
+    baseSha256:'a981998950bfb7e1e18f5269da171e4ec0b74bbdb0c1755be45ea8ba7579f716',
+    sha256:'93f9370defa18d59267486dbe9082913ef7ed72be50395130559ec8985e70199',
+  }],
+  ['apps/mobile/android/build-logic/src/test/java/com/cove/instrumentation/ScreenSharingVisitorTest.java', {
+    baseSha256:'3b024cec405bd71926bb9445b0ed0b7b048e1d1b5f8b2a396cf6e72bd8a8a23c',
+    sha256:'b95a9d0cfc57873673232cade6bc415800b539bb1cd498e96e3858b7468aed17',
+  }],
+]);
+const mobileScreenPlaybackAllowlist = new Map([
+  ['apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenModule.java', {
+    baseSha256:'3ab335a531c53aca3abd1a8d81d63d38c0e4589568d9ad57e8896d35cf68be84',
+    sha256:'824ffec1652abd6743783b194b1c1d0d86ca729dd1fc7505b97676a9322e25ff',
+  }],
+  ['apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitorFactory.java', {
+    baseSha256:'a461ccf7e660375e50fdc33a6df10d99b53f59b88c130ff9544fb75c15a69645',
+    sha256:'ee911fff29d1e0d3e34df3bc38f3feedfc015a637d5776e09d7eb03bd84624ff',
+  }],
+]);
+function applyNativeOverrides(evidence, overrides, baseCommit, allowlist) {
+  assert.equal(evidence?.baseCommit,baseCommit);
   assert.ok(Array.isArray(evidence.modifiedOriginal));
-  assert.equal(evidence.modifiedOriginal.length,mobileViewerUpdateAllowlist.size);
+  assert.equal(evidence.modifiedOriginal.length,allowlist.size);
   for (const entry of evidence.modifiedOriginal) {
-    const accepted=mobileViewerUpdateAllowlist.get(entry.path);
-    assert.ok(accepted,'unreviewed mobile viewer or update exception: '+entry.path);
+    const accepted=allowlist.get(entry.path);
+    assert.ok(accepted,'unreviewed native exception: '+entry.path);
     assert.equal(overrides.get(entry.path),accepted.baseSha256,'previous reviewed hash changed: '+entry.path);
     for (const key of ['baseSha256','sha256']) assert.equal(entry[key],accepted[key],key+': '+entry.path);
     assert.ok(typeof entry.reason==='string'&&entry.reason.trim());
@@ -291,7 +311,12 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
     ...mobileUpdateCandidateOverrides(contracts.nativeExtensionEvidence.mobileInAppUpdateCandidate,originalHashes),
     ...mobilePreparedSoundpackReleaseOverrides(contracts.nativeExtensionEvidence.mobilePreparedSoundpackRelease,originalHashes,integratedOverrides),
   ]);
-  applyMobileViewerUpdateOverrides(contracts.nativeExtensionEvidence.mobileViewerUpdate,overrides);
+  applyNativeOverrides(contracts.nativeExtensionEvidence.mobileViewerUpdate,overrides,
+    'ce8bb53dd56df32e9299923285a1136b01aa1f6d',mobileViewerUpdateAllowlist);
+  applyNativeOverrides(contracts.nativeExtensionEvidence.mobileAv1Viewer,overrides,
+    'da250489c2480019b3994bacf6cd6aad95a3f814',mobileAv1ViewerAllowlist);
+  applyNativeOverrides(contracts.nativeExtensionEvidence.mobileScreenPlayback,overrides,
+    'da250489c2480019b3994bacf6cd6aad95a3f814',mobileScreenPlaybackAllowlist);
   const remoteInputPath = 'apps/desktop/electron/remote-input-helper.cs';
   const remoteInput = contracts.nativeExtensionEvidence.desktopRemoteInput;
   assert.equal(remoteInput.baseCommit,'6b0b18f65fbc32806e0748da133f24de632c5201');
@@ -324,12 +349,11 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
     }
     if(file.path==='apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitorFactory.java') {
       const rotationHook=[
-        "        String target = context.getCurrentClassData().getClassName().replace('.', '/');",
         '        ClassVisitor sharing = new ScreenSharingVisitor(next, target);',
         '        return target.equals(ScreenSharingVisitor.GET_USER_MEDIA) ? new ScreenRotationVisitor(sharing) : sharing;',
       ].join('\n');
       assert.equal(content.split(rotationHook).length,2,'exactly one screen capture rotation hook');
-      content=content.replace(rotationHook,"        return new ScreenSharingVisitor(next, context.getCurrentClassData().getClassName().replace('.', '/'));");
+      content=content.replace(rotationHook,'        return new ScreenSharingVisitor(next, target);');
     }
     const sha=crypto.createHash('sha256').update(content).digest('hex');
     assert.equal(sha,overrides.get(file.path) ?? file.sha256,file.path);
