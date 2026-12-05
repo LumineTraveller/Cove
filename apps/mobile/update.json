@@ -3,13 +3,13 @@
   "platform": "android",
   "release": {
     "packageName": "com.cove.mobile",
-    "versionName": "0.8.7",
-    "versionCode": 20,
+    "versionName": "0.8.8",
+    "versionCode": 21,
     "minAndroidApi": 24,
-    "tag": "mobile-v0.8.7",
-    "filename": "Cove-Mobile-0.8.7.apk",
-    "size": 56828170,
-    "sha256": "1a1a83f13e88f89643d9f59e6a9212c8870cec6d9af987cc392550c0a9836566",
-    "notes": "# Cove Mobile v0.8.7\r\n\r\nAndroid 版本号 20。\r\n\r\n- 房间内恢复「共享手机屏幕」。加入语音后，可选择画面采集比例和是否同时共享应用音频。\r\n- 共享期间旋转手机时，画面尺寸跟随横竖屏切换，共享持续进行。\r\n\r\n支持 ARM64 和 ARMv7，最低 Android 7.0。"
+    "tag": "mobile-v0.8.8",
+    "filename": "Cove-Mobile-0.8.8.apk",
+    "size": 56891050,
+    "sha256": "12135cfdec691eaf34985834c45e324a521e2ad529ce6b6a61aede2ea3942ce8",
+    "notes": "# Cove Mobile v0.8.8\r\n\r\nAndroid 版本号 21。\r\n\r\n- 观看共享时优先使用设备支持的 AV1 硬件解码，全屏播放时暂停房间内的重复渲染。\r\n- 配合桌面端 2.1.13 和服务端 2.1.11，按手机解码能力选择共享码流。\r\n- 平滑观看跟随共享者设置，音画同步缓冲，远控期间自动切到低延迟播放。\r\n- 观看时可从「媒体诊断」查看并导出收帧、解码和出屏数据。\r\n\r\n支持 ARM64 和 ARMv7，最低 Android 7.0。"
   }
 }
