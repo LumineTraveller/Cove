@@ -103,8 +103,8 @@ export function createMediaService(deps: CreateMediaServiceDependencies) {
       timestamp: Date.now(),
       role: producers.length ? 'sender' : consumers.length ? 'receiver' : 'idle',
       transports: {
-        send: await transportStats(peer.sendTransport),
-        receive: await transportStats(peer.recvTransport),
+        send: await transportStats(producers.length ? peer.primaryScreenTransport ?? peer.sendTransport : peer.sendTransport),
+        receive: await transportStats(consumers.length ? peer.screenRecvTransport ?? peer.recvTransport : peer.recvTransport),
       },
       producers,
       consumers,

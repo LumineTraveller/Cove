@@ -4,6 +4,7 @@ import test, { type TestContext } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { useScreenPublishing, type useScreenPublishingDependencies } from '../src/features/media/screen/useScreenPublishing';
+import { Av1ScreenInitializationError, Av1SoftwareFallbackError, checkAv1ScreenPublication } from '../src/features/media/screen/createAv1ScreenSender';
 import type { NativeScreenFrame, NativeScreenOptions } from '../electron/native-screen-capture-protocol';
 
 function deferred<T>() {
@@ -73,6 +74,7 @@ function fixture(t: TestContext) {
     setFps: (value: number) => { settings.fps = value; }, setShareAudio: (value: boolean) => { settings.audio = value; },
     setScreenGameMode: (value: boolean) => { settings.gameMode = value; },
     setScreenNativeResolution: (value: boolean) => { settings.nativeResolution = value; }, setScreenCompatibilityMode: noop,
+    setScreenGpuEncoding: noop, setScreenSmoothPlayback: noop,
     setLocalScreen: (value: ReturnType<typeof stream> | null) => { localScreen = value; },
     setScreenEncodingPlan: noop, setScreenViewerCount: noop, setScreenActivity: noop, setStats: noop,
     setIsSharing: (value: boolean) => { sharing = value; },
@@ -145,12 +147,18 @@ function nativeCaptureFixture(t: TestContext) {
       if (reason) return { ok: false, reason };
       const width = Math.min(1920, options.maxWidth), height = Math.min(1080, options.maxHeight);
       const sessionId = id + '-helper';
+      const delivery = options.cpuNv12 ? {
+        pixelFormat: 'nv12' as const, storage: 'cpu' as const, colorSpace: 'bt709-limited' as const,
+      } : {};
       setImmediate(() => {
         const timestamp = starts.length * 1_000_000;
-        void frame.get(id)?.({ displayWidth: width, displayHeight: height, timestamp, close() {} } as VideoFrame,
-          { requestId: id, sessionId, width, height, timestamp, serial: 1, slot: 0, refresh: false });
+        void frame.get(id)?.({ displayWidth: width, displayHeight: height, timestamp, close() {},
+          format: options.cpuNv12 ? 'NV12' : 'BGRA',
+          colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
+        } as unknown as VideoFrame, { requestId: id, sessionId, width, height, timestamp,
+          serial: 1, slot: 0, refresh: false, ...delivery });
       });
-      return { ok: true, sessionId, width, height };
+      return { ok: true, sessionId, width, height, ...delivery };
     },
     stop: async id => { stopped.push(id); return true; },
     onFrame: (id, fn) => { frame.set(id, fn); return () => { frame.delete(id); }; },
@@ -164,6 +172,76 @@ function nativeCaptureFixture(t: TestContext) {
 async function until(predicate: () => boolean) {
   for (let i = 0; i < 60 && !predicate(); ++i) await flush();
   assert.equal(predicate(), true);
+}
+
+for (const [Failure, afterAck] of [
+  [Av1ScreenInitializationError, false],
+  [Av1SoftwareFallbackError, false],
+  [Av1SoftwareFallbackError, true],
+] as const) {
+  test('GPU input retries native NV12 on the same display ' + Failure.name + (afterAck ? ' after ACK' : ''), async t => {
+    const f = fixture(t), native = nativeCaptureFixture(t);
+    const globals = ['Worker', 'RTCRtpScriptTransform'] as const;
+    let worker!: EventTarget;
+    for (const key of globals) {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+      Object.defineProperty(globalThis, key, { configurable: true, value: key === 'Worker' ?
+        class extends EventTarget {
+          constructor() {
+            super();
+            worker = this;
+            setImmediate(() => this.dispatchEvent(new MessageEvent('message', { data: 'ready' })));
+          }
+          terminate() {}
+        } : class {},
+      });
+      t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key));
+    }
+    Object.assign(window.coveNativeScreen!, { hardwareAv1Encoding: true, opaqueAv1Input: true });
+    Object.assign(navigator, { mediaCapabilities: {
+      encodingInfo: async () => ({ supported: true, powerEfficient: true }),
+    } });
+    (f.deviceRef.current as any).sendRtpCapabilities.codecs = [{ mimeType: 'video/AV1', kind: 'video', clockRate: 90000 }];
+    const rejected = producer('rejected');
+    f.publish(async options => {
+      if (f.produced.length === 1) {
+        if (!afterAck) throw new Failure();
+        options.onRtpSender({ getStats: async () => new Map([['video', {
+          type: 'outbound-rtp', kind: 'video', framesEncoded: 1, encoderImplementation: 'libaom',
+        }]]) });
+        worker.dispatchEvent(new MessageEvent('message', { data: 'keyframe-with-sequence' }));
+        await assert.rejects(checkAv1ScreenPublication(options.appData)!, Av1SoftwareFallbackError);
+        return rejected;
+      }
+      if (afterAck) {
+        assert.equal(rejected.closes, 1);
+        assert.ok(f.events.some(([name, data]) => name === 'ms:close-producer' && data.producerId === rejected.id));
+      }
+      const result = producer('hardware');
+      result.track = options.track;
+      return result;
+    });
+    assert.equal(await f.api.startScreenShare('1080p', 120, false, true, false, false, true), true);
+    assert.equal(f.captures(), 0);
+    assert.deepEqual(f.alerts, []);
+    assert.equal(native.starts.length, 2);
+    assert.equal(native.starts[0].authorizationId, native.starts[1].authorizationId);
+    assert.equal(native.starts[0].options.conservativeDelivery, undefined);
+    assert.equal(native.starts[0].options.colorSpace, undefined);
+    assert.equal(native.starts[1].options.cpuNv12, true);
+    assert.equal(f.produced[0].track.readyState, 'ended');
+    assert.equal(f.produced[1].track, f.localScreenRef.current.getVideoTracks()[0]);
+    for (const plan of f.produced) {
+      assert.equal(plan.appData.gpuEncoding, true);
+      assert.equal(plan.encodings[0].scalabilityMode, 'L1T1');
+      assert.equal(plan.encodings[0].maxFramerate, 120);
+      assert.equal(plan.encodings[0].maxBitrate, 35_700_000);
+      assert.equal(plan.codecOptions.videoGoogleMaxBitrate, 35_700);
+      assert.equal(plan.appData.outputHeight, 1080);
+    }
+    f.api.stopScreenShare();
+    assert.deepEqual(native.releases, [native.authorizationId]);
+  });
 }
 
 test('native starts before publication and retries without asking Chromium to capture', async t => {

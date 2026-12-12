@@ -86,6 +86,18 @@ for (const [property, value, code] of [
   assert.deepEqual(await operation, { ok: false, code });
 });
 
+for (const slot of ['primaryScreenTransport', 'screenRecvTransport'] as const)
+test(`ICE restart for ${slot} cannot outlive the dedicated transport`, async t => {
+  const f = fixture(t);
+  f.peer[slot] = f.peer.sendTransport;
+  f.peer.sendTransport = null;
+  assert.equal((await f.run(1)).ok, true);
+  assert.equal(f.rotations(), 1);
+  f.peer[slot] = null;
+  assert.deepEqual(await f.run(2), { ok: false, code: 'TRANSPORT_NOT_FOUND' });
+  assert.equal(f.rotations(), 1);
+});
+
 test('room and peer-object replacement invalidate a pending restart, even when transport references survive', async t => {
   for (const change of ['room', 'peer-object']) {
     let release!: (parameters: any) => void;

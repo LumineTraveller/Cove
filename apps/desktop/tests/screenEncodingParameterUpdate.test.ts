@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createScreenEncodingPlan } from '../src/features/media/screen/screenCapture';
+import { createScreenEncodingPlan, withScreenEncodingPlan } from '../src/features/media/screen/screenCapture';
 import {
-  updateScreenEncodingParametersIfNeeded,
+  cancelScreenRateRecovery, recoverScreenRate, updateScreenEncodingParametersIfNeeded,
   type ScreenEncodingParameterUpdate,
 } from '../src/features/media/screen/screenEncodingParameterUpdate';
 
@@ -235,4 +235,119 @@ test('a reentrant call observes the submission before setParameters returns', as
   await Promise.all([completion(outer), completion(nested)]);
   assert.equal(submissions, 2);
   assert.equal(updateScreenEncodingParametersIfNeeded(sender, activePlan).status, 'unchanged');
+});
+
+function interruptedSender() {
+  const config = {
+    ...activePlan, hardwareBitrateLimit: 35_700_000, fps: 120,
+    degradationPreference: 'maintain-framerate-and-resolution' as const,
+  };
+  const input = matchingParameters();
+  input.encodings = [{ active: true, rid: 'original' }];
+  let current = withScreenEncodingPlan(input, config);
+  const written: number[] = [];
+  let fail = false;
+  const sender = {
+    getParameters: () => structuredClone(current),
+    setParameters: async (next: RTCRtpSendParameters) => {
+      if (fail) { fail = false; throw new Error('transient'); }
+      current = structuredClone(next);
+      written.push(current.encodings[0].maxBitrate!);
+    },
+    getStats: async () => new Map([
+      ['video', { type: 'outbound-rtp', kind: 'video', targetBitrate: 16_000_000 }],
+      ['pair', { id: 'pair', type: 'candidate-pair', nominated: true, state: 'succeeded', availableOutgoingBitrate: 17_500_000 }],
+      ['retired', { id: 'retired', type: 'candidate-pair', nominated: true, state: 'succeeded', availableOutgoingBitrate: 1_000_000 }],
+      ['link', { type: 'transport', selectedCandidatePairId: 'pair' }],
+    ]),
+  } as unknown as RTCRtpSender;
+  return { sender, written, config, failOnce: () => { fail = true; }, active: () => current.encodings[0] };
+}
+
+test('an AV1 capture pause corrects only the temporary rate overshoot, then restores the exact ceiling', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
+  const { sender, written, config, active, failOnce } = interruptedSender();
+  for (const gap of [NaN, Infinity, 16.7, 200, 3_000, 8_000]) recoverScreenRate(sender, gap);
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  assert.deepEqual(written, []);
+  recoverScreenRate(sender, 1_600);
+  await flush();
+  assert.ok(written[0] > 8_000_000 && written[0] < 8_300_000);
+  assert.equal(updateScreenEncodingParametersIfNeeded(sender, config).status, 'unchanged');
+  time = 1_750;
+  t.mock.timers.tick(1_750);
+  await flush();
+  assert.ok(written.at(-1)! > written[0]);
+  assert.deepEqual({ ...active(), maxBitrate: undefined }, {
+    active: true, rid: 'original', maxBitrate: undefined, maxFramerate: 120, scaleResolutionDownBy: config.scaleResolutionDownBy,
+  });
+  failOnce();
+  time = 3_000;
+  t.mock.timers.tick(1_250);
+  await flush();
+  time = 3_120;
+  t.mock.timers.tick(120);
+  await flush();
+  assert.equal(active().maxBitrate, 35_700_000);
+});
+
+test('a real FPS change supersedes a temporary cap while retaining the hardware overflow guard', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sender, written, config, active } = interruptedSender();
+  recoverScreenRate(sender, 1_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(written.length, 1);
+  await completion(updateScreenEncodingParametersIfNeeded(sender, { ...config, fps: 60, hardwareBitrateLimit: 71_500_000 }));
+  t.mock.timers.tick(5_000);
+  assert.equal(written.length, 2);
+  assert.equal(active().maxFramerate, 60);
+  assert.equal(active().maxBitrate, 35_700_000);
+});
+
+test('a rejected profile change cannot strand the sender at the temporary recovery bitrate', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
+  const { sender, config, active } = interruptedSender();
+  recoverScreenRate(sender, 1_100);
+  await new Promise(resolve => setImmediate(resolve));
+  const limited = active().maxBitrate!;
+  assert.ok(limited < 16_000_000);
+  const previous = sender.setParameters;
+  const pending = deferred();
+  sender.setParameters = async () => { await pending.promise; throw new Error('profile rejected'); };
+  const changed = completion(updateScreenEncodingParametersIfNeeded(sender, { ...config, fps: 60 }));
+  time = 3_100;
+  t.mock.timers.tick(3_100);
+  assert.equal(active().maxBitrate, limited);
+  pending.resolve();
+  await assert.rejects(changed, /profile rejected/);
+  sender.setParameters = previous;
+  time += 120;
+  t.mock.timers.tick(120);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active().maxFramerate, 120);
+  assert.equal(active().maxBitrate, 35_700_000);
+});
+
+test('late and unavailable bandwidth snapshots never modify a retired or unmeasured sender', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sender, written } = interruptedSender();
+  recoverScreenRate(sender, 1_300);
+  cancelScreenRateRecovery(sender);
+  await new Promise(resolve => setImmediate(resolve));
+  const pending = deferred();
+  const original = sender.getStats;
+  sender.getStats = async () => { await pending.promise; return original.call(sender); };
+  recoverScreenRate(sender, 1_300);
+  t.mock.timers.tick(300);
+  pending.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  sender.getStats = async () => { throw new Error('interrupted'); };
+  recoverScreenRate(sender, 1_300);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(written, []);
 });

@@ -7,7 +7,6 @@ import { type RtcVideoCounterSample } from '../diagnostics/mediaDiagnostics';
 import {
   createScreenEncodingPlan,
   screenCaptureVideoConstraints,
-  SCREEN_MAX_BITRATE_BPS,
   SCREEN_START_BITRATE_BPS,
   toScreenRtpEncoding,
   type ScreenActivity,
@@ -15,12 +14,13 @@ import {
   type ScreenPreset,
 } from './screenCapture';
 import { ApplicationAudioPipeline } from '../application-audio/applicationAudio';
-import { Av1ScreenInitializationError, createAv1ScreenSender } from './createAv1ScreenSender';
+import { Av1ScreenInitializationError, Av1SoftwareFallbackError, createAv1ScreenSender } from './createAv1ScreenSender';
 import { screenPublicationCodecCandidates } from './screenCodecPolicy';
+import { prepareScreenUplink, ScreenTransportUnavailable } from '../transport/screenUplink';
 import { useMobileScreenVariant } from './useMobileScreenVariant';
-import { getNativeScreenCaptureDiagnostics, type NativeCaptureCandidate } from './nativeScreenCapture';
+import { getLastNativeScreenCaptureAttempt, getNativeScreenCaptureDiagnostics, type NativeCaptureCandidate } from './nativeScreenCapture';
 import { nativeScreenColorSpaceForCodecs } from './nativeScreenColorPolicy';
-import { prepareNativeScreen, selectNativeScreenDisplay,
+import { interruptedDisplay, prepareNativeScreen, selectNativeScreenDisplay,
   type NativeScreenDisplayLease, type NativeScreenSettings } from './nativeScreenRecovery';
 import {
   Transport,
@@ -184,8 +184,11 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
       native.recovering = stream;
       const recover = async () => {
         const { settings, lease, colorSpace } = native;
+        const displayInterrupted = interruptedDisplay(getLastNativeScreenCaptureAttempt(track)?.backendEndReason) &&
+          getNativeScreenCaptureDiagnostics(track)?.frameStorage === 'gpu';
         for (let attempt = 0; attempt < 3 && ownsTrack(); ++attempt) {
-          const prepared = await prepareNativeScreen(lease, settings, colorSpace, queue.controller.signal, ownsTrack, true);
+          const prepared = await prepareNativeScreen(lease, settings, colorSpace, queue.controller.signal, ownsTrack,
+            attempt === 0 && displayInterrupted ? 'desktop' : true);
           if (!prepared || !ownsTrack()) { prepared?.capture.stop(); return; }
           const replacement = prepared.capture.stream;
           queue.candidates.add(replacement);
@@ -278,7 +281,8 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
       }
 
       const initialActivity: ScreenActivity = gameMode ? 'motion' : 'active';
-      const settings: NativeScreenSettings = { preset, fps: currentFps, gameMode, nativeResolution, gpuEncoding };
+      const settings: NativeScreenSettings = { preset, fps: currentFps, gameMode, nativeResolution, gpuEncoding,
+        textureInput: gpuEncoding && bridge?.opaqueAv1Input === true };
       const operation = ++publicationGeneration.current;
       const generation = deps.mediaGeneration.current;
       const socketId = deps.socket.id;
@@ -288,6 +292,13 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
       let nativeLease: NativeScreenDisplayLease | null = null;
       let initialNative: NativeCaptureCandidate | null = null;
       let acquiredProducer: Producer | null = null;
+      let uplink: Awaited<ReturnType<typeof prepareScreenUplink>>;
+      const retireCandidate = (candidate: Producer) => {
+        if (candidate.closed) return;
+        if (deps.socket.id === socketId && deps.socket.connected !== false)
+          deps.socket.emit('ms:close-producer', { producerId: candidate.id });
+        candidate.close();
+      };
       let videoCommitted = false;
       let activityRelease: (() => void) | undefined;
       const releaseActivity = () => {
@@ -387,6 +398,17 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
         }
         let stream = acquiredStream!;
         let videoTrack = stream.getVideoTracks()[0];
+        const reopenNative = async (lease: NativeScreenDisplayLease, color: NativeScreenColorSpace | undefined) => {
+          initialNative?.stop();
+          const prepared = await openNative(lease, color);
+          initialNative = prepared.capture;
+          acquiredStream = initialNative.stream;
+          initialPlan = prepared.plan;
+          ensureCurrent();
+          inputColor = color;
+          stream = acquiredStream;
+          videoTrack = stream.getVideoTracks()[0];
+        };
         console.info('[media-diag] 屏幕采集已开始', {
           requested: {
             preset,
@@ -399,21 +421,27 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
         });
         // 发布实际选中的采集轨道，使采集设置和 Producer 使用同一轨道。
         startupStage = '初始化屏幕视频发送';
+        const open = prepareScreenUplink(transport, controller.signal, isCurrent, () => {
+          if (!videoCommitted || !isCurrent()) return;
+          stopScreenShare();
+          window.alert('屏幕共享连接已中断，请重新开始共享。');
+        });
+        if (open) {
+          try { uplink = await open; }
+          catch {
+            // A host may decline a new connection. The original voice
+            // transport remains available and supports the same A/V pair.
+            ensureCurrent();
+          }
+          ensureCurrent();
+        }
         let producer: Producer | null = null;
         let lastProduceError: unknown = null;
         for (const codec of codecCandidates) {
           const color = nativeScreenColorSpaceForCodecs(codec ? [codec] : undefined);
           if (nativeLease && (videoTrack.readyState !== 'live' ||
               (color !== inputColor && getNativeScreenCaptureDiagnostics(videoTrack)?.frameStorage === 'cpu'))) {
-            initialNative?.stop();
-            const prepared = await openNative(nativeLease, color);
-            initialNative = prepared.capture;
-            acquiredStream = initialNative.stream;
-            initialPlan = prepared.plan;
-            ensureCurrent();
-            inputColor = color;
-            stream = acquiredStream!;
-            videoTrack = stream.getVideoTracks()[0];
+            await reopenNative(nativeLease, color);
           }
           try {
             const av1Selected = codec?.mimeType.toLowerCase() === 'video/av1';
@@ -451,15 +479,16 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
                 preferredCodec: codec?.mimeType ?? 'auto',
                 compatibilityMode,
               };
-              const candidate = await transport.produce({
+              const encoding = toScreenRtpEncoding(initialPlan);
+              const candidate = await (uplink?.transport ?? transport).produce({
                 track: videoTrack,
                 streamId: `screen-${socketId}`,
                 appData,
-                encodings: [{ ...toScreenRtpEncoding(initialPlan), ...(av1Mode ? { scalabilityMode: av1Mode } : {}) }],
+                encodings: [{ ...encoding, ...(av1Mode ? { scalabilityMode: av1Mode } : {}) }],
                 // 初始带宽估计（kbps），不是上限；与 SFU 启动估计一致，之后由拥塞控制调整。
                 codecOptions: {
                   videoGoogleStartBitrate: SCREEN_START_BITRATE_BPS / 1_000,
-                  videoGoogleMaxBitrate: SCREEN_MAX_BITRATE_BPS / 1_000,
+                  videoGoogleMaxBitrate: encoding.maxBitrate / 1_000,
                 },
                 ...(codec ? { codec } : {}),
                 ...(av1Sender ? {
@@ -480,21 +509,45 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
                   av1Sender.dispose();
                   throw new CancelledScreenPublication();
                 }
-                acquiredProducer = candidate;
                 candidate.observer.once('close', av1Sender.dispose);
-                av1Sender.assertHealthy();
+                // A runtime failure can race the server's produce ACK. Never
+                // keep that advertised candidate alive across an input retry.
+                try { av1Sender.assertHealthy(); }
+                catch (error) { retireCandidate(candidate); throw error; }
+                acquiredProducer = candidate;
               }
               return candidate;
             });
+            const startVideo = async () => {
+              try { return await publishVideo(); }
+              catch (error) {
+                // A blocked extra ICE/DTLS path must not prevent a first
+                // publication. Never retry over a different transport once live.
+                ensureCurrent();
+                if (!uplink || (!(error instanceof ScreenTransportUnavailable) && !uplink.transport.closed &&
+                    !['failed', 'disconnected'].includes(uplink.transport.connectionState))) throw error;
+                uplink.release();
+                uplink = undefined;
+                return publishVideo();
+              }
+            };
             try {
-              producer = await publishVideo();
+              producer = await startVideo();
             } catch (error) {
-              if (!gpuEncoding || !(error instanceof Av1ScreenInitializationError)) throw error;
+              if (!gpuEncoding || (!(error instanceof Av1ScreenInitializationError) &&
+                  !(settings.textureInput && error instanceof Av1SoftwareFallbackError))) throw error;
               ensureCurrent();
-              console.warn('[screen share] AV1 startup keyframe missing, restarting hardware encoder');
+              console.warn('[screen share] AV1 startup rejected, restarting hardware encoder');
+              if (nativeLease && settings.textureInput) {
+                // Reuse the authorized display. Do not publish the failed
+                // candidate or silently switch to a software encoder.
+                settings.textureInput = false;
+                await reopenNative(nativeLease, color);
+              }
               // The failed local negotiation is being closed by mediasoup-client.
               await new Promise(resolve => setTimeout(resolve, 120));
-              producer = await publishVideo();
+              ensureCurrent();
+              producer = await startVideo();
             }
             acquiredProducer = producer;
             ensureCurrent();
@@ -508,6 +561,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
           }
         }
         if (!producer) throw lastProduceError ?? new Error('没有可用的屏幕共享视频编码器');
+        uplink?.commit(producer);
         initialNative?.commit();
         deps.screenProducer.current = producer;
         producer.observer?.once('close', releaseActivity);
@@ -575,12 +629,9 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
         const current = isCurrent();
         if (acquiredProducer) {
           if (deps.screenProducer.current === acquiredProducer) deps.screenProducer.current = null;
-          if (!acquiredProducer.closed) {
-            if (deps.socket.id === socketId && deps.socket.connected !== false)
-              deps.socket.emit('ms:close-producer', { producerId: acquiredProducer.id });
-            acquiredProducer.close();
-          }
+          retireCandidate(acquiredProducer);
         }
+        uplink?.release();
         acquiredStream?.getTracks().forEach((track) => {
           track.onended = null;
           if (track.readyState !== 'ended') track.stop();
@@ -693,7 +744,9 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
       const currentQueue = ensureUpdateQueue(producer, isSessionCurrent);
       const native = nativePublication.current?.producer === producer ? nativePublication.current : null;
       if (!native && producer.track && getNativeScreenCaptureDiagnostics(producer.track)) return;
-      const settings: NativeScreenSettings = { preset, fps: currentFps, gameMode, nativeResolution, gpuEncoding };
+      const settings: NativeScreenSettings = { preset, fps: currentFps, gameMode, nativeResolution, gpuEncoding,
+        textureInput: native?.settings.textureInput && !!producer.track &&
+          getNativeScreenCaptureDiagnostics(producer.track)?.frameStorage === 'gpu' };
       const onlyPlaybackChanged = initSmoothPlayback !== undefined &&
         initSmoothPlayback !== (producer.appData?.smoothPlayback === true) &&
         preset === deps.screenPreset && currentFps === deps.fps &&

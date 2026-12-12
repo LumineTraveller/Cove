@@ -22,6 +22,14 @@ export const SCREEN_RAMP_GRACE_MS = 5_000;
 export const SCREEN_MAX_BITRATE_BPS = 200_000_000;
 export const SCREEN_START_BITRATE_BPS = 10_000_000;
 
+// The Windows AV1 path is pinned to Chromium 152. Media Foundation's
+// AdjustBitrateToFrameRate multiplies a uint32 bitrate by the configured
+// frame rate *before* division. At 120 Hz, 36 Mbps wraps to ~0.21 Mbps.
+// Keep the negotiated rate and every later update inside the product range.
+export function av1HardwareBitrateLimit(fps: ScreenFps): number {
+  return Math.min(SCREEN_MAX_BITRATE_BPS, Math.floor(0xffff_ffff / fps / 100_000) * 100_000);
+}
+
 /** Preferred cadence and optional maximum dimensions, without requesting upscaling. */
 export function screenCaptureVideoConstraints(
   maxFps: ScreenFps,
@@ -43,6 +51,7 @@ export interface ScreenEncodingPlan {
   outputHeight: number;
   scaleResolutionDownBy: number;
   fps: number;
+  hardwareBitrateLimit?: number;
   contentHint: 'detail' | 'motion';
   degradationPreference: RTCDegradationPreference | 'maintain-framerate-and-resolution';
 }
@@ -111,6 +120,7 @@ export function createScreenEncodingPlan({
     outputHeight: nativeResolution ? Math.round(height) : evenFloor(height / scaleResolutionDownBy),
     scaleResolutionDownBy,
     fps: profile.fps,
+    ...(gpuEncoding ? { hardwareBitrateLimit: av1HardwareBitrateLimit(maxFps) } : {}),
     contentHint: activity === 'motion' && !gameMode ? 'motion' : 'detail',
     degradationPreference: gpuEncoding
       ? 'maintain-framerate-and-resolution'
@@ -140,10 +150,15 @@ export function screenEncodingPlanLabel(withinPlan: boolean | null): string {
   return withinPlan == null ? '未知' : withinPlan ? '正常' : '超过档位';
 }
 
-/** 显式设置 200 Mbps 上限，实际速率仍由编码器和拥塞控制决定。 */
-export function toScreenRtpEncoding(plan: ScreenEncodingPlan): ScreenRtpEncodingParameters {
+/** The same hardware encoder can retain its original configuration through
+ * static content, an FPS change or a track replacement. Never raise a known
+ * hardware ceiling until a new encoder is negotiated. */
+export function toScreenRtpEncoding(plan: ScreenEncodingPlan, previous?: number): ScreenRtpEncodingParameters {
+  let maxBitrate = plan.hardwareBitrateLimit ?? SCREEN_MAX_BITRATE_BPS;
+  if (plan.hardwareBitrateLimit && previous && previous < maxBitrate &&
+      SCREEN_FPS_OPTIONS.some(fps => previous === av1HardwareBitrateLimit(fps))) maxBitrate = previous;
   return {
-    maxBitrate: SCREEN_MAX_BITRATE_BPS,
+    maxBitrate,
     maxFramerate: plan.fps,
     scaleResolutionDownBy: plan.scaleResolutionDownBy,
   };
@@ -157,7 +172,7 @@ export function withScreenEncodingPlan(
   return {
     ...parameters,
     encodings: parameters.encodings.map((encoding) => {
-      return { ...encoding, ...toScreenRtpEncoding(plan) };
+      return { ...encoding, ...toScreenRtpEncoding(plan, encoding.maxBitrate) };
     }),
     // The desktop GPU path requires Chromium 152, which supports the newer
     // WebRTC value even though the bundled TypeScript DOM declarations lag.

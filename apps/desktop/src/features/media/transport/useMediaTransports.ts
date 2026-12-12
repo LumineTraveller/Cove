@@ -17,7 +17,11 @@ import {
   RemoteScreen,
   AvailableScreen,
 } from '../desktopMediaSupport';
+import { ScreenTransportUnavailable, supportScreenUplink, waitForScreenTransport } from './screenUplink';
+import { awaitingScreenVideo, screenDownlink, supportScreenDownlink } from './screenDownlink';
+import { immediateScreenAccepted, immediateScreens, screenPlayoutOffer, supportsImmediateScreen, type ReceiverMode } from './screenPlayout';
 import { checkAv1ScreenPublication } from '../screen/createAv1ScreenSender';
+import { prepareScreenReceiver } from '../screen/screenInteractivePlayback';
 import { AudioPlayoutPolicy, readAudioPlayoutMode } from './audioPlayoutPolicy';
 
 export interface useMediaTransportsDependencies {
@@ -29,7 +33,8 @@ export interface useMediaTransportsDependencies {
     import('@socket.io/component-emitter/lib/cjs').DefaultEventsMap,
     import('@socket.io/component-emitter/lib/cjs').DefaultEventsMap
   >;
-  readonly checkTransport: (key: string, state: string, context?: Omit<IceRecoveryRegistration, 'key' | 'onFailure'>) => void;
+  readonly checkTransport: (key: string, state: string, context?: Omit<IceRecoveryRegistration, 'key' | 'onFailure'>,
+    onFailure?: (code: string) => void) => void;
   readonly consumerByProducer: import('react').MutableRefObject<Map<string, string>>;
   readonly pendingProducers: import('react').MutableRefObject<Set<string>>;
   readonly consumers: import('react').MutableRefObject<
@@ -145,36 +150,70 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       ensureCurrent();
       const st = device.createSendTransport(sendParams as never);
 
-      st.on('connect', ({ dtlsParameters }, ok, err) => {
-        emitAsync(deps.socket, 'ms:connect-transport', {
-          transportId: st.id,
-          dtlsParameters,
-        })
-          .then(ok)
-          .catch(err);
-      });
+      const bindSend = (outgoing: Transport) => {
+        outgoing.on('connect', ({ dtlsParameters }, ok, err) => {
+          emitAsync(deps.socket, 'ms:connect-transport', {
+            transportId: outgoing.id,
+            dtlsParameters,
+          })
+            .then(ok, error => err(outgoing === st ? error : new ScreenTransportUnavailable()));
+        });
 
-      st.on('produce', async ({ kind, rtpParameters, appData }, ok, err) => {
-        try {
-          // mediasoup has finished local negotiation at this point. Confirm
-          // GPU AV1 can start a coded sequence before advertising the producer.
-          const check = checkAv1ScreenPublication(appData);
-          if (check) {
-            await check;
-            ensureCurrent();
-            if (st.closed) throw new Error('共享通道已关闭');
+        outgoing.on('produce', async ({ kind, rtpParameters, appData }, ok, err) => {
+          try {
+            if (outgoing !== st && kind === 'video') {
+              await waitForScreenTransport(outgoing);
+              ensureCurrent();
+            }
+            // mediasoup has finished local negotiation at this point. Confirm
+            // GPU AV1 can start a coded sequence before advertising the producer.
+            const check = checkAv1ScreenPublication(appData);
+            if (check) {
+              await check;
+              ensureCurrent();
+              if (outgoing.closed) throw new Error('共享通道已关闭');
+            }
+            const { producerId } = await emitAsync<{ producerId: string }>(deps.socket, 'ms:produce', {
+              transportId: outgoing.id,
+              kind,
+              ...(kind === 'video' ? screenPlayoutOffer(rtpParameters, appData,
+                outgoing !== st && sendParams.immediateScreen === 1) : { rtpParameters, appData }),
+            });
+            ok({ id: producerId });
+          } catch (error) {
+            err(error instanceof Error ? error : new Error(String(error)));
           }
-          const { producerId } = await emitAsync<{ producerId: string }>(deps.socket, 'ms:produce', {
-            transportId: st.id,
-            kind,
-            rtpParameters,
-            appData,
+        });
+      };
+      bindSend(st);
+      if (sendParams.primaryScreen === 1) {
+        supportScreenUplink(st, async (current, fail) => {
+          const params = await emitAsync<Record<string, unknown>>(deps.socket, 'ms:create-transport', {
+            direction: 'send', purpose: 'screen', primary: true,
           });
-          ok({ id: producerId });
-        } catch (error) {
-          err(error instanceof Error ? error : new Error(String(error)));
-        }
-      });
+          const closeServer = () => {
+            if (typeof params.id === 'string' && params.id !== st.id)
+              deps.socket.emit('ms:close-screen-transport', { transportId: params.id });
+          };
+          try {
+            if (!current() || typeof params.id !== 'string' || !params.id || params.id === st.id || params.purpose !== 'screen')
+              throw new Error('共享通道不可用');
+            const upload = device.createSendTransport(params as never);
+            try { bindSend(upload); } catch (error) { upload.close(); throw error; }
+            const context = {
+              transport: upload, capability: params.iceRestart, ownerSocketId,
+              isCurrent: () => !upload.closed && current() && deps.sendTransport.current === st,
+            };
+            const observe = (state: string) => deps.checkTransport('screen', state, context, fail);
+            upload.on('connectionstatechange', state => { if (context.isCurrent()) observe(state); });
+            upload.observer.once('close', () => { observe('closed'); closeServer(); });
+            return upload;
+          } catch (error) {
+            closeServer();
+            throw error;
+          }
+        });
+      }
 
       st.on('connectionstatechange', (state) => {
         if (deps.sendTransport.current !== st) return;
@@ -198,14 +237,46 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       ensureCurrent();
       const rt = device.createRecvTransport(recvParams as never);
 
-      rt.on('connect', ({ dtlsParameters }, ok, err) => {
-        emitAsync(deps.socket, 'ms:connect-transport', {
-          transportId: rt.id,
-          dtlsParameters,
-        })
-          .then(ok)
-          .catch(err);
-      });
+      const bindReceive = (incoming: Transport) => {
+        incoming.on('connect', ({ dtlsParameters }, ok, err) => {
+          emitAsync(deps.socket, 'ms:connect-transport', {
+            transportId: incoming.id,
+            dtlsParameters,
+          }).then(ok).catch(err);
+        });
+      };
+      bindReceive(rt);
+      if (recvParams.screenReceive === 1) {
+        supportScreenDownlink(rt, async (current, fail) => {
+          const valid = () => current() && deps.recvTransport.current === rt &&
+            generation === deps.mediaGeneration.current && deps.socket.id === ownerSocketId;
+          if (!valid()) throw new Error('观看已结束');
+          const params = await emitAsync<Record<string, unknown>>(deps.socket, 'ms:create-transport', {
+            direction: 'recv', purpose: 'screen-view',
+          });
+          const closeServer = () => {
+            if (typeof params.id === 'string' && params.id !== rt.id && params.id !== st.id)
+              deps.socket.emit('ms:close-screen-transport', { transportId: params.id });
+          };
+          try {
+            if (!valid() || typeof params.id !== 'string' || !params.id || params.id === rt.id ||
+                params.id === st.id || params.purpose !== 'screen-view') throw new Error('共享接收通道不可用');
+            const view = device.createRecvTransport(params as never);
+            try { bindReceive(view); } catch (error) { view.close(); throw error; }
+            const context = {
+              transport: view, capability: params.iceRestart, ownerSocketId,
+              isCurrent: () => !view.closed && current() && deps.recvTransport.current === rt,
+            };
+            const observe = (state: string) => deps.checkTransport('screen-recv', state, context, fail);
+            view.on('connectionstatechange', state => { if (context.isCurrent()) observe(state); });
+            view.observer.once('close', () => { observe('closed'); closeServer(); });
+            return view;
+          } catch (error) {
+            closeServer();
+            throw error;
+          }
+        });
+      }
 
       rt.on('connectionstatechange', (state) => {
         if (deps.recvTransport.current !== rt) return;
@@ -247,10 +318,14 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       kind: string,
       appData: Record<string, unknown>,
       isCurrent: () => boolean = () => true,
+      receiverMode?: ReceiverMode,
     ): Promise<boolean> => {
       const device = deps.deviceRef.current;
-      const rt = deps.recvTransport.current;
-      if (!device || !rt || !isCurrent()) return false;
+      const voice = deps.recvTransport.current;
+      if (!device || !voice || !isCurrent()) return false;
+      const isScreenMedia = appData?.type === 'screen' || appData?.type === 'screen-audio';
+      if (isScreenMedia && kind === 'audio' && awaitingScreenVideo(voice, peerId)) return false;
+      const rt = isScreenMedia ? screenDownlink(voice, peerId) ?? voice : voice;
       if (deps.consumerByProducer.current.has(producerId)) return true;
       if (deps.pendingProducers.current.has(producerId)) return false;
       deps.pendingProducers.current.add(producerId);
@@ -258,10 +333,12 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       let serverConsumerId: string | undefined;
       let createdConsumer: Consumer | undefined;
       let createdStream: MediaStream | undefined;
+      let presentation: Awaited<ReturnType<typeof prepareScreenReceiver>>;
       let stopAudioPlayout = () => {};
-      const isScreenMedia = appData?.type === 'screen' || appData?.type === 'screen-audio';
       const detachScreenTrack = () => {
+        presentation?.dispose();
         if (!isScreenMedia || !createdStream || !createdConsumer) return;
+        immediateScreens.delete(createdConsumer.track);
         createdStream.removeTrack(createdConsumer.track);
         if (deps.screenStreams.current.get(peerId) !== createdStream) return;
         if (createdStream.getTracks().length === 0) deps.screenStreams.current.delete(peerId);
@@ -269,6 +346,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           deps.setRemoteScreen(current => current?.stream === createdStream ? null : current);
       };
       const cleanup = () => {
+        presentation?.dispose();
         const consumer = createdConsumer;
         if (consumer) {
           stopAudioPlayout();
@@ -306,9 +384,14 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       };
 
       try {
+        const adaptive = isScreenMedia && receiverMode !== 'native' && readAudioPlayoutMode() === 'adaptive';
+        const immediate = adaptive && !receiverMode && appData?.type === 'screen' && kind === 'video' &&
+          supportsImmediateScreen(deps.ensureAudioCtx);
         const params = await emitAsync<Record<string, unknown>>(deps.socket, 'ms:consume', {
           producerId,
           rtpCapabilities: device.rtpCapabilities,
+          ...(rt !== voice ? { screenTransportId: rt.id } : {}),
+          ...(immediate ? { immediateScreen: 1 } : {}),
         });
 
         serverConsumerId = typeof params.id === 'string' ? params.id : undefined;
@@ -324,11 +407,21 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
             : sourceType === 'application-audio'
             ? 'application-audio'
             : 'mic';
+        const direct = immediateScreenAccepted(immediate, params);
+        if (adaptive && !direct) {
+          presentation = await prepareScreenReceiver(kind, params.rtpParameters);
+          if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
+            cleanup();
+            return false;
+          }
+        }
         const consumer = await rt.consume({
           ...params,
           streamId: `${streamGroup}-${peerId}`,
+          ...(presentation ? { onRtpReceiver: presentation.bind } : {}),
         } as never);
         createdConsumer = consumer;
+        if (rt !== voice && kind === 'video') await waitForScreenTransport(rt);
         if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
           cleanup();
           return false;
@@ -342,7 +435,8 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         });
         deps.consumerByProducer.current.set(producerId, consumer.id);
         console.log(`%c[ms-client] 开始接收 ${kind} 流，来自 ${peerId}`, 'color:#06b6d4');
-        stopAudioPlayout = getPlayoutPolicy().watch(
+        const policy = getPlayoutPolicy();
+        stopAudioPlayout = policy.watch(
           consumer,
           `${streamGroup}-${peerId}`,
           kind,
@@ -373,6 +467,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           deps.screenStreams.current.set(peerId, stream);
         }
         createdStream = stream;
+        if (direct) immediateScreens.set(consumer.track, {});
         consumer.observer?.on('close', detachScreenTrack);
 
         if (kind === 'audio') {
@@ -388,6 +483,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
                 new Audio(),
                 deps.masterOutputGain.current ?? context.destination,
               );
+              presentation?.register(consumer.track, output);
               deps.remoteAudioOutputs.current.set(consumer.id, output);
               void output.resume().catch((error) => {
                 console.warn('[audio] 恢复共享音频输出失败，等待下一次点击重试', error);
@@ -491,7 +587,13 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         } else if (kind === 'video') {
           // Late screen audio joins this same object without restarting video.
           deps.screenStreams.current.set(peerId, stream);
-          deps.setRemoteScreen({ socketId: peerId, stream });
+          presentation?.register(consumer.track);
+          deps.setRemoteScreen({
+            socketId: peerId,
+            stream,
+            setFramePacing: active => policy.setFramePacing(`screen-${peerId}`, consumer.id, active),
+            followNativeAudio: (age, target) => policy.followNativeAudio(`screen-${peerId}`, consumer.id, age, target),
+          });
         }
 
         // Prepare the sink before asking the server to forward the first media

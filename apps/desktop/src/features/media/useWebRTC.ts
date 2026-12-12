@@ -182,13 +182,14 @@ export function useWebRTC(socket: Socket, roomId: string) {
     return () => { recovery.dispose(); if (iceRecovery.current === recovery) iceRecovery.current = null; };
   }, [socket, roomId]);
 
-  const checkTransport = useCallback((key: string, state: string, context?: Omit<IceRecoveryRegistration, 'key' | 'onFailure'>) => {
+  const checkTransport = useCallback((key: string, state: string,
+    context?: Omit<IceRecoveryRegistration, 'key' | 'onFailure'>, onFailure?: (code: string) => void) => {
     if (context && iceRecovery.current?.observe({
       ...context, key, isActive: () => voiceSessionActiveRef.current,
-      onFailure: reason => {
+      onFailure: onFailure ?? (reason => {
         resetVoiceRef.current(true, `ice-${key}-${reason}`);
         setAudioDeviceError('媒体通路恢复失败，可重新加入语音，无需重连服务器');
-      },
+      }),
     }, state)) {
       connectionGrace.current.recover(key);
       return;
@@ -201,6 +202,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
       recoveryDiagnostics.current.record('legacy-transport-failed', { key, reason: 'STATE_FAILED' });
       connectionGrace.current.fail(key, () => {
         recoveryDiagnostics.current.record('legacy-transport-fallback', { key, reason: 'MEDIA_TIMEOUT' });
+        if (onFailure) { onFailure('MEDIA_TIMEOUT'); return; }
         resetVoiceRef.current(true, `media-${key}-timeout`);
         setAudioDeviceError('语音连接中断超过 5 秒，可直接重新加入语音，无需重连服务器');
       });
@@ -702,6 +704,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
     captureWatchGuard,
     screenPublicationClosed,
   } = useScreenViewing({
+    recvTransport,
     get setAvailableScreens() {
       return setAvailableScreens;
     },
@@ -951,13 +954,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
       pendingScreenAudioByPeer.current.delete(socketId);
       removeAvailableScreen(socketId);
       removeRemoteApplicationAudio(socketId);
-      if (watchingScreenPeerRef.current === socketId) {
-        watchingScreenPeerRef.current = null;
-        setWatchingScreenPeer(null);
-        videoCounterPrev.current = null;
-        receiveLossPrev.current = null;
-        if (!screenProducer.current) setStats(EMPTY_STATS);
-      }
+      if (watchingScreenPeerRef.current === socketId) stopWatchingScreen();
     };
 
     socket.on('voice:members-updated', onVoiceMembers);

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { renderToString } from 'react-dom/server';
 import { useScreenViewing } from '../src/features/media/screen/useScreenViewing';
 import { useMediaTransports } from '../src/features/media/transport/useMediaTransports';
+import { awaitingScreenVideo, screenDownlink, supportScreenDownlink } from '../src/features/media/transport/screenDownlink';
 
 const ref = (current: any) => ({ current });
 function fixture() {
@@ -235,6 +236,87 @@ function viewing(f: ReturnType<typeof fixture>) {
   return api;
 }
 
+function receiverFixture() {
+  const f = fixture();
+  const view = viewing(f);
+  const voice = f.deps.recvTransport.current;
+  voice.observer = new EventEmitter();
+  const events: string[] = [];
+  let retry = () => {};
+  const channel = {
+    id: 'pair', closed: false, connectionState: 'connected',
+    consume: voice.consume,
+    close() { this.closed = true; events.push('close-pair'); },
+  };
+  supportScreenDownlink(voice, async (_current, fail) => {
+    retry = fail;
+    events.push('open-pair');
+    return channel as any;
+  });
+  f.deps.socket.emit = (event: string, payload: any, callback: Function) => {
+    if (event === 'ms:consume') {
+      events.push(payload.screenTransportId ?? 'voice');
+      callback({ id: f.consumer.id });
+    } else if (event === 'ms:resume-consumer') callback({});
+  };
+  return { ...f, view, voice, channel, routeEvents: events, disconnect: () => retry() };
+}
+
+test('screen transport setup gates late audio, retains the pair and closes without touching voice', async t => {
+  installStream(t);
+  const f = receiverFixture();
+  const watch = f.view.watchScreen('peer-2');
+  assert.equal(awaitingScreenVideo(f.voice, 'peer-2'), true);
+  assert.equal(await f.api.consumeProducer('audio-2', 'peer-2', 'audio', { type: 'screen-audio' }), false);
+  await watch;
+  assert.equal(awaitingScreenVideo(f.voice, 'peer-2'), false);
+  assert.equal(screenDownlink(f.voice, 'peer-2'), f.channel);
+  assert.equal(screenDownlink(f.voice, 'another'), f.voice);
+  f.view.stopWatchingScreen();
+  f.disconnect();
+  assert.deepEqual(f.routeEvents, ['open-pair', 'pair', 'close-pair']);
+  assert.equal(f.voice.closed, false);
+  assert.equal(f.voice.observer.listenerCount('close'), 0);
+});
+
+test('a failed screen handshake falls back once on the same voice session', async t => {
+  installStream(t);
+  const f = receiverFixture();
+  f.channel.consume = async () => { throw new Error('dedicated signalling failed'); };
+  await f.view.watchScreen('peer-2');
+  assert.deepEqual(f.routeEvents, ['open-pair', 'pair', 'close-pair', 'voice']);
+  assert.equal(f.deps.watchingScreenPeerRef.current, 'peer-2');
+  assert.equal(f.voice.closed, false);
+  f.view.stopWatchingScreen();
+});
+
+test('a screen reconnect uses the original receiver after ICE recovery is exhausted', async t => {
+  installStream(t);
+  const f = receiverFixture();
+  f.channel.consume = async () => ({ ...f.consumer, id: 'dedicated', observer: new EventEmitter() });
+  await f.view.watchScreen('peer-2');
+  f.disconnect();
+  f.disconnect();
+  await flush();
+  assert.deepEqual(f.routeEvents, ['open-pair', 'pair', 'close-pair', 'voice']);
+  assert.equal(f.deps.watchingScreenPeerRef.current, 'peer-2');
+  assert.equal(f.voice.closed, false);
+  f.view.stopWatchingScreen();
+});
+
+test('leaving while an extra channel is opening retires the response without starting a consumer', async () => {
+  const f = receiverFixture();
+  let resolve!: (value: any) => void;
+  supportScreenDownlink(f.voice, () => new Promise(done => { resolve = done; }));
+  const pending = f.view.watchScreen('peer-2');
+  f.view.stopWatchingScreen();
+  resolve(f.channel);
+  await pending;
+  assert.deepEqual(f.routeEvents, ['close-pair']);
+  assert.equal(f.voice.closed, false);
+  assert.equal(f.deps.watchingScreenPeerRef.current, null);
+});
+
 test('stop watching during consume ACK prevents late screen resurrection and closes server orphan', async t => {
   installStream(t);
   const f = fixture();
@@ -307,7 +389,7 @@ for (const mode of ['default', 'adaptive', 'legacy', 'profile-legacy', 'storage-
     await flush();
     assert.equal(
       f.consumer.rtpReceiver.playoutDelayHint,
-      mode === 'adaptive' ? undefined : mode === 'legacy' || mode === 'profile-legacy' ? 0.08 : 0.04,
+      mode === 'adaptive' ? undefined : mode === 'legacy' || mode === 'profile-legacy' ? 0.08 : 0,
     );
     f.reply({});
     assert.equal(await pending, true);
@@ -396,4 +478,83 @@ test('cancelling a new-first replacement while consume is pending releases the r
   release(false);
   await flush();
   assert.equal(f.deps.watchingScreenPeerRef.current, null);
+});
+
+for (const state of ['stalled', 'slow-codec', 'paused', 'data-arrives', 'replaced', 'cancelled', 'unsupported', 'stats-interrupted',
+  'retry-failed', 'late-stall', 'brief-stall', 'packet-loss', 'retransmission', 'static', 'low-fps', 'new-ssrc'] as const)
+test(`screen frame protection handles ${state} without disturbing the paired audio`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  let reads = 0;
+  let release!: () => void;
+  const audioStream = {};
+  const observer = new EventEmitter();
+  Object.assign(f.consumer, {
+    observer,
+    rtpReceiver: {
+      transform: {}, track: { id: 'track-1' },
+      async getStats() {
+        reads++;
+        if (state === 'unsupported' || (state === 'stats-interrupted' && reads === 4)) throw new Error('Stats not available');
+        if (reads === 2 && state === 'cancelled') await new Promise<void>(resolve => { release = resolve; });
+        if (['late-stall', 'brief-stall', 'packet-loss', 'retransmission', 'static', 'low-fps', 'new-ssrc', 'stats-interrupted'].includes(state)) {
+          const progressing = reads < 3 || (state === 'brief-stall' && reads > 3);
+          return new Map([[0, {
+            type: 'inbound-rtp', kind: 'video', ssrc: state === 'new-ssrc' ? reads : 44,
+            trackIdentifier: 'track-1', codecId: 'video-av1', timestamp: reads * 1000,
+            packetsReceived: reads * 240, pliCount: state === 'static' ? 1 : reads * 4,
+            packetsLost: state === 'packet-loss' ? reads : 0,
+            nackCount: state === 'retransmission' ? reads : 0,
+            framesReceived: reads * 120,
+            framesDecoded: progressing ? reads * 120 : 240 + (state === 'low-fps' ? reads * 10 : Math.floor(reads / 2)),
+          }]]);
+        }
+        return new Map([[0, {
+          type: 'inbound-rtp', kind: 'video', ssrc: 44, trackIdentifier: 'track-1',
+          packetsReceived: state === 'paused' ? 100 : 100 * reads, pliCount: 2 * reads,
+          framesReceived: state === 'slow-codec' || state === 'data-arrives' && reads === 2 ? 1 : 0,
+          framesDecoded: 0,
+        }]]);
+      },
+    },
+  });
+  f.consumer.on('close', () => observer.emit('close'));
+  const requests: string[] = [];
+  f.api.consumeProducer = (async (id, peer, kind, _options, current, mode) => {
+    requests.push(mode ?? kind);
+    if (kind === 'audio') return true;
+    if (mode === 'native') {
+      assert.equal(current?.(), true);
+      assert.equal(f.deps.screenStreams.current.get(peer), audioStream);
+      assert.equal(f.consumer.closed, true);
+      return state !== 'retry-failed';
+    }
+    f.deps.consumerByProducer.current.set(id, f.consumer.id);
+    f.deps.screenStreams.current.set(peer, audioStream);
+    f.deps.consumers.current.set(f.consumer.id, {
+      consumer: f.consumer, kind, producerId: id, sourceType: 'screen', socketId: peer,
+    });
+    return true;
+  });
+  const view = viewing(f);
+  await view.watchScreen('peer-1');
+  t.mock.timers.tick(900);
+  await flush();
+  if (state === 'replaced') f.deps.consumerByProducer.current.set('producer-1', 'replacement');
+  t.mock.timers.tick(750);
+  if (state === 'cancelled') {
+    view.stopWatchingScreen();
+    release();
+  }
+  await flush();
+  for (let i = 0; i < 6; i++) { t.mock.timers.tick(1_000); await flush(); }
+  if (state === 'stats-interrupted') assert.equal(reads, 7, 'two fresh intervals must follow the interruption');
+  if (state === 'unsupported') assert.equal(reads, 5);
+  assert.deepEqual(requests, state === 'stalled' || state === 'retry-failed' || state === 'late-stall' || state === 'stats-interrupted'
+    ? ['video', 'audio', 'native'] : ['video', 'audio']);
+  assert.equal(f.deps.watchingScreenPeerRef.current,
+    state === 'cancelled' || state === 'retry-failed' ? null : 'peer-1');
+  if (state === 'replaced')
+    assert.equal(f.deps.consumerByProducer.current.get('producer-1'), 'replacement');
+  view.stopWatchingScreen();
 });

@@ -3,7 +3,8 @@ import type { ScreenPlaybackSettings } from '../desktopMediaSupport';
 export const INITIAL_AUDIO_PLAYOUT_TARGET_MS = 40;
 
 const SMOOTH_SCREEN_TARGET_MS = 35;
-const TARGETS_MS = [20, 40, 80, 120] as const;
+const PACED_SCREEN_TARGET_MS = 20;
+const TARGETS_MS = [0, 20, 40, 80, 120] as const;
 const SAMPLE_INTERVAL_MS = 1_000;
 const MAX_STATS_WINDOW_MS = 3_000;
 const MIN_INCREASE_INTERVAL_MS = 2_500;
@@ -61,7 +62,7 @@ interface AudioStatsSnapshot {
   totalSamplesReceived: number;
 }
 
-type WindowHealth = 'clean' | 'degraded' | 'severe' | 'unknown';
+type WindowHealth = 'clean' | 'isolated' | 'single-loss' | 'degraded' | 'severe' | 'unknown';
 
 interface WindowAssessment {
   health: WindowHealth;
@@ -115,6 +116,8 @@ interface PlayoutTargetControl {
 interface PolicyMember {
   consumer: AudioPlayoutConsumer;
   kind: string;
+  pacing?: boolean;
+  nativeSync?: { target: number; changedAt: number };
   control: PlayoutTargetControl | null;
   previous: AudioStatsSnapshot | null;
   stopped: boolean;
@@ -129,6 +132,7 @@ interface PolicyGroup {
   targetMs: number;
   stableWindows: number;
   lastTargetChangeAt: number;
+  lastConcealmentAt?: number;
 }
 
 export interface AudioPlayoutPolicyOptions {
@@ -192,6 +196,7 @@ function readAudioStats(report: { values?: () => IterableIterator<StatsEntry> })
 function assessWindow(
   previous: AudioStatsSnapshot | null,
   current: AudioStatsSnapshot | null,
+  synchronized: boolean,
 ): WindowAssessment {
   if (!current) return { health: 'unknown', baseline: null };
   if (!previous) return { health: 'unknown', baseline: current };
@@ -219,6 +224,19 @@ function assessWindow(
   const lossRatio = packetWindow > 0 ? lost / packetWindow : null;
   const concealmentRatio = sampleWindow > 0 ? concealed / sampleWindow : null;
   const jitterRiseMs = current.jitterMs - previous.jitterMs;
+
+  // A scheduler stall can conceal several packets in one event. NetEQ
+  // already covers the gap. Check for actual loss, jitter and recurrence
+  // before pinning both receivers to a high floor for many seconds.
+  if (synchronized && packetWindow >= 20 && sampleWindow >= 24_000 &&
+      current.jitterMs <= 12 && jitterRiseMs <= 5 && concealmentEvents === 1) {
+    if (lost === 0 && concealed <= 2_880) return { health: 'isolated', baseline: current };
+    // A single lost 10 ms Opus packet still warrants protection, but a full
+    // 80 ms buffer on both receivers is excessive on an otherwise clean link.
+    // A 10 ms loss can straddle sample windows or device resampling.
+    if (lost === 1 && packetWindow > 50 && concealed <= 600)
+      return { health: 'single-loss', baseline: current };
+  }
 
   if (packetWindow >= 20 && lossRatio != null && (
     lossRatio >= 0.08 || current.jitterMs >= 80 || concealmentRatio != null && concealmentRatio >= 0.05
@@ -315,6 +333,49 @@ export class AudioPlayoutPolicy {
     this.syncTimer();
   }
 
+  setFramePacing(groupId: string, videoId: string, active: boolean): void {
+    if (this.disposed || this.mode !== 'adaptive') return;
+    const group = this.groups.get(groupId);
+    const member = group?.members.get(videoId);
+    if (!group?.synchronized || member?.kind !== 'video' || Boolean(member.pacing) === active) return;
+    member.pacing = active;
+    member.nativeSync = undefined;
+    this.refreshScreenPlayback(groupId);
+  }
+
+  /** Use the paired native buffers for ordinary playback and for device
+   * delays that exceed the short high-rate presentation reserve. */
+  followNativeAudio(groupId: string, videoId: string, videoAge?: number, audioTarget?: number): void {
+    if (this.disposed || this.mode !== 'adaptive') return;
+    const group = this.groups.get(groupId);
+    const member = group?.members.get(videoId);
+    if (!group?.synchronized || !group.managed || member?.kind !== 'video') return;
+    const previous = member.nativeSync;
+    if (videoAge === undefined || audioTarget === undefined || (member.pacing && audioTarget <= 100)) {
+      if (!previous) return;
+      member.nativeSync = undefined;
+    } else {
+      if (!Number.isFinite(videoAge) || !Number.isFinite(audioTarget) ||
+          this.isControlled(group) || !this.getScreenPlayback?.(groupId)?.smoothPlayback ||
+          ![...group.members.values()].some(item => item.kind === 'audio')) return;
+      const now = this.now();
+      // The observation is already a median of five presentations. Let the
+      // receiver settle before adjusting again. Never chase a slow sink
+      // beyond a bounded window, or lower a larger loss-recovery target.
+      const difference = audioTarget - videoAge - 4;
+      if (Math.abs(difference) < 14 || (previous && now - previous.changedAt < 2_000)) return;
+      const floor = member.pacing ? PACED_SCREEN_TARGET_MS : SMOOTH_SCREEN_TARGET_MS;
+      const current = previous?.target ?? floor;
+      const limit = audioTarget <= 100 ? 85 : Math.min(180, Math.round(audioTarget) - (member.pacing ? 45 : 10));
+      const target = Math.max(floor, Math.min(limit, Math.round(audioTarget), Math.round(current + difference)));
+      // A measured device ceiling can move by a few milliseconds even on
+      // a stable sink. Do not retime both receivers for that clock noise.
+      if (current === target || (previous && target !== floor && Math.abs(current - target) < 5)) return;
+      member.nativeSync = { target, changedAt: now };
+    }
+    this.refreshScreenPlayback(groupId);
+  }
+
   setRemoteControlGroup(groupId: string | null): void {
     if (this.disposed || this.remoteControlGroupId === groupId) return;
     const previous = this.remoteControlGroupId;
@@ -350,7 +411,9 @@ export class AudioPlayoutPolicy {
         synchronized: synchronizedGroup,
         members: new Map(),
         managed: true,
-        targetMs: INITIAL_AUDIO_PLAYOUT_TARGET_MS,
+        // Let WebRTC follow the measured network delay on an interactive share.
+        // Smoothing and packet-loss recovery can still raise both tracks together.
+        targetMs: synchronizedGroup ? 0 : INITIAL_AUDIO_PLAYOUT_TARGET_MS,
         stableWindows: 0,
         lastTargetChangeAt: Number.NEGATIVE_INFINITY,
       };
@@ -383,12 +446,23 @@ export class AudioPlayoutPolicy {
       await Promise.all(groups.map(async (group) => {
         const audioMembers = [...group.members.values()].filter((member) => member.kind === 'audio');
         if (!audioMembers.length || this.disposed) return;
-        const assessments = await Promise.all(audioMembers.map((member) => this.sampleMember(member)));
+        const assessments = await Promise.all(audioMembers.map(member => this.sampleMember(member, group.synchronized)));
         if (this.disposed || this.groups.get(group.id) !== group || !group.managed || this.isControlled(group)) return;
         if (assessments.some((assessment) => assessment.health === 'severe')) {
           this.increaseTarget(group, 120);
-        } else if (assessments.some((assessment) => assessment.health === 'degraded')) {
+        } else if (assessments.some(({ health }) => health === 'degraded')) {
           this.increaseTarget(group, group.targetMs < 80 ? 80 : 120);
+        } else if (assessments.some(({ health }) => health === 'isolated' || health === 'single-loss')) {
+          const now = this.now();
+          group.stableWindows = 0;
+          const single = assessments.some(({ health }) => health === 'single-loss');
+          if (single || (group.lastConcealmentAt !== undefined && now - group.lastConcealmentAt < 3_500)) {
+            // Repeated small gaps on an otherwise clean screen should not
+            // accumulate a second playout buffer behind the presentation queue.
+            const target = group.targetMs < 20 ? 20 : group.targetMs < 40 || single ? 40 : 80;
+            this.increaseTarget(group, target);
+          }
+          group.lastConcealmentAt = now;
         } else if (assessments.length && assessments.every((assessment) => assessment.health === 'clean')) {
           this.decreaseTarget(group);
         } else {
@@ -411,7 +485,7 @@ export class AudioPlayoutPolicy {
     this.groups.clear();
   }
 
-  private async sampleMember(member: PolicyMember): Promise<WindowAssessment> {
+  private async sampleMember(member: PolicyMember, synchronized: boolean): Promise<WindowAssessment> {
     if (member.stopped || member.consumer.closed || member.consumer.track?.readyState === 'ended')
       return { health: 'unknown', baseline: member.previous };
     let current: AudioStatsSnapshot | null = null;
@@ -421,7 +495,7 @@ export class AudioPlayoutPolicy {
       // Missing/throwing stats are unknown; they must not count as healthy windows.
     }
     if (member.stopped || this.disposed) return { health: 'unknown', baseline: member.previous };
-    const assessment = assessWindow(member.previous, current);
+    const assessment = assessWindow(member.previous, current, synchronized);
     member.previous = assessment.baseline;
     return assessment;
   }
@@ -435,7 +509,8 @@ export class AudioPlayoutPolicy {
 
   private decreaseTarget(group: PolicyGroup): void {
     group.stableWindows += 1;
-    if (group.stableWindows < this.cleanWindowsToDecrease || group.targetMs <= 20) return;
+    const minimum = group.synchronized ? 0 : 20;
+    if (group.stableWindows < this.cleanWindowsToDecrease || group.targetMs <= minimum) return;
     if (this.now() - group.lastTargetChangeAt < this.minDecreaseIntervalMs) return;
     const index = TARGETS_MS.indexOf(group.targetMs as (typeof TARGETS_MS)[number]);
     if (index <= 0) return;
@@ -446,7 +521,10 @@ export class AudioPlayoutPolicy {
   private applyGroupTarget(group: PolicyGroup, targetMs: number, recordChange: boolean): boolean {
     if (this.isControlled(group)) {
       // Use WebRTC's own jitter adaptation and A/V synchronization during input feedback.
-      for (const member of group.members.values()) member.control?.clear();
+      for (const member of group.members.values()) {
+        member.nativeSync = undefined;
+        member.control?.clear();
+      }
       return true;
     }
     const smoothed = group.synchronized && this.getScreenPlayback?.(group.id)?.smoothPlayback === true &&
@@ -464,11 +542,21 @@ export class AudioPlayoutPolicy {
     const hasAudio = [...group.members.values()].some(member => member.kind === 'audio');
     const adaptiveTarget = this.mode === 'adaptive' && hasAudio ? targetMs : null;
     // Apply the same floor to both receivers of a screen share.
+    // The high-rate renderer already absorbs late frames. Do not stack the
+    // full native smoothing delay on top. Both receivers still follow network
+    // recovery, and ordinary displays and picture-in-picture keep their floor.
+    const paced = hasAudio && [...group.members.values()].some(member => member.pacing);
+    let nativeFloor = paced ? PACED_SCREEN_TARGET_MS : SMOOTH_SCREEN_TARGET_MS;
+    for (const member of group.members.values()) {
+      if (!smooth || !hasAudio) member.nativeSync = undefined;
+      else if (member.nativeSync) nativeFloor = Math.max(nativeFloor, member.nativeSync.target);
+    }
     const smoothTarget = smooth
-      ? Math.max(SMOOTH_SCREEN_TARGET_MS, this.mode === 'legacy' && hasAudio ? 80 : adaptiveTarget ?? 0)
+      ? Math.max(nativeFloor,
+        this.mode === 'legacy' && hasAudio ? 80 : adaptiveTarget ?? 0)
       : null;
     for (const member of group.members.values()) {
-      const base = this.mode === 'legacy' && member.kind === 'audio' ? 80 : adaptiveTarget;
+      const base = this.mode === 'legacy' && hasAudio ? 80 : adaptiveTarget;
       const target = smoothTarget ?? base;
       if (target === null) member.control?.clear();
       else if (!member.control?.set(target)) return false;
@@ -491,9 +579,12 @@ export class AudioPlayoutPolicy {
     group.members.delete(member.consumer.id);
     if (group.synchronized && member.kind === 'audio' &&
       ![...group.members.values()].some((candidate) => candidate.kind === 'audio')) {
-      group.targetMs = INITIAL_AUDIO_PLAYOUT_TARGET_MS;
+      group.targetMs = 0;
+      group.lastConcealmentAt = undefined;
       group.stableWindows = 0;
       group.lastTargetChangeAt = Number.NEGATIVE_INFINITY;
+    }
+    if (group.synchronized && (member.pacing || member.nativeSync || member.kind === 'audio')) {
       if (!this.disposed && group.managed && !this.applyGroupTarget(group, group.targetMs, false))
         this.disableGroup(group);
     }

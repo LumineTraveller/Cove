@@ -83,7 +83,13 @@ const nativeCaptureEnabled = nativeScreenCaptureEnabled({
   optIn: process.env.COVE_NATIVE_GPU_CAPTURE, disable: process.env.COVE_DISABLE_NATIVE_GPU_CAPTURE,
 });
 const screenHardwareAv1Enabled = nativeCaptureEnabled && process.versions.electron === '44.0.0';
+// libwebrtc enables the sender extension per process. Signalling negotiates
+// it separately for each eligible desktop stream and each subscribing peer.
+const signalScreenPlayout = screenHardwareAv1Enabled && process.versions.chrome.startsWith('152.') &&
+  !app.commandLine.hasSwitch('force-fieldtrials');
 if (process.platform === 'win32') {
+  if (signalScreenPlayout)
+    app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
   // Chromium must discover the hardware encoder at startup. The sender
   // selects the AV1 encoding mode separately for each screen publication.
   const features = screenCaptureFeaturePolicy({
@@ -100,9 +106,10 @@ if (process.platform === 'win32') {
   if (features.disabledFeatures) app.commandLine.appendSwitch('disable-features', features.disabledFeatures);
 }
 const nativeFrameSinkPreference = process.env.COVE_NATIVE_FRAME_SINK;
-const nativeExperimentalFrameSink = nativeCaptureEnabled && process.versions.electron === '44.0.0' &&
-  (nativeFrameSinkPreference === 'worker' || nativeFrameSinkPreference === 'gpu-snapshot') &&
-  process.env.COVE_NATIVE_GPU_CAPTURE_CPU_FRAMES !== '1' && process.env.COVE_NATIVE_GPU_CAPTURE_PIXEL_FORMAT !== 'nv12'
+const nativeAv1TextureInput = screenHardwareAv1Enabled &&
+  process.env.COVE_NATIVE_GPU_CAPTURE_CPU_FRAMES !== '1' && process.env.COVE_NATIVE_GPU_CAPTURE_PIXEL_FORMAT !== 'nv12';
+const nativeExperimentalFrameSink = nativeAv1TextureInput &&
+  (nativeFrameSinkPreference === 'worker' || nativeFrameSinkPreference === 'gpu-snapshot')
     ? nativeFrameSinkPreference : undefined;
 const isAnnotationFixBuild = buildFlavor === 'annotation-fix';
 const isMediaFixBuild = buildFlavor === 'media-fix';
@@ -138,6 +145,8 @@ if (nativeCaptureEnabled && process.versions.electron === '44.0.0' &&
     usePackedScreenCapture = supportsPackedScreenCapture(info, cpus()[0]?.model ?? '');
   }).catch(() => {});
 }
+const nativeScreenHelper = app.isPackaged ? path.join(process.resourcesPath, 'native-screen-capture-helper.exe') :
+  process.env.COVE_DEV_NATIVE_SCREEN_HELPER || path.join(__dirname, '../build/native-screen-capture-helper.exe');
 const nativeScreenCapture = new NativeScreenCaptureController({
   enabled: nativeCaptureEnabled,
   keepRendererActive: nativeCaptureEnabled,
@@ -151,8 +160,7 @@ const nativeScreenCapture = new NativeScreenCaptureController({
   storage: process.env.COVE_NATIVE_GPU_CAPTURE_CPU_FRAMES === '1' ? 'cpu' : 'gpu',
   completion: nativeCompletionPreference === 'query' || nativeCompletionPreference === 'fence'
     ? nativeCompletionPreference : undefined,
-  helperPath: app.isPackaged ? path.join(process.resourcesPath, 'native-screen-capture-helper.exe') :
-    process.env.COVE_DEV_NATIVE_SCREEN_HELPER || path.join(__dirname, '../build/native-screen-capture-helper.exe'),
+  helperPath: nativeScreenHelper,
 });
 app.on('child-process-gone', (_event, details) => {
   if (details.type === 'GPU') nativeScreenCapture.gpuProcessGone();
@@ -236,6 +244,8 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       additionalArguments: nativeCaptureEnabled ? ['--cove-native-gpu-capture=1',
         ...(screenHardwareAv1Enabled ? ['--cove-native-screen-hardware-av1=1'] : []),
+        ...(signalScreenPlayout ? ['--cove-screen-playout=1'] : []),
+        ...(nativeAv1TextureInput ? ['--cove-native-av1-opaque=1'] : []),
         ...(nativeExperimentalFrameSink ? ['--cove-native-frame-sink=' + nativeExperimentalFrameSink] : [])] : [],
     },
   });
@@ -407,7 +417,11 @@ function primaryNativeDisplay(): NativeScreenSourceSelection | undefined {
 
 app.whenReady().then(() => {
   const releaseScreenShareActivity = registerScreenShareActivity(ipcMain, event =>
-    event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame);
+    event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame,
+    nativeCaptureEnabled ? rendererId => {
+      const handles = require(path.join(path.dirname(nativeScreenHelper), 'native-screen-handles.node'));
+      return handles.acquireAudioClock?.(rendererId);
+    } : undefined);
   app.once('before-quit', releaseScreenShareActivity);
   const integritySender = (event: Electron.IpcMainInvokeEvent) =>
     event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame;

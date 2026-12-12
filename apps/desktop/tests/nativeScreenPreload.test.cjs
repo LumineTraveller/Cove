@@ -45,6 +45,14 @@ test('screen-share activity works without a native backend and releases only its
     ['cove:screen-share:activity', 1, false], ['cove:screen-share:activity', 2, false],
   ]);
 });
+test('screen sound requests only a playback lifetime token, never a target process', () => {
+  const f = bridge();
+  const stop = f.activity.acquireAudioClock(9999);
+  stop(); stop();
+  assert.deepEqual(f.sent.map(args => Array.from(args)), [
+    ['cove:screen-share:audio-clock', 1, true], ['cove:screen-share:audio-clock', 1, false],
+  ]);
+});
 const metadata = { requestId: 'native_request_1', sessionId: 'session-1234', slot: 0, serial: 1,
   width: 64, height: 64, timestamp: 1000, refresh: false };
 const cpuMetadata = { ...metadata, storage: 'cpu', pixelFormat: 'nv12', colorSpace: 'bt709-limited' };

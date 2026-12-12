@@ -6,8 +6,9 @@ class CoveApplicationAudioProcessor extends AudioWorkletProcessor {
     super();
     this.inputRate = 48000;
     const screen = options.processorOptions?.latencyProfile === 'screen';
-    // Screen capture can delay UI/IPC delivery much longer than a 20ms PCM
-    // packet. Keep its bounded reservoir separate from independent audio share.
+    this.screen = screen;
+    this.regularFrames = 0;
+    // Capacity absorbs IPC bursts. It is independent of the startup delay.
     this.capacity = screen ? 28800 : 5760;
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
@@ -15,8 +16,8 @@ class CoveApplicationAudioProcessor extends AudioWorkletProcessor {
     this.count = 0;
     this.phase = 0;
     this.ratio = this.inputRate / sampleRate;
-    this.minimumTarget = screen ? 11520 : 960;
-    this.maximumTarget = screen ? 17280 : 3840;
+    this.minimumTarget = 960;
+    this.maximumTarget = 3840;
     this.target = screen ? this.minimumTarget : 1440;
     this.playing = false;
     this.closed = false;
@@ -52,6 +53,20 @@ class CoveApplicationAudioProcessor extends AudioWorkletProcessor {
     const view = new DataView(buffer);
     const total = Math.floor(view.byteLength / 4);
     if (!total) return;
+    if (this.screen) {
+      // A stalled renderer can resume with a large batch. Preserve continuity
+      // while packets are still bursty. Once 40 ms of regular packets arrive,
+      // discard stale history at a crossfade, never replay it behind the video.
+      this.regularFrames = total <= 1440 ? Math.min(1920, this.regularFrames + total) : 0;
+      if (this.regularFrames === 1920 && this.count > this.target + 960) {
+        const late = this.count - this.target;
+        this.read = (this.read + late) % this.capacity;
+        this.count -= late;
+        this.droppedFrames += late;
+        this.phase = 0;
+        if (this.playing) this.transition();
+      }
+    }
     // A packet larger than the whole ring is stale history. For ordinary
     // packets keep queued PCM and drop only the exact overflow.
     const staleBurst = total >= this.capacity;

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyAudioElementOutput,
+  createPlaybackContext,
   createRemoteAudioOutput,
   isMemberVoiceAudio,
   createMicrophoneConstraints,
@@ -10,6 +11,28 @@ import {
   resolvedSinkId,
   toAudioDeviceOptions,
 } from '../src/features/media/audio/audioDevices';
+
+test('the adaptive mix uses the Opus clock without changing output devices or requiring a 48 kHz device', () => {
+  const attempts: (AudioContextOptions | undefined)[] = [];
+  let rejectsRate = false;
+  const Context = class {
+    readonly sampleRate: number;
+    constructor(options?: AudioContextOptions) {
+      attempts.push(options);
+      if (rejectsRate && options?.sampleRate) throw new Error('unsupported rate');
+      this.sampleRate = options?.sampleRate ?? 44100;
+    }
+  } as unknown as typeof AudioContext;
+  assert.equal(createPlaybackContext(Context, true).sampleRate, 48000);
+  assert.deepEqual(attempts, [{ sampleRate: 48000, latencyHint: 'interactive' }]);
+  attempts.length = 0;
+  assert.equal(createPlaybackContext(Context, false).sampleRate, 44100);
+  assert.deepEqual(attempts, [undefined]);
+  attempts.length = 0;
+  rejectsRate = true;
+  assert.equal(createPlaybackContext(Context, true).sampleRate, 44100);
+  assert.deepEqual(attempts, [{ sampleRate: 48000, latencyHint: 'interactive' }, undefined]);
+});
 
 test('default microphone constraints use RNNoise on the Windows system device', () => {
   const constraints = createMicrophoneConstraints(DEFAULT_AUDIO_DEVICE_ID);
@@ -64,6 +87,35 @@ test('audio elements switch to the requested output device', async () => {
 test('unsupported audio elements fail open and keep system playback working', async () => {
   const element = {} as HTMLMediaElement;
   assert.equal(await applyAudioElementOutput(element, 'speaker-123'), false);
+});
+
+test('changing screen playout preserves one gain path and ignores late cleanup after replacement', () => {
+  class Node {
+    connections = new Set<unknown>();
+    connect(other: unknown) { this.connections.add(other); return other; }
+    disconnect(other?: unknown) { if (other) this.connections.delete(other); else this.connections.clear(); }
+  }
+  const source = new Node();
+  const gain = Object.assign(new Node(), { gain: { value: 1 } });
+  const context = { createMediaStreamSource: () => source, createGain: () => gain, destination: {} } as unknown as AudioContext;
+  const createProcessor = () => Object.assign(new Node(), { context });
+  const first = createProcessor(), second = createProcessor();
+  const activation = { pause() {} } as HTMLAudioElement;
+  const out = createRemoteAudioOutput(context, {} as MediaStream, .5, activation);
+  const remove = out.insertProcessor(first as unknown as AudioNode)!;
+  assert.deepEqual([...source.connections], [first]);
+  assert.deepEqual([...first.connections], [gain]);
+  assert.equal(out.insertProcessor(second as unknown as AudioNode), null);
+  remove();
+  assert.deepEqual([...source.connections], [gain]);
+  const restore = out.insertProcessor(second as unknown as AudioNode)!;
+  remove();
+  out.setVolume(1.5);
+  assert.equal(gain.gain.value, 1.5);
+  assert.deepEqual([...source.connections], [second]);
+  out.close();
+  restore();
+  assert.equal(source.connections.size + gain.connections.size + second.connections.size, 0);
 });
 
 test('member volume only affects microphone consumers, including legacy unlabelled audio', () => {

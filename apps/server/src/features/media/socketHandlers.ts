@@ -7,8 +7,11 @@ import { mediaGeneration, beginTransportRequest } from './mediaLifecycle';
 import { markScreenReplacement, screenPlaybackPolicy, screenProducerClosure } from './screenPublication';
 import { bindTransportIceRestart, restartTransportIce } from './transportIceRestart';
 import { chooseMobileScreenQuality, parseScreenDecodeLimits } from './mobileScreenQuality';
+import { INITIAL_OUTGOING_BITRATE, watchScreenLayers } from './screenLayerRecovery';
 import { mediaCodec, mobileParent, MOBILE_SCREEN_SOURCE, requestMobileScreenVariant } from './mobileScreenVariant';
 import type { ScreenPlaybackSelection } from '@cove/contracts';
+
+const PLAYOUT_DELAY = 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';
 
 export interface RegisterMediaSocketHandlersDependencies {
   readonly mediaRouter?: Pick<import('mediasoup').types.Router, 'createWebRtcTransport' | 'canConsume'>;
@@ -127,13 +130,18 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
     try {
       const peer = peers.get(deps.socket.id);
       if (!peer?.roomId) return cb({ error: '请先加入房间' });
-      const request = data as { direction?: 'send' | 'recv'; purpose?: string };
+      const request = data as { direction?: 'send' | 'recv'; purpose?: string; primary?: boolean };
       const direction = request?.direction ?? (!peer.sendTransport ? 'send' : 'recv');
       if (direction !== 'send' && direction !== 'recv') return cb({ error: 'invalid transport direction' });
-      const isScreen = direction === 'send' && request?.purpose === 'screen';
+      const viewing = direction === 'recv' && request?.purpose === 'screen-view';
+      const isScreen = viewing || (direction === 'send' && request?.purpose === 'screen');
+      // Old clients and mobile compatibility streams keep the existing slot.
+      // Opening a phone rendition must never replace the principal A/V pair.
+      const primary = isScreen && !viewing && request.primary === true;
+      const screenSlot = viewing ? 'screenRecvTransport' : primary ? 'primaryScreenTransport' : 'screenSendTransport';
       const roomId = peer.roomId;
       const generation = mediaGeneration(peer);
-      const latestRequest = beginTransportRequest(peer, isScreen ? 'screen' : direction);
+      const latestRequest = beginTransportRequest(peer, isScreen ? screenSlot : direction);
       if (isScreen && !deps.voiceRooms.get(peer.roomId)?.has(deps.socket.id))
         return cb({ error: '请先加入语音' });
       const transport = await (deps.mediaRouter ?? router).createWebRtcTransport({
@@ -143,7 +151,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         preferUdp: true,
         // 按 10 Mbps 启动，减少高分辨率共享的爬升时间。这只是拥塞控制的
         // 初始估计而不是硬限速，后续仍会按接收端反馈自动升降。
-        initialAvailableOutgoingBitrate: 10_000_000,
+        initialAvailableOutgoingBitrate: INITIAL_OUTGOING_BITRATE,
       });
       if (
         !sessionIsCurrent(peer, roomId, generation) || !latestRequest() ||
@@ -155,10 +163,10 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
 
       // 存到 peer（前两次调用对应 send/recv，按顺序）
       // 客户端明确指定方向。兼容旧客户端：未指定时按调用顺序（首次=send）。
-      const role = isScreen ? 'screen共享' : direction === 'send' ? 'send发送' : 'recv接收';
+      const role = viewing ? '观看共享' : primary ? '屏幕音视频' : isScreen ? 'screen共享' : direction === 'send' ? 'send发送' : 'recv接收';
       if (isScreen) {
-        peer.screenSendTransport?.close();
-        peer.screenSendTransport = transport;
+        peer[screenSlot]?.close();
+        peer[screenSlot] = transport;
       } else if (direction === 'send') {
         peer.sendTransport?.close(); // 关掉重连前残留的旧通道，避免引用错位
         peer.sendTransport = transport;
@@ -184,6 +192,8 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           // 通道关闭时清空引用，确保重新加入语音时能正确重建收发通道
           if (peer.sendTransport === transport) peer.sendTransport = null;
           if (peer.screenSendTransport === transport) peer.screenSendTransport = null;
+          if (peer.primaryScreenTransport === transport) peer.primaryScreenTransport = null;
+          if (peer.screenRecvTransport === transport) peer.screenRecvTransport = null;
           if (peer.recvTransport === transport) peer.recvTransport = null;
         }
       });
@@ -195,7 +205,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         );
         if (tuple?.protocol === 'tcp')
           console.warn(
-            '[ms-server] [WARN] 走的是 TCP（说明 UDP 没通，frp 可能只转发了 TCP；能用但延迟偏高）',
+            '[ms-server] [WARN] 当前选用 TCP，网络抖动时可能增加播放延迟',
           );
       });
 
@@ -206,7 +216,9 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         iceCandidates: transport.iceCandidates,
         dtlsParameters: transport.dtlsParameters,
         sctpParameters: transport.sctpParameters,
-        purpose: isScreen ? 'screen' : undefined,
+        purpose: viewing ? 'screen-view' : isScreen ? 'screen' : undefined,
+        ...(direction === 'recv' && !isScreen ? { screenReceive: 1 } : {}),
+        ...(direction === 'send' && !isScreen ? { primaryScreen: 1, immediateScreen: 1 } : {}),
         ...(iceRestart ? { iceRestart } : {}),
       });
     } catch (e: unknown) {
@@ -231,14 +243,9 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
       if (!peer?.roomId) return cb({ error: '语音会话已结束' });
       const roomId = peer.roomId;
       const generation = mediaGeneration(peer);
-      const transport =
-        peer.sendTransport?.id === transportId
-          ? peer.sendTransport
-          : peer.screenSendTransport?.id === transportId
-          ? peer.screenSendTransport
-          : peer.recvTransport?.id === transportId
-          ? peer.recvTransport
-          : null;
+      const transport = [peer.sendTransport, peer.primaryScreenTransport, peer.screenSendTransport,
+        peer.recvTransport, peer.screenRecvTransport]
+        .find(item => item?.id === transportId);
       if (!transport || transport.closed) return cb({ error: 'transport not found' });
       try {
         await transport.connect({ dtlsParameters } as never);
@@ -254,9 +261,12 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
   // Closing screen capture must never close the microphone/receive transports.
   deps.socket.on('ms:close-screen-transport', ({ transportId }: { transportId: string }) => {
     const peer = peers.get(deps.socket.id);
-    if (peer?.screenSendTransport?.id !== transportId) return;
-    peer.screenSendTransport.close();
-    peer.screenSendTransport = null;
+    if (!peer || !transportId) return;
+    for (const slot of ['primaryScreenTransport', 'screenSendTransport', 'screenRecvTransport'] as const) {
+      if (peer[slot]?.id !== transportId) continue;
+      peer[slot].close();
+      peer[slot] = null;
+    }
   });
 
   /** 4. 开始发送媒体（produce） */
@@ -275,15 +285,11 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
       if (!peer?.roomId) return cb({ error: '语音会话已结束' });
       const roomId = peer.roomId;
       const generation = mediaGeneration(peer);
-      const transport =
-        peer.sendTransport?.id === transportId
-          ? peer.sendTransport
-          : peer.screenSendTransport?.id === transportId
-          ? peer.screenSendTransport
-          : null;
+      const transport = [peer.sendTransport, peer.primaryScreenTransport, peer.screenSendTransport]
+        .find(item => item?.id === transportId);
       if (!transport) return cb({ error: 'transport not found' });
       if (
-        transport === peer.screenSendTransport &&
+        transport !== peer.sendTransport &&
         !['screen', 'screen-audio', MOBILE_SCREEN_SOURCE].includes((appData as { type?: string })?.type ?? '')
       ) {
         return cb({ error: '共享通道仅用于屏幕及共享音频' });
@@ -319,6 +325,8 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         if (sourceType === 'screen') {
           producerAppData.smoothPlayback = producerAppData.smoothPlayback === true;
           producerAppData.remoteControlActive = false;
+          if (producerAppData.immediateScreen === 1 && transport !== peer.primaryScreenTransport)
+            producerAppData.immediateScreen = 0;
         }
         if (sourceType) {
           for (const [existingId, existing] of peer.producers) {
@@ -464,14 +472,17 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
   deps.socket.on(
     'ms:consume',
     async (
-      { producerId, rtpCapabilities, screenDecodeLimits }: {
-        producerId: string; rtpCapabilities: unknown; screenDecodeLimits?: unknown;
+      { producerId, rtpCapabilities, screenDecodeLimits, immediateScreen, screenTransportId }: {
+        producerId: string; rtpCapabilities: unknown; screenDecodeLimits?: unknown; immediateScreen?: unknown;
+        screenTransportId?: unknown;
       },
       cb: (res: unknown) => void,
     ) => {
       const peer = peers.get(deps.socket.id);
-      const transport = peer?.recvTransport;
+      const viewing = screenTransportId !== undefined;
+      const transport = viewing ? peer?.screenRecvTransport : peer?.recvTransport;
       if (!peer?.roomId || !transport || transport.closed) return cb({ error: 'no recv transport' });
+      if (viewing && screenTransportId !== transport.id) return cb({ error: 'screen transport mismatch' });
       const roomId = peer.roomId;
       const generation = mediaGeneration(peer);
 
@@ -481,8 +492,22 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
 
       const parent = owner.producer;
       const isScreen = parent.appData.type === 'screen' && parent.kind === 'video';
+      if (viewing && !isScreen && !(parent.appData.type === 'screen-audio' && parent.kind === 'audio'))
+        return cb({ error: 'not a screen track' });
+      // Do not forward the sender's zero-delay RTP extension to a phone,
+      // a legacy receiver or a consumer asking for ordinary timed playback.
+      const offered = isScreen && parent.appData.immediateScreen !== undefined;
+      const immediate = offered && parent.appData.immediateScreen === 1 &&
+        immediateScreen === 1 && screenDecodeLimits === undefined &&
+        parent.appData.smoothPlayback === false && parent.appData.gpuEncoding === true &&
+        mediaCodec(parent) === 'av1';
+      const capabilities = rtpCapabilities as import('mediasoup').types.RtpCapabilities;
+      if (offered && !immediate && Array.isArray(capabilities?.headerExtensions)) {
+        rtpCapabilities = { ...capabilities, headerExtensions:
+          capabilities.headerExtensions.filter(item => item?.uri !== PLAYOUT_DELAY) };
+      }
       const current = () => sessionIsCurrent(peer, roomId, generation) && !transport.closed &&
-        peer.recvTransport === transport && owner.peer.roomId === roomId &&
+        (viewing ? peer.screenRecvTransport : peer.recvTransport) === transport && owner.peer.roomId === roomId &&
         peers.get(owner.socketId) === owner.peer && !parent.closed &&
         owner.peer.producers.get(producerId) === parent;
       let consumer: import('mediasoup').types.Consumer | undefined;
@@ -529,6 +554,11 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         peer.consumers.set(created.id, created);
 
         if (isScreen) {
+          if (screenDecodeLimits === undefined && selected === parent)
+            watchScreenLayers(transport, parent, created, () =>
+              current() && peer.consumers.get(created.id) === created &&
+              ![...peer.consumers.values()].some(other =>
+                other !== created && other.kind === 'video' && !other.closed));
           created.on('score', (score) => {
             console.log(
               '[media-diag] consumer-score',
@@ -572,6 +602,8 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           kind: created.kind,
           rtpParameters: created.rtpParameters,
           appData: created.appData,
+          ...(immediate && created.rtpParameters.headerExtensions?.some(item => item.uri === PLAYOUT_DELAY)
+            ? { immediateScreen: 1 } : {}),
           ...(screenPlayback ? { screenPlayback } : {}),
         });
         deps.syncOnDemandProducer(selected.id);

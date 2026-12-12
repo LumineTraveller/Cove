@@ -10,6 +10,7 @@ import {
   intervalLossPercent,
   mediaDiagnosticSessionKey,
   nativeFrameCounterRates,
+  selectedMediaPair,
   shouldAcceptMediaDiagnosticSample,
   statNumber,
   type FrameRateDiagnosis,
@@ -20,6 +21,8 @@ import {
   videoCounterSample,
 } from './mediaDiagnostics';
 import { SCREEN_MAX_BITRATE_BPS, type ScreenEncodingPlan } from '../screen/screenCapture';
+import { screenUplink } from '../transport/screenUplink';
+import { screenDownlink } from '../transport/screenDownlink';
 import { getAv1ScreenSenderDiagnostics } from '../screen/createAv1ScreenSender';
 import { getNativeScreenCaptureDiagnostics, getLastNativeScreenCaptureAttempt, observeNativeFrameStability } from '../screen/nativeScreenCapture';
 import { readFramePresentation } from './framePresentation';
@@ -137,20 +140,13 @@ export function useMediaDiagnostics(deps: useMediaDiagnosticsDependencies) {
 
     try {
       const selectedTransport = sendingScreen
-        ? deps.sendTransport.current
+        ? screenUplink(deps.sendTransport.current)
         : watchedPeerId
-        ? deps.recvTransport.current
+        ? screenDownlink(deps.recvTransport.current, watchedPeerId)
         : null;
       if (selectedTransport) {
         const report = await selectedTransport.getStats();
-        const pairs: RtcStat[] = [];
-        report.forEach((stat) => {
-          const value = stat as unknown as RtcStat;
-          if (value.type === 'candidate-pair' && (!value.state || value.state === 'succeeded'))
-            pairs.push(value);
-        });
-        const pair =
-          pairs.find((value) => value.nominated === true || value.selected === true) ?? pairs[0];
+        const pair = selectedMediaPair(report.values());
         if (pair) {
           if (typeof pair.currentRoundTripTime === 'number')
             next.rtt = rtcSecondsToMilliseconds(pair.currentRoundTripTime);
@@ -428,6 +424,7 @@ export function useMediaDiagnostics(deps: useMediaDiagnosticsDependencies) {
 
   const exportMediaDiagnostics = useCallback(() => {
     const producer = deps.screenProducer.current;
+    const senderParameters = producer?.rtpSender?.getParameters();
     const payload = {
       exportedAt: new Date().toISOString(),
       metricDefinitions: MEDIA_TIMING_DEFINITIONS,
@@ -439,12 +436,13 @@ export function useMediaDiagnostics(deps: useMediaDiagnosticsDependencies) {
         requestedFps: deps.fps,
         gameMode: deps.screenGameMode,
         nativeResolution: deps.screenNativeResolution,
-        configuredMaxBitrate: SCREEN_MAX_BITRATE_BPS,
+        configuredMaxBitrate: senderParameters?.encodings[0]?.maxBitrate ??
+          deps.screenEncodingPlan?.hardwareBitrateLimit ?? SCREEN_MAX_BITRATE_BPS,
         encodingPlan: deps.screenEncodingPlan,
         trackSettings: diagnosticTrackSettings(producer?.track?.getSettings()),
         captureProvider: producer?.track ? getNativeScreenCaptureDiagnostics(producer.track) : null,
         lastNativeAttempt: producer?.track ? getLastNativeScreenCaptureAttempt(producer.track) : null,
-        senderParameters: diagnosticSenderParameters(producer?.rtpSender?.getParameters()),
+        senderParameters: diagnosticSenderParameters(senderParameters),
         av1Sender: getAv1ScreenSenderDiagnostics(producer?.rtpSender),
       },
       samples: deps.diagnosticHistory.current,

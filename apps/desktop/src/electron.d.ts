@@ -84,7 +84,7 @@ interface CoveRemoteControlApi {
 declare global {
   interface Window {
     coveNativeScreen?: NativeScreenBridge;
-    coveScreenShareActivity?: { acquire(): () => void };
+    coveScreenShareActivity?: { acquire(): () => void; acquireAudioClock?(): () => void };
     coveServerAccess?: {
       get(server: string, email: string): Promise<{ available: boolean; ok: boolean; grant?: { accessToken: string; expiresAt: number } | null }>;
       set(server: string, email: string, grant: { accessToken: string; expiresAt: number }): Promise<{ available: boolean; ok: boolean }>;

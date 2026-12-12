@@ -90,14 +90,15 @@ export function useScreenAnalysis(deps: useScreenAnalysisDependencies) {
         if (update.status !== 'submitted') return;
         update.completion
           .then(() => {
+            const parameters = producer.rtpSender?.getParameters();
             console.info('[media-diag] 已应用屏幕编码参数', {
               activity,
               source: `${plan.sourceWidth}x${plan.sourceHeight}`,
               outputLimit: `${plan.outputWidth}x${plan.outputHeight}`,
               scaleResolutionDownBy: plan.scaleResolutionDownBy,
               requestedFps: plan.fps,
-              configuredMaxBitrate: SCREEN_MAX_BITRATE_BPS,
-              parameters: producer.rtpSender?.getParameters(),
+              configuredMaxBitrate: parameters?.encodings[0]?.maxBitrate ?? plan.hardwareBitrateLimit ?? SCREEN_MAX_BITRATE_BPS,
+              parameters,
             });
           })
           .catch((error) => {

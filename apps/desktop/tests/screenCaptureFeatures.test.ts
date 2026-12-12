@@ -40,7 +40,7 @@ test('Windows AV1 hardware encoding can use driver rate control on Chromium 152'
     enabledFeatures: 'MediaFoundationAV1Encoding,MediaFoundationUseSoftwareRateCtrl<Study',
     disabledFeatures: 'ExistingDisable', disableZeroCopy: true, useDriverRateControl: true,
   }), {
-    enabledFeatures: 'MediaFoundationAV1Encoding,AllowWgcScreenCapturer',
+    enabledFeatures: 'MediaFoundationAV1Encoding,AllowWgcScreenCapturer,VSyncDecoding:occluded_tick_duration/8ms',
     disabledFeatures: 'ExistingDisable,MediaFoundationUseSoftwareRateCtrl,ZeroCopyDesktopCapture',
   });
 });
@@ -59,4 +59,16 @@ test('an explicit parameterized feature and existing WGC entry are not duplicate
     platform: 'win32', chromiumVersion: '152.0.7977.54',
     enabledFeatures: 'AllowWgcScreenCapturer,ZeroCopyDesktopCapture<Study:mode/fast',
   }).enabledFeatures, 'AllowWgcScreenCapturer,ZeroCopyDesktopCapture<Study:mode/fast');
+});
+
+test('screen decode pacing respects the caller and stays on the validated Windows engine', () => {
+  const current = { platform: 'win32', chromiumVersion: '152.0.7977.54', useDriverRateControl: true };
+  const disabled = screenCaptureFeaturePolicy({ ...current, disabledFeatures: 'VSyncDecoding' });
+  assert.doesNotMatch(disabled.enabledFeatures, /VSyncDecoding/);
+  assert.match(disabled.disabledFeatures, /VSyncDecoding/);
+  const enabled = screenCaptureFeaturePolicy({ ...current, enabledFeatures: 'VSyncDecoding<Trial' });
+  assert.deepEqual(enabled.enabledFeatures.split(',').filter(name => name.startsWith('VSyncDecoding')),
+    ['VSyncDecoding<Trial']);
+  assert.doesNotMatch(screenCaptureFeaturePolicy({ ...current, platform: 'linux' }).enabledFeatures,
+    /VSyncDecoding/);
 });

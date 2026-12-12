@@ -69,3 +69,40 @@ test('a pre-existing unthrottled renderer remains unchanged after sharing', () =
   const f = fixture(false); f.send(1, true); f.send(1, false); f.dispose();
   assert.equal(f.policy(), false); assert.deepEqual(f.writes, []);
 });
+
+test('playback clock follows only the trusted renderer and survives a playback handover', () => {
+  for (const end of ['closed', 'did-start-navigation', 'render-process-gone', 'destroyed', 'dispose']) {
+    const ipc = new EventEmitter();
+    const target = Object.assign(new EventEmitter(), { getOSProcessId: () => 301 });
+    const calls: number[] = [];
+    let trusted = false;
+    const dispose = registerScreenShareActivity(ipc as any, () => trusted, id => {
+      calls.push(id);
+      return { close: () => calls.push(-id) };
+    });
+    const signal = (id: number, enabled: boolean) =>
+      ipc.emit('cove:screen-share:audio-clock', { sender: target }, id, enabled, 5000);
+    signal(27, true);
+    trusted = true;
+    signal(0, true);
+    assert.deepEqual(calls, []);
+    signal(42, true); signal(42, true); signal(43, true); signal(42, false);
+    assert.deepEqual(calls, [301]);
+    if (end === 'closed') signal(43, false);
+    else if (end === 'dispose') dispose();
+    else target.emit(end, {}, '', false, true);
+    dispose(); signal(43, false);
+    assert.deepEqual(calls, [301, -301]);
+    assert.equal(ipc.listenerCount('cove:screen-share:audio-clock'), 0);
+    assert.equal(target.listenerCount('destroyed'), 0);
+  }
+});
+
+test('an unavailable native timing policy leaves rendering and input intact', () => {
+  const ipc = new EventEmitter();
+  const target = Object.assign(new EventEmitter(), { getOSProcessId: () => 301 });
+  const dispose = registerScreenShareActivity(ipc as any, () => true, () => { throw new Error('unavailable'); });
+  ipc.emit('cove:screen-share:audio-clock', { sender: target }, 11, true);
+  assert.equal(target.listenerCount('render-process-gone'), 0);
+  dispose();
+});

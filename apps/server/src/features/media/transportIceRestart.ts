@@ -48,7 +48,8 @@ function birthFailure(transport: T.WebRtcTransport, state: RestartState, socketI
   const peer = state.peer;
   if (peers.get(socketId) !== peer || peer.roomId !== state.roomId || mediaGeneration(peer) !== state.generation)
     return 'SESSION_EXPIRED';
-  if (![peer.sendTransport, peer.recvTransport, peer.screenSendTransport].includes(transport))
+  if (![peer.sendTransport, peer.recvTransport, peer.screenSendTransport, peer.primaryScreenTransport,
+    peer.screenRecvTransport].includes(transport))
     return 'SESSION_EXPIRED';
   if (transport.closed || transport.iceState === 'closed') return 'TRANSPORT_CLOSED';
   if (transport.dtlsState === 'failed') return 'DTLS_FAILED';
@@ -71,7 +72,8 @@ export async function restartTransportIce(
   if (!socket.connected) return failure('NOT_CONNECTED');
   const peer = peers.get(socket.id);
   if (!peer) return failure('TRANSPORT_NOT_FOUND');
-  const transport = [peer.sendTransport, peer.recvTransport, peer.screenSendTransport]
+  const transport = [peer.sendTransport, peer.recvTransport, peer.screenSendTransport, peer.primaryScreenTransport,
+    peer.screenRecvTransport]
     .find(value => value?.id === request.transportId);
   if (!transport) return failure('TRANSPORT_NOT_FOUND');
   const state = states.get(transport);

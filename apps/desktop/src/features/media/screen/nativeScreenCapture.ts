@@ -15,6 +15,7 @@ import { createNativeOpaqueFrameMetrics, writeOpaqueDesktopFrame, type NativeOpa
 export interface NativeScreenBridge {
   readonly supported: boolean;
   readonly hardwareAv1Encoding?: boolean;
+  readonly signalPlayout?: boolean;
   readonly opaqueAv1Input?: boolean;
   readonly preferredFrameSink?: 'canvas' | 'worker' | 'gpu-snapshot';
   selectDisplay?(): Promise<NativeScreenDisplay | null>;

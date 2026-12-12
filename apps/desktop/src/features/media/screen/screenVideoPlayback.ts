@@ -70,7 +70,15 @@ export function bindScreenVideo(
       document.removeEventListener('click', retry);
       if (video.srcObject === stream) {
         video.pause();
-        video.srcObject = null;
+        if (video.isConnected === false && typeof video.requestVideoFrameCallback === 'function') {
+          // Chromium 152 forces BeginFrames for one second after the last
+          // presentation callback. Destroying the player inside that window
+          // can leave the next WebRTC decoder waiting on a dead frame sink.
+          // The consumer, audio and all callbacks are stopped immediately.
+          setTimeout(() => {
+            if (!video.isConnected && video.paused && video.srcObject === stream) video.srcObject = null;
+          }, 1_150);
+        } else video.srcObject = null;
       }
     },
   };

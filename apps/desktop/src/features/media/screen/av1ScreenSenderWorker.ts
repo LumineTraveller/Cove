@@ -8,6 +8,7 @@ import {
 export type Av1SenderWorkerOptions = { configuration?: Av1SequenceConfiguration; recovering: boolean };
 export type Av1SenderWorkerMessage =
   'ready' | 'attached' | 'failed' | 'inspection-error' | 'keyframe-with-sequence'
+  | { type: 'resumed'; gapMs: number }
   | { type: 'configuration'; value?: Av1SequenceConfiguration }
   | { type: 'keyframe'; value: Av1KeyFrameObservation };
 
@@ -30,8 +31,21 @@ scope.onrtctransform = ({ transformer }) => {
   let sentFirstKeyFrame = false;
   let requestedMissingHeader = false;
   let requestedAfterConfiguration = false;
+  let lastTimestamp: number | undefined;
+  let lastDelivery = 0;
+  let continuous = 0;
   const forwarding = transformer.readable.pipeThrough(new TransformStream<RTCEncodedVideoFrame, RTCEncodedVideoFrame>({
     transform(frame, output) {
+      // RTP and delivery must agree. A reordered timestamp or a burst of
+      // callbacks alone is not an interruption of the capture clock.
+      const now = performance.now();
+      const interval = lastTimestamp === undefined ? 0 : ((frame.timestamp - lastTimestamp) | 0) / 90;
+      if (continuous >= 8 && interval >= 250 && interval < 2_970 &&
+          Math.abs(now - lastDelivery - interval) < 160)
+        scope.postMessage({ type: 'resumed', gapMs: interval });
+      continuous = interval > 0 && interval < 80 ? Math.min(8, continuous + 1) : 0;
+      lastDelivery = now;
+      lastTimestamp = frame.timestamp;
       let observation: Av1KeyFrameObservation | undefined;
       try {
         observation = repeatHeader(frame);

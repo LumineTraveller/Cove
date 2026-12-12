@@ -6,6 +6,7 @@ import {CLIENT_PROTOCOL_VERSION, CLIENT_RELEASE_VERSIONS} from '@cove/contracts'
 import {Device, type types as MsTypes} from 'mediasoup-client';
 import {installScreenPerformanceFixture,screenPerformanceLocalPreviewEnabled,screenPerformanceVisiblePresentationEnabled} from './screen-performance-fixture';
 import {LocalScreenVideo,RemoteScreenVideo} from '../../src/features/media/screen/ScreenVideo';
+import { useScreenPresentation } from '../../src/features/media/screen/useScreenPresentation';
 import {DiagnosticsOverlayV2} from '../../src/features/media/diagnostics/DiagnosticsOverlayV2';
 import {ApplicationAudioPipeline} from '../../src/features/media/application-audio/applicationAudio';
 const params=new URLSearchParams(location.search);
@@ -182,6 +183,11 @@ function Fixture(){
     return connection;
   },[]);
   const rtc=useWebRTC(socket,params.get('room')!);
+  const publishedScreen=rtc.availableScreens.find(screen=>screen.socketId===rtc.remoteScreen?.socketId);
+  const displayed=useScreenPresentation(!floatingMode&&(screenSoundEnabled||av1Interoperability)?rtc.remoteScreen:undefined,{
+    smooth:publishedScreen?.smoothPlayback===true&&!publishedScreen.remoteControlActive,
+    expectsAudio:Boolean(publishedScreen?.audioProducerId),
+  });
   const [ready,setReady]=useState(false);const [error,setError]=useState('');
   const [diagnosticsCompact,setDiagnosticsCompact]=useState(false);
   const registrationEpoch=useRef(0);
@@ -211,7 +217,8 @@ function Fixture(){
   useEffect(()=>{(window as any).coveMediaQA={rtc,socket,ready,error,ice:iceQA,control:control.current,
     screenSound:async()=>{
       const stream=rtc.remoteScreen?.stream,audio=stream?.getAudioTracks()[0];
-      const tap=screenPlaybackTaps.find(value=>value.stream===stream);
+      // Screen audio can be replaced while the video keeps the same stream.
+      const tap=screenPlaybackTaps.slice().reverse().find(value=>value.stream===stream);
       let rms=0;if(tap){const values=new Float32Array(tap.analyser.fftSize);tap.analyser.getFloatTimeDomainData(values);rms=Math.sqrt(values.reduce((sum,value)=>sum+value*value,0)/values.length);}
       const raw=audioTaps.find(value=>value.stream.getAudioTracks()[0]===audio);
       let rawRms=0;if(raw){const values=new Float32Array(raw.analyser.fftSize);raw.analyser.getFloatTimeDomainData(values);rawRms=Math.sqrt(values.reduce((sum,value)=>sum+value*value,0)/values.length);}
@@ -226,7 +233,7 @@ function Fixture(){
     },resources:()=>({...iceQA.resources(),socketListeners:Object.values((socket as any)._callbacks??{}).reduce((n:number,list:any)=>n+list.length,0)})};});
   if(floatingFixture){const FloatingView=floatingFixture.FloatingView;return <><p>{ready?'Room ready':'Connecting'} {error}</p><FloatingView rtc={rtc} roomId={params.get('room')!}/></>;}
   return <><p hidden={visiblePresentationEnabled}>{ready?'Room ready':'Connecting'} {error}</p><video ref={video} autoPlay muted playsInline hidden={visiblePresentationEnabled}/><pre hidden={visiblePresentationEnabled}>{rtc.inVoice?'In voice':'Not in voice'}</pre>
-    {(screenSoundEnabled||av1Interoperability)&&rtc.remoteScreen&&<RemoteScreenVideo stream={rtc.remoteScreen.stream} controlling={false} onInput={()=>{}} diagnosticsEnabled={rtc.statsEnabled}/>}
+    {(screenSoundEnabled||av1Interoperability)&&rtc.remoteScreen&&<RemoteScreenVideo stream={rtc.remoteScreen.stream} displayed={displayed} controlling={false} onInput={()=>{}} diagnosticsEnabled={rtc.statsEnabled}/>}
     {screenSoundEnabled&&rtc.remoteScreen&&<DiagnosticsOverlayV2 rtc={rtc} compact={true} onToggleCompact={()=>{}}/>}
     {visiblePresentationEnabled?<main className="cove-v2-page" data-cove-performance-presentation="1" style={{position:'fixed',inset:0}}>
       <div className="share-view"><div className="video-surface"><div className="video-content">

@@ -27,11 +27,17 @@ app.whenReady().then(async () => {
       compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
     }).outputText;
     const queue = compile(path.join(__dirname, '../electron/pcmChunkQueue.ts'));
+    const writer = compile(path.join(__dirname, '../src/features/media/application-audio/screenPcmWriter.ts'));
     const pipeline = compile(path.join(__dirname, '../src/features/media/application-audio/applicationAudio.ts'));
     const playout = compile(path.join(__dirname, '../src/features/media/transport/audioPlayoutPolicy.ts'));
     const injection = `window.sharedAudio = (() => {
       const queue = (() => { const exports = {}; ${queue}; return exports; })();
-      const require = name => { if (name.endsWith('/pcmChunkQueue')) return queue; throw new Error(name); };
+      const require = name => {
+        if (name.endsWith('/pcmChunkQueue')) return queue;
+        if (name === './screenPcmWriter') return screenWriter;
+        throw new Error(name);
+      };
+      const screenWriter = (() => { const exports = {}; ${writer}; return exports; })();
       const exports = {}; ${pipeline}; return exports;
     })(); window.playout = (() => { const exports = {}; ${playout}; return exports; })(); true`;
     await win.webContents.executeJavaScript(`window.coveTestWorkletUrl = new URL('/processor.js', window.location.href).href; ${injection}`);
@@ -51,34 +57,43 @@ app.whenReady().then(async () => {
     })()`);
     if (fileMode !== 'worklet') throw new Error('file-origin worklet failed: ' + fileMode);
     results.push({ label: 'file-origin worklet module initializes (packaged loading path)' });
+    results.push(...await win.webContents.executeJavaScript(`(${audioTests.toString()})(true)`));
     console.log('applicationAudio: PASS', JSON.stringify(results));
     app.exit(0);
   } catch (error) { console.error('applicationAudio: FAIL', error); app.exit(1); }
   finally { clearTimeout(timeout); server.close(); if (win && !win.isDestroyed()) win.destroy(); }
 });
 
-async function audioTests() {
+async function audioTests(screen = false) {
   const checks = [];
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const check = (ok, label, details = {}) => { if (!ok) throw new Error(label + JSON.stringify(details)); checks.push({ label, ...details }); };
-  const pipeline = new window.sharedAudio.ApplicationAudioPipeline(0.5);
+  const pipeline = screen
+    ? new window.sharedAudio.ApplicationAudioPipeline(0.5, 'screen', async () => {})
+    : new window.sharedAudio.ApplicationAudioPipeline(0.5);
   const sender = new RTCPeerConnection({ iceServers: [] });
   const receiver = new RTCPeerConnection({ iceServers: [] });
   const activation = new Audio(); activation.muted = true;
   const playoutPolicy = new window.playout.AudioPlayoutPolicy();
   let timer, source;
-  const originalTrack = pipeline.track;
+  let originalTrack;
   try {
-    await pipeline.resume(); pipeline.prime();
-    check(pipeline.diagnostics.mode === 'worklet', 'real AudioWorklet initializes');
+    await pipeline.resume();
+    if (screen) await pipeline.context.resume();
+    originalTrack = pipeline.track;
+    pipeline.prime();
+    if (screen) check(pipeline.diagnostics.mode === 'direct' && pipeline.diagnostics.targetMs === 0,
+      'packaged screen audio uses the sample clock without a sender playout buffer');
+    else check(pipeline.diagnostics.mode === 'worklet', 'real AudioWorklet initializes');
     check(originalTrack === pipeline.track && originalTrack.readyState === 'live', 'silent warmup preserves live track');
     const iceErrors = [];
     sender.onicecandidate = ({ candidate }) => { if (candidate) receiver.addIceCandidate(candidate).catch(e => iceErrors.push(String(e))); };
     receiver.onicecandidate = ({ candidate }) => { if (candidate) sender.addIceCandidate(candidate).catch(e => iceErrors.push(String(e))); };
     const received = new Promise(resolve => { receiver.ontrack = e => resolve(e.streams[0]); });
-    sender.addTrack(originalTrack, pipeline.destination.stream);
+    sender.addTrack(originalTrack, screen ? new MediaStream([originalTrack]) : pipeline.destination.stream);
     const offer = await sender.createOffer();
-    offer.sdp = offer.sdp.replace(/useinbandfec=1/g, 'useinbandfec=1;usedtx=1;stereo=1');
+    offer.sdp = offer.sdp.replace(/useinbandfec=1/g, screen
+      ? 'useinbandfec=1;usedtx=0;stereo=1;ptime=10' : 'useinbandfec=1;usedtx=1;stereo=1');
     await sender.setLocalDescription(offer);
     await receiver.setRemoteDescription(sender.localDescription);
     await receiver.setLocalDescription(await receiver.createAnswer());
@@ -95,9 +110,15 @@ async function audioTests() {
     await sleep(300);
     let silentPackets = 0;
     (await sender.getStats()).forEach(s => { if (s.type === 'outbound-rtp' && s.kind === 'audio') silentPackets += s.packetsSent || 0; });
-    check(silentPackets > 0, 'worklet silence establishes RTP SSRC before captured PCM with Opus DTX', { silentPackets });
+    check(silentPackets > 0, screen ? 'the idle screen track establishes an RTP SSRC' :
+      'worklet silence establishes RTP SSRC before captured PCM with Opus DTX', { silentPackets });
     source = pipeline.context.createMediaStreamSource(remote);
     const analyser = pipeline.context.createAnalyser(); analyser.fftSize = 2048; source.connect(analyser);
+    // Keep the analyser pulled even when no reads are made during the mute
+    // interval. No samples reach the speaker.
+    const silent = pipeline.context.createGain();
+    silent.gain.value = 0;
+    analyser.connect(silent).connect(pipeline.context.destination);
     const values = new Float32Array(analyser.fftSize);
     const peak = () => { analyser.getFloatTimeDomainData(values); return values.reduce((p, x) => Math.max(p, Math.abs(x)), 0); };
     let supplied = 0;
@@ -120,8 +141,8 @@ async function audioTests() {
     check(audible > 0.02, 'shared PCM crosses real Opus/RTP without a second audible path', { audible });
     check(iceErrors.length === 0, 'ICE loopback has no errors', { iceErrors });
     await sleep(1500);
-    check(pipeline.diagnostics.bufferedMs <= 120 && pipeline.diagnostics.targetMs <= 80,
-      'real audio-thread ring remains bounded', pipeline.diagnostics);
+    check(pipeline.diagnostics.bufferedMs <= (screen ? 60 : 120) && pipeline.diagnostics.targetMs <= (screen ? 0 : 80),
+      screen ? 'screen PCM writer stays bounded' : 'real audio-thread ring remains bounded', pipeline.diagnostics);
     pipeline.setVolume(0); await sleep(300);
     check(peak() < 0.001, 'zero master volume stays silent');
     pipeline.setVolume(0.75); await sleep(300);

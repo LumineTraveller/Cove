@@ -4,9 +4,24 @@ import { acquireNativeScreenRendererActivity } from './native-screen-renderer-ac
 export function registerScreenShareActivity(
   ipc: Pick<IpcMain, 'on' | 'off'>,
   isTrusted: (event: IpcMainEvent) => boolean,
+  audioClock?: (rendererId: number) => { close(): void } | undefined,
+) {
+  const sharing = registerActivity(ipc, isTrusted, 'cove:screen-share:activity', acquireNativeScreenRendererActivity);
+  const listening = audioClock && registerActivity(ipc, isTrusted, 'cove:screen-share:audio-clock', target => {
+    // Only the browser chooses the renderer. IPC carries a lifetime token, never a PID.
+    const lease = audioClock(target.getOSProcessId());
+    return lease && (() => lease.close());
+  });
+  return () => { listening?.(); sharing(); };
+}
+
+function registerActivity(
+  ipc: Pick<IpcMain, 'on' | 'off'>,
+  isTrusted: (event: IpcMainEvent) => boolean,
+  channel: string,
+  acquire: (target: WebContents) => (() => void) | undefined,
 ) {
   const active = new Map<WebContents, { id: number; dispose(): void }>();
-  const channel = 'cove:screen-share:activity';
   const receive = (event: IpcMainEvent, id: unknown, enabled: unknown) => {
     try { if (!isTrusted(event)) return; } catch { return; }
     if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof enabled !== 'boolean') return;
@@ -15,12 +30,12 @@ export function registerScreenShareActivity(
       if (previous && previous.id === id) previous.dispose();
       return;
     }
-    if (previous?.id === id) return;
-    const release = acquireNativeScreenRendererActivity(target);
+    // Transfer the existing policy to a successor without briefly restoring
+    // it. A delayed release from the previous owner is ignored.
+    if (previous) { previous.id = id as number; return; }
+    let release: (() => void) | undefined;
+    try { release = acquire(target); } catch { return; }
     if (!release) return;
-    // Acquire the successor before releasing its predecessor; scheduling must
-    // remain active during a handover and delayed releases cannot undo it.
-    previous?.dispose();
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
@@ -28,8 +43,8 @@ export function registerScreenShareActivity(
       target.off('destroyed', dispose);
       target.off('render-process-gone', dispose);
       target.off('did-start-navigation', navigating);
-      if (active.get(target)?.id === id) active.delete(target);
-      release();
+      if (active.get(target)?.dispose === dispose) active.delete(target);
+      try { release?.(); } catch { /* A renderer can already be gone. */ }
     };
     const navigating = (_event: unknown, _url: string, _inPlace: boolean, mainFrame: boolean) => {
       if (mainFrame) dispose();

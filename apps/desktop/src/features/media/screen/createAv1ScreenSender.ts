@@ -1,5 +1,6 @@
 import type { Av1SenderWorkerMessage, Av1SenderWorkerOptions } from './av1ScreenSenderWorker';
 import type { Av1KeyFrameObservation, Av1SequenceConfiguration } from './av1SequenceHeader';
+import { cancelScreenRateRecovery, recoverScreenRate } from './screenEncodingParameterUpdate';
 
 type SenderWorker = { worker: Worker; transform: RTCRtpScriptTransform; release(): void };
 type SenderDiagnostics = {
@@ -19,6 +20,10 @@ const AV1_STARTUP_TIMEOUT_MS = 3_500;
 
 export class Av1ScreenInitializationError extends Error {
   constructor() { super('GPU 编码器未能生成可解码的 AV1 起始帧。请重新开始共享。'); }
+}
+
+export class Av1SoftwareFallbackError extends Error {
+  constructor() { super('GPU 编码已中断。本次共享已停止，请重新开始共享，或关闭「采用 GPU 编码」后使用 CPU。'); }
 }
 
 export function checkAv1ScreenPublication(appData: object) {
@@ -57,6 +62,7 @@ export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Er
     disposed = true;
     clearTimeout(encoderCheck);
     clearTimeout(startupTimeout);
+    if (sender) cancelScreenRateRecovery(sender);
     signal.removeEventListener('abort', dispose);
     if (sender && av1SenderDiagnostics.get(sender) === diagnostics) av1SenderDiagnostics.delete(sender);
     active?.release();
@@ -83,7 +89,7 @@ export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Er
       const implementation = typeof stat.encoderImplementation === 'string' ? stat.encoderImplementation : '';
       if (stat.powerEfficientEncoder !== false && !/\blibaom\b/i.test(implementation)) continue;
       console.warn('[screen share] AV1 hardware encoder fell back', { implementation });
-      fail(new Error('GPU 编码已中断。本次共享已停止，请重新开始共享，或关闭「采用 GPU 编码」后使用 CPU。'));
+      fail(new Av1SoftwareFallbackError());
       return;
     }
   }
@@ -131,6 +137,9 @@ export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Er
         clearTimeout(startupTimeout);
         resolveKeyFrame();
       } else if (event.data?.type === 'configuration') configuration = event.data.value;
+      else if (event.data?.type === 'resumed') {
+        if (sender && keyFrameReady) recoverScreenRate(sender, event.data.gapMs);
+      }
       else if (event.data?.type === 'keyframe') {
         const observation = event.data.value;
         const current = diagnostics.keyFrames[observation.action];

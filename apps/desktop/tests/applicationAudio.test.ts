@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { ApplicationAudioPipeline } from '../src/features/media/application-audio/applicationAudio';
 
-function audioHarness(t: TestContext) {
+function audioHarness(t: TestContext, onReplacement?: (track: MediaStreamTrack) => Promise<void>) {
   const sources: any[] = [];
   const gains: any[] = [];
   const track = { stop: t.mock.fn() };
@@ -37,10 +37,311 @@ function audioHarness(t: TestContext) {
     if (previous) Object.defineProperty(globalThis, 'AudioContext', previous);
     else Reflect.deleteProperty(globalThis, 'AudioContext');
   });
-  return { pipeline: new ApplicationAudioPipeline(0.7), context, sources, gains, track };
+  return { pipeline: new ApplicationAudioPipeline(0.7, onReplacement ? 'screen' : 'application', onReplacement),
+    context, sources, gains, track };
 }
 
 const pcm = (seconds = 0.04) => new Uint8Array(Math.round(48_000 * seconds) * 4);
+
+function directScreenHarness(t: TestContext) {
+  const blocks: Array<{ timestamp: number; samples: Int16Array; closed: boolean }> = [];
+  let rejectWrite = false;
+  let pendingWrite: Promise<void> | undefined;
+  const previous = ['MediaStreamTrackGenerator', 'AudioData'].map(key =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  class Block {
+    closed = false;
+    timestamp: number;
+    samples: Int16Array;
+    constructor(options: AudioDataInit) {
+      assert.equal(options.sampleRate, 48000);
+      assert.equal(options.numberOfChannels, 2);
+      assert.equal(options.format, 's16');
+      this.timestamp = options.timestamp;
+      const bytes = options.data as Uint8Array;
+      this.samples = new Int16Array(bytes.buffer, bytes.byteOffset, options.numberOfFrames * 2).slice();
+    }
+    close() { this.closed = true; }
+  }
+  class Generator extends EventTarget {
+    stop = t.mock.fn();
+    writable = new WritableStream<Block>({ write(block) {
+      if (rejectWrite) throw new Error('audio sink closed');
+      blocks.push(block);
+      return pendingWrite;
+    } });
+  }
+  Object.defineProperty(globalThis, 'AudioData', { configurable: true, value: Block });
+  Object.defineProperty(globalThis, 'MediaStreamTrackGenerator', { configurable: true, value: Generator });
+  const replacement = t.mock.fn(async (_track: MediaStreamTrack) => {});
+  const h = audioHarness(t, replacement);
+  t.after(() => {
+    h.pipeline.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+  return { ...h, blocks, replacement, fail() { rejectWrite = true; },
+    block(write: Promise<void>) { pendingWrite = write; } };
+}
+
+const settleAudio = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('screen PCM uses the sample clock, preserves stereo and clips gain without rebuffering', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  assert.equal(h.pipeline.diagnostics.mode, 'direct');
+  const bytes = pcm(.02);
+  const input = new Int16Array(bytes.buffer);
+  input.set([24000, -25000, 8100, -8100]);
+  h.pipeline.setVolume(2);
+  h.pipeline.pushPcm(bytes);
+  await settleAudio();
+  assert.equal(h.blocks.length, 2);
+  assert.deepEqual([...h.blocks[0].samples.slice(0, 4)], [32767, -32768, 16200, -16200]);
+  assert.equal(h.blocks[1].timestamp - h.blocks[0].timestamp, 10_000);
+  assert.equal(h.blocks[1].samples.length, 960);
+  assert.equal(input[0], 24000);
+  h.pipeline.setVolume(0);
+  h.pipeline.pushPcm(bytes);
+  await settleAudio();
+  assert.equal(h.blocks.length, 4);
+  assert.ok(h.blocks[2].samples.every(value => !value));
+  assert.ok(h.blocks.every(block => block.closed));
+  assert.equal(h.sources.length, 0);
+  h.pipeline.close();
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 0);
+});
+
+test('idle loopback keeps the screen track alive, pads a partial block only once and stops with its owner', async t => {
+  const h = directScreenHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  await h.pipeline.resume();
+  h.pipeline.setVolume(1);
+  h.pipeline.prime();
+  h.pipeline.prime();
+  await settleAudio();
+  assert.equal(h.blocks.length, 1);
+  const partial = pcm(.005);
+  new Int16Array(partial.buffer).fill(123);
+  h.pipeline.pushPcm(partial);
+  now += 50;
+  t.mock.timers.tick(50);
+  await settleAudio();
+  assert.equal(h.blocks.length, 2);
+  assert.ok(h.blocks[1].samples.subarray(0, 480).every(value => value === 123));
+  assert.ok(h.blocks[1].samples.subarray(480).every(value => value === 0));
+  now += 10;
+  t.mock.timers.tick(10);
+  await settleAudio();
+  assert.equal(h.blocks.length, 3);
+  assert.ok(h.blocks[2].samples.every(value => value === 0));
+  h.pipeline.close();
+  now += 200;
+  t.mock.timers.tick(200);
+  await settleAudio();
+  assert.equal(h.blocks.length, 3);
+  assert.equal(h.replacement.mock.callCount(), 0);
+});
+
+test('fragmented WASAPI packets preserve the exact sample order across IPC boundaries', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  h.pipeline.setVolume(1);
+  const input = Int16Array.from({ length: 1920 }, (_, i) => i - 700);
+  const bytes = new Uint8Array(input.buffer);
+  h.pipeline.pushPcm(bytes.subarray(0, 256 * 4));
+  await settleAudio();
+  assert.equal(h.blocks.length, 0);
+  h.pipeline.pushPcm(bytes.subarray(256 * 4, 768 * 4));
+  await settleAudio();
+  assert.deepEqual(h.blocks[0].samples, input.slice(0, 960));
+  h.pipeline.pushPcm(bytes.subarray(768 * 4));
+  await settleAudio();
+  assert.deepEqual(h.blocks[1].samples, input.slice(960));
+  assert.equal(h.blocks[1].timestamp - h.blocks[0].timestamp, 10_000);
+  assert.equal(h.pipeline.diagnostics.bufferedMs, 0);
+});
+
+test('a delayed IPC burst does not move subsequent sample timestamps into the future', async t => {
+  const h = directScreenHarness(t);
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  await h.pipeline.resume();
+  h.pipeline.pushPcm(pcm(.01));
+  await settleAudio();
+  now += 40;
+  h.pipeline.pushPcm(pcm(.01));
+  await settleAudio();
+  h.pipeline.pushPcm(pcm(.03));
+  await settleAudio();
+  now += 10;
+  h.pipeline.pushPcm(pcm(.01));
+  await settleAudio();
+  assert.deepEqual(h.blocks.map(x => x.timestamp), [90, 100, 110, 120, 130, 140].map(x => x * 1000));
+  assert.equal(h.pipeline.diagnostics.underflows, 0);
+});
+
+test('WASAPI silence already covered by idle packets is not played twice, and resumed audio is preserved', async t => {
+  const h = directScreenHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  await h.pipeline.resume();
+  h.pipeline.setVolume(1);
+  h.pipeline.prime();
+  await settleAudio();
+  for (const gap of [50, 10, 10, 10, 10]) {
+    now += gap;
+    t.mock.timers.tick(gap);
+    await settleAudio();
+  }
+  now += 10;
+  const packet = pcm(.10);
+  new Int16Array(packet.buffer).fill(192, -960);
+  const start = h.blocks.length;
+  h.pipeline.pushPcm(packet);
+  await settleAudio();
+  assert.equal(h.blocks.length, start + 1);
+  assert.ok(h.blocks.at(-1)!.samples.every(x => x === 192));
+  assert.equal(h.blocks.at(-1)!.timestamp, 190_000);
+  assert.equal(h.pipeline.diagnostics.droppedFrames, 0);
+  h.pipeline.close();
+});
+
+test('a failed direct screen writer replaces the live track once and resumes compatible playback', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  const first = h.pipeline.track;
+  h.fail();
+  h.pipeline.pushPcm(pcm(.01));
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 1);
+  assert.equal(h.replacement.mock.calls[0].arguments[0], h.track);
+  assert.notEqual(first, h.pipeline.track);
+  assert.equal(h.pipeline.track, h.track);
+  assert.equal(h.pipeline.diagnostics.mode, 'legacy');
+  h.pipeline.pushPcm(pcm(.01));
+  assert.equal(h.sources.at(-1).start.mock.calls[0].arguments[0], .02);
+});
+
+test('an established screen writer restarts once without losing volume or replacing its producer', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  const first = h.pipeline.track;
+  for (let i = 0; i < 20; i++) {
+    h.pipeline.pushPcm(pcm(.05));
+    await settleAudio();
+  }
+  h.pipeline.setVolume(0);
+  first.dispatchEvent(new Event('ended'));
+  await settleAudio();
+  assert.equal(h.pipeline.diagnostics.mode, 'direct');
+  assert.equal(h.replacement.mock.callCount(), 1);
+  assert.notEqual(first, h.pipeline.track);
+  assert.equal(h.replacement.mock.calls[0].arguments[0], h.pipeline.track);
+  assert.equal(h.blocks.length, 100, 'a hot replacement must not prepend a silent packet');
+  await h.pipeline.resume();
+  const bytes = pcm(.01);
+  new Int16Array(bytes.buffer).fill(900);
+  h.pipeline.pushPcm(bytes);
+  await settleAudio();
+  assert.ok(h.blocks.at(-1)?.samples.every(value => value === 0));
+  first.dispatchEvent(new Event('ended'));
+  assert.equal(h.replacement.mock.callCount(), 1);
+  h.pipeline.track.dispatchEvent(new Event('ended'));
+  await settleAudio();
+  assert.equal(h.pipeline.track, h.track);
+  assert.equal(h.replacement.mock.callCount(), 2);
+  assert.equal(h.pipeline.diagnostics.mode, 'legacy');
+});
+
+test('a rejected replacement during hot recovery falls back once and ignores the retired writer', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  for (let i = 0; i < 20; i++) {
+    h.pipeline.pushPcm(pcm(.05));
+    await settleAudio();
+  }
+  h.replacement.mock.mockImplementationOnce(async (track: MediaStreamTrack) => {
+    track.dispatchEvent(new Event('ended'));
+    throw new Error('device disconnected');
+  });
+  h.pipeline.track.dispatchEvent(new Event('ended'));
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 2);
+  assert.equal(h.pipeline.track, h.track);
+  assert.equal(h.pipeline.diagnostics.mode, 'legacy');
+  h.replacement.mock.calls[0].arguments[0].dispatchEvent(new Event('ended'));
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 2);
+});
+
+test('a pending device write cannot leave a live screen silent forever', async t => {
+  const h = directScreenHarness(t);
+  let unblock!: () => void;
+  h.block(new Promise<void>(resolve => { unblock = resolve; }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 500;
+  t.mock.method(performance, 'now', () => now);
+  await h.pipeline.resume();
+  h.pipeline.prime();
+  await settleAudio();
+  now += 450;
+  t.mock.timers.tick(450);
+  assert.equal(h.replacement.mock.callCount(), 0);
+  now += 60;
+  t.mock.timers.tick(60);
+  h.pipeline.pushPcm(pcm(.01));
+  assert.equal(h.sources.length, 0);
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 1);
+  assert.equal(h.sources.length, 2);
+  assert.equal(h.pipeline.track, h.track);
+  unblock();
+  await settleAudio();
+  assert.equal(h.blocks[0].closed, true);
+  assert.equal(h.replacement.mock.callCount(), 1);
+});
+
+test('a failed writer stops its idle packets while the replacement is still negotiating', async t => {
+  const h = directScreenHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 500;
+  t.mock.method(performance, 'now', () => now);
+  let finish!: () => void;
+  h.replacement.mock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  await h.pipeline.resume();
+  h.pipeline.prime();
+  await settleAudio();
+  h.pipeline.track.dispatchEvent(new Event('ended'));
+  await settleAudio();
+  assert.equal(h.replacement.mock.callCount(), 1);
+  now += 100;
+  t.mock.timers.tick(100);
+  await settleAudio();
+  assert.equal(h.blocks.length, 1);
+  finish();
+  await settleAudio();
+  assert.equal(h.pipeline.track, h.track);
+});
+
+test('a stalled screen writer keeps the most recent complete samples and never replays seconds of history', async t => {
+  const h = directScreenHarness(t);
+  await h.pipeline.resume();
+  h.pipeline.setVolume(1);
+  const bytes = pcm(1);
+  new Int16Array(bytes.buffer).fill(512, -960);
+  h.pipeline.pushPcm(bytes);
+  await settleAudio();
+  assert.equal(h.blocks.length, 6);
+  assert.equal(h.blocks.at(-1)!.samples.at(-1), 512);
+  assert.equal(h.pipeline.diagnostics.droppedFrames, 45_120);
+});
 
 test('shared PCM flows through the adjustable gain into the send track only', t => {
   const h = audioHarness(t);

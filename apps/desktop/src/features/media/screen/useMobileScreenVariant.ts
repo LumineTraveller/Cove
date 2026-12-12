@@ -7,6 +7,7 @@ import {
   MOBILE_SCREEN_MAX_SHORT_SIDE,
 } from '@cove/contracts';
 import { emitAsync, type Producer, type Transport } from '../desktopMediaSupport';
+import { screenPlayoutOffer } from '../transport/screenPlayout';
 
 type VariantCodec = 'h264' | 'vp8';
 type Variant = { producer: Producer; source: MediaStreamTrack };
@@ -189,7 +190,7 @@ async function createTransport(socket: Socket, device: Device, current: () => bo
     });
     transport.on('produce', ({ kind, rtpParameters, appData }, resolve, reject) => {
       void emitAsync<{ producerId: string }>(socket, 'ms:produce', {
-        transportId: transport.id, kind, rtpParameters, appData,
+        transportId: transport.id, kind, ...screenPlayoutOffer(rtpParameters, appData),
       }).then(({ producerId }) => resolve({ id: producerId }), reject);
     });
     return transport;

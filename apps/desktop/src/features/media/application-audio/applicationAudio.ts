@@ -1,4 +1,5 @@
 import { PCM_SAMPLE_RATE, PcmChunkQueue, SCREEN_PCM_QUEUE_MAX_BYTES } from '../../../../electron/pcmChunkQueue';
+import { ScreenPcmWriter } from './screenPcmWriter';
 
 export interface ApplicationAudioSource {
   id: string;
@@ -31,6 +32,9 @@ export class ApplicationAudioPipeline {
   private sequence = 0;
   private inFlightSequence: number | null = null;
   private workletFailed = false;
+  private screenWriter: ScreenPcmWriter | null = null;
+  private directFailed = false;
+  private recoveringScreenAudio = false;
   private readonly legacy: boolean;
   private workletStats: { bufferedMs: number; targetMs: number; underflows: number; droppedFrames: number } | null = null;
   private scheduled = new Map<
@@ -45,7 +49,12 @@ export class ApplicationAudioPipeline {
     }
   >();
 
-  constructor(initialVolume: number, private readonly latencyProfile: 'application' | 'screen' = 'application') {
+  constructor(
+    initialVolume: number,
+    private readonly latencyProfile: 'application' | 'screen' = 'application',
+    private readonly replaceScreenTrack?: (track: MediaStreamTrack) => Promise<void>,
+    private readonly onScreenRecoveryFailed?: () => void,
+  ) {
     this.pendingPcm = new PcmChunkQueue(latencyProfile === 'screen' ? SCREEN_PCM_QUEUE_MAX_BYTES : undefined);
     let legacy = false;
     try {
@@ -63,8 +72,25 @@ export class ApplicationAudioPipeline {
     this.gain.connect(this.destination);
   }
 
+  private openScreenWriter() {
+    return ScreenPcmWriter.open(this.gain.gain.value, () => {
+      // A replacement can fail before replaceTrack resolves. The existing
+      // recovery will see its failed flag and proceed to the compatibility path.
+      if (this.recoveringScreenAudio) return;
+      void this.recoverScreenAudio().catch(error => {
+        if (this.closed) return;
+        console.warn('[screen-audio] 恢复音轨失败', error);
+        this.onScreenRecoveryFailed?.();
+      });
+    });
+  }
+
   async resume() {
-    if (this.closed) return;
+    if (this.closed || this.screenWriter) return;
+    if (this.latencyProfile === 'screen' && !this.legacy && !this.directFailed && this.replaceScreenTrack) {
+      this.screenWriter = this.openScreenWriter();
+      if (this.screenWriter) return;
+    }
     if (this.context.state !== 'running') await this.context.resume();
     if (this.closed || this.legacy || !this.context.audioWorklet || this.workletFailed) return;
     this.initialization ??= this.initializeWorklet();
@@ -72,8 +98,52 @@ export class ApplicationAudioPipeline {
   }
 
   get diagnostics() {
+    if (this.screenWriter) {
+      const direct = this.screenWriter.diagnostics;
+      return { mode: 'direct', latencyProfile: this.latencyProfile, targetMs: 0,
+        pendingMs: direct.bufferedMs, ...direct };
+    }
     return { mode: this.worklet ? 'worklet' : 'legacy', latencyProfile: this.latencyProfile, ...this.workletStats,
       pendingMs: this.pendingPcm.byteLength / 192, ipcDroppedFrames: this.pendingPcm.droppedFrames };
+  }
+
+  private async recoverScreenAudio() {
+    const failed = this.screenWriter;
+    if (this.closed || !failed) return;
+    this.screenWriter = null;
+    const retry = !this.directFailed && failed.established;
+    this.directFailed = true;
+    this.recoveringScreenAudio = true;
+    try {
+      // A working generator can be interrupted by a device change. Reopen
+      // it once on the existing producer. Never loop on unsupported devices.
+      if (retry) {
+        const next = this.screenWriter = this.openScreenWriter();
+        if (next) {
+          next.prime('replace');
+          try {
+            await this.replaceScreenTrack?.(next.track);
+            if (this.closed || !next.failed) return;
+          } catch { /* Keep the producer and try its Web Audio track below. */ }
+          this.screenWriter = null;
+          next.close();
+          if (this.closed) return;
+        }
+      }
+      await this.resume();
+      if (this.closed) return;
+      this.recoveringScreenAudio = false;
+      this.prime();
+      if (this.worklet) this.flushWorkletPcm();
+      else {
+        const pending = this.pendingPcm.drain();
+        if (pending) this.pushPcm(pending);
+      }
+      await this.replaceScreenTrack?.(this.track);
+    } finally {
+      this.recoveringScreenAudio = false;
+      failed.close();
+    }
   }
 
   private async initializeWorklet() {
@@ -164,6 +234,7 @@ export class ApplicationAudioPipeline {
    */
   prime() {
     if (this.closed) return;
+    if (this.screenWriter) { this.screenWriter.prime(); return; }
     // The zero-input processor continuously emits stereo silence even before
     // capture starts, preserving the existing live-track/SSRC warmup contract.
     if (this.worklet) return;
@@ -173,6 +244,7 @@ export class ApplicationAudioPipeline {
   }
 
   get track(): MediaStreamTrack {
+    if (this.screenWriter) return this.screenWriter.track;
     const track = this.destination.stream.getAudioTracks()[0];
     if (!track) throw new Error('无法创建应用音频轨道。');
     return track;
@@ -180,10 +252,15 @@ export class ApplicationAudioPipeline {
 
   setVolume(volume: number) {
     this.gain.gain.value = Math.max(0, Math.min(2, volume));
+    this.screenWriter?.setVolume(this.gain.gain.value);
   }
 
   pushPcm(chunk: Uint8Array) {
     if (this.closed || chunk.byteLength < 4) return;
+    if (this.screenWriter) { this.screenWriter.push(chunk); return; }
+    // Never start a second scheduled audio source while the fallback
+    // worklet is loading. Its clock will own these samples after resume().
+    if (this.recoveringScreenAudio) { this.pendingPcm.push(chunk); return; }
     if (this.worklet) {
       this.pendingPcm.push(chunk);
       this.flushWorkletPcm();
@@ -196,9 +273,9 @@ export class ApplicationAudioPipeline {
     // The screen path can receive a catch-up batch after the renderer stalls.
     // Retain room for it while using the compatibility scheduler.
     const screen = this.latencyProfile === 'screen';
-    const minLead = screen ? 0.01 : MIN_LEAD;
-    const targetLead = screen ? 0.24 : TARGET_LEAD;
-    const maxHorizon = screen ? 0.75 : MAX_HORIZON;
+    const minLead = screen ? 0.002 : MIN_LEAD;
+    const targetLead = screen ? 0.02 : TARGET_LEAD;
+    const maxHorizon = screen ? 0.08 : MAX_HORIZON;
     const totalFrames = Math.floor(chunk.byteLength / 4);
     const frames = Math.min(totalFrames, Math.floor(SAMPLE_RATE * (maxHorizon - targetLead)));
     const duration = frames / SAMPLE_RATE;
@@ -268,6 +345,8 @@ export class ApplicationAudioPipeline {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.screenWriter?.close();
+    this.screenWriter = null;
     this.abortInitialization?.();
     this.disposeWorklet(this.initializingNode);
     this.pendingPcm.clear();

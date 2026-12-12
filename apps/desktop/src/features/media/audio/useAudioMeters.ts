@@ -1,7 +1,8 @@
 import { useCallback } from 'react';
 import type { AudioMeterStore } from './audioMeterLevels';
 
-import { applyAudioContextOutput } from './audioDevices';
+import { applyAudioContextOutput, createPlaybackContext } from './audioDevices';
+import { readAudioPlayoutMode } from '../transport/audioPlayoutPolicy';
 import { schedulePresenceTone } from './presenceTone';
 
 export interface useAudioMetersDependencies {
@@ -34,7 +35,9 @@ export function useAudioMeters(deps: useAudioMetersDependencies) {
       const Ctx =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      deps.audioCtxRef.current = new Ctx();
+      deps.audioCtxRef.current = createPlaybackContext(Ctx,
+        typeof RTCRtpScriptTransform === 'function' && typeof AudioDecoder === 'function' &&
+        typeof AudioWorkletNode === 'function' && readAudioPlayoutMode() === 'adaptive');
       deps.masterOutputGain.current = deps.audioCtxRef.current.createGain();
       deps.masterOutputGain.current.gain.value = deps.masterOutputVolumeRef.current;
       deps.masterOutputGain.current.connect(deps.audioCtxRef.current.destination);

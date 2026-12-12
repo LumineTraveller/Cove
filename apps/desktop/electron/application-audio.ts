@@ -102,7 +102,8 @@ export class ApplicationAudioCaptureController {
     this.stop();
     this.capture = capture;
     this.owner = owner;
-    this.flushTimer = setInterval(() => this.flush(), this.legacy ? 40 : 10);
+    if (this.profile !== 'screen')
+      this.flushTimer = setInterval(() => this.flush(), this.legacy ? 40 : 10);
   }
 
   private startCapture(
@@ -159,8 +160,16 @@ export class ApplicationAudioCaptureController {
     this.bindCapture(owner, capture);
     try {
       await capture.start(processId,
-        pcm => { if (this.capture === capture) this.boundedQueue.push(pcm); },
-        frames => { if (this.capture === capture) this.boundedQueue.pushSilence(frames); },
+        pcm => {
+          if (this.capture !== capture) return;
+          this.boundedQueue.push(pcm);
+          this.flush();
+        },
+        frames => {
+          if (this.capture !== capture) return;
+          this.boundedQueue.pushSilence(frames);
+          this.flush();
+        },
         error => {
           if (this.capture !== capture) return;
           console.error('[screen-audio] 采集停止', error);

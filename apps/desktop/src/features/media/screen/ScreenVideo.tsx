@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MonitorPlay } from '@phosphor-icons/react';
 import { bindScreenVideo, type ScreenVideoSizeListener, type ScreenVideoStatus } from './screenVideoPlayback';
 import { bindFramePresentation } from '../diagnostics/framePresentation';
+import type { ScreenPresentation } from './useScreenPresentation';
+import { observeScreenVideoAge } from './screenFrameCadence';
+import { confirmInteractiveDisplay } from './screenInteractivePlayback';
 import { LOCAL_SCREEN_EXIT_KEY } from '../../../../electron/remote-control-keys';
 import {
   normalizedVideoPoint,
@@ -10,7 +13,8 @@ import {
   type RemoteControlInput,
 } from '../../remote-control/remoteControl';
 
-function useScreenVideo(stream: MediaStream, remote: boolean, diagnosticsEnabled: boolean, onSize?: ScreenVideoSizeListener) {
+function useScreenVideo(stream: MediaStream, remote: boolean, diagnosticsEnabled: boolean,
+  onSize?: ScreenVideoSizeListener) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const retryRef = useRef<() => void>(() => undefined);
   const [presentation, setPresentation] = useState<{
@@ -62,7 +66,7 @@ export function LocalScreenVideo({ stream, diagnosticsEnabled = false }: {
   const { videoRef, ready, failed, retry } = useScreenVideo(stream, false, diagnosticsEnabled);
   return (
     <div className="screen-video-surface" aria-busy={!ready}>
-      <video ref={videoRef} autoPlay muted playsInline />
+      <video key={stream.id} ref={videoRef} autoPlay muted playsInline />
       {!ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
     </div>
   );
@@ -70,18 +74,54 @@ export function LocalScreenVideo({ stream, diagnosticsEnabled = false }: {
 
 export function RemoteScreenVideo({
   stream,
+  displayed,
   controlling,
   onInput,
   onSize,
   diagnosticsEnabled = false,
 }: {
   stream: MediaStream;
+  displayed?: ScreenPresentation;
   controlling: boolean;
   onInput: (input: RemoteControlInput) => void;
   onSize?: ScreenVideoSizeListener;
   diagnosticsEnabled?: boolean;
 }) {
-  const { videoRef, ready, failed, retry } = useScreenVideo(stream, true, diagnosticsEnabled, onSize);
+  // The original sink must stay attached. Replacing its srcObject can stop
+  // Chromium's receive callbacks, including those supplying the faster layer.
+  const layer = displayed?.display !== stream ? displayed?.display : undefined;
+  const layerRef = useRef<HTMLVideoElement>(null);
+  const [visibleLayer, setVisibleLayer] = useState<MediaStream | null>(null);
+  const showingLayer = !!layer && visibleLayer === layer;
+  const { videoRef, ready: nativeReady, failed, retry } = useScreenVideo(
+    stream, true, diagnosticsEnabled && !showingLayer, onSize);
+  useEffect(() => {
+    const video = layerRef.current;
+    if (!layer || !video) return;
+    const binding = bindScreenVideo(video, layer, true, status => {
+      if (status === 'ready') {
+        setVisibleLayer(layer);
+        confirmInteractiveDisplay(layer);
+      } else {
+        setVisibleLayer(null);
+        if (status === 'error') displayed?.onError?.();
+      }
+    });
+    return () => { binding.dispose(); setVisibleLayer(null); };
+  }, [layer, displayed]);
+  useEffect(() => {
+    const onAge = displayed?.onVideoAge;
+    if (!layer && nativeReady && videoRef.current && onAge)
+      return observeScreenVideoAge(videoRef.current, (ms, local) => onAge(ms, videoRef.current, local), displayed.nativeClock);
+    if (showingLayer && layerRef.current && onAge)
+      return observeScreenVideoAge(layerRef.current, ms => onAge(ms, videoRef.current),
+        displayed.nativeClock ?? 'paced');
+  }, [showingLayer, displayed, videoRef, layer, nativeReady]);
+  useEffect(() => {
+    if (!showingLayer || !layer || !layerRef.current || !diagnosticsEnabled) return;
+    return bindFramePresentation(layerRef.current, stream, layer);
+  }, [stream, layer, showingLayer, diagnosticsEnabled]);
+  const ready = showingLayer || nativeReady;
   const canControl = controlling && ready;
   const inputSender = useMemo(() => new RemotePointerSender(onInput), [onInput]);
   const keyboardSender = useMemo(() => new RemoteKeyboardSender(input => inputSender.send(input)), [inputSender]);
@@ -90,7 +130,7 @@ export function RemoteScreenVideo({
   const pressedButtons = useRef(new Map<'left' | 'right' | 'middle', { x: number; y: number }>());
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
   const point = useCallback((event: { clientX: number; clientY: number }) => {
-    const video = videoRef.current;
+    const video = showingLayer ? layerRef.current : videoRef.current;
     if (!video) return null;
     return normalizedVideoPoint(
       event.clientX,
@@ -100,7 +140,7 @@ export function RemoteScreenVideo({
       video.videoHeight,
       window.devicePixelRatio,
     );
-  }, [videoRef]);
+  }, [videoRef, showingLayer]);
   const rememberPoint = useCallback((mapped: { x: number; y: number } | null) => {
     if (!mapped) return null;
     lastPoint.current = mapped;
@@ -251,7 +291,10 @@ export function RemoteScreenVideo({
       onBlur={releaseFocus}
       onContextMenu={(event) => canControl && event.preventDefault()}
     >
-      <video ref={videoRef} autoPlay muted playsInline />
+      <video key={stream.id} ref={videoRef} autoPlay muted playsInline />
+      {layer && <video key={layer.id} ref={layerRef} autoPlay muted playsInline aria-hidden="true"
+        data-screen-presentation={showingLayer ? 'active' : 'priming'}
+        style={{ position: 'absolute', inset: 0, pointerEvents: 'none', opacity: showingLayer ? 1 : 0 }} />}
       {!ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
     </div>
   );

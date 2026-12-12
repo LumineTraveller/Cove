@@ -158,6 +158,27 @@ const CODECS = [
   },
 ] as T.RtpCodecCapability[];
 
+/** Audio and bursts of fragmented video share one UDP socket. A single
+ * high-rate key frame can exceed a 64 KiB receive queue while the worker
+ * is scheduled out. This capacity is per listener, not per participant. */
+export async function openMediaListener(owner: Pick<T.Worker, 'createWebRtcServer'>) {
+  const listen = (recvBufferSize?: number) => owner.createWebRtcServer({
+    listenInfos: [
+      { protocol: 'udp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT, recvBufferSize },
+      { protocol: 'tcp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT },
+    ],
+  });
+  try {
+    return await listen(1024 * 1024);
+  } catch (error) {
+    // Older or constrained hosts may deny SO_RCVBUF. A normal bind error
+    // must still reach the existing startup and cleanup path immediately.
+    if (!(error instanceof Error) || !/uv_recv_buffer_size|SO_RCVBUF/i.test(error.message)) throw error;
+    console.warn('[mediasoup] 无法调整 UDP 接收缓冲，使用系统默认值。');
+    return listen();
+  }
+}
+
 export async function initMediasoup() {
   if (worker && !worker.closed) return;
   worker = await mediasoup.createWorker({
@@ -176,12 +197,7 @@ export async function initMediasoup() {
   // 单端口监听，TCP+UDP 复用——frp 只需要转发这一个端口。
   // 公布端口 = 监听端口（本版本无 announcedPort），故 frp 公网端口须与之相同。
   try {
-    webRtcServer = await worker.createWebRtcServer({
-      listenInfos: [
-        { protocol: 'udp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT },
-        { protocol: 'tcp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT },
-      ],
-    });
+    webRtcServer = await openMediaListener(worker);
 
     router = await worker.createRouter({ mediaCodecs: CODECS });
     console.log(`[mediasoup] 就绪  port=${MS_PORT}  announcedIp=${MS_IP}`);
@@ -203,6 +219,8 @@ export interface PeerInfo {
   roomId: string | null;
   sendTransport: T.WebRtcTransport | null;
   screenSendTransport: T.WebRtcTransport | null;
+  primaryScreenTransport: T.WebRtcTransport | null;
+  screenRecvTransport: T.WebRtcTransport | null;
   recvTransport: T.WebRtcTransport | null;
   producers: Map<string, T.Producer>; // producerId → Producer
   consumers: Map<string, T.Consumer>; // consumerId → Consumer
@@ -215,6 +233,8 @@ export function createPeer(socketId: string): PeerInfo {
     roomId: null,
     sendTransport: null,
     screenSendTransport: null,
+    primaryScreenTransport: null,
+    screenRecvTransport: null,
     recvTransport: null,
     producers: new Map(),
     consumers: new Map(),
@@ -228,6 +248,8 @@ export function removePeer(socketId: string) {
   if (!p) return;
   p.sendTransport?.close();
   p.screenSendTransport?.close();
+  p.primaryScreenTransport?.close();
+  p.screenRecvTransport?.close();
   p.recvTransport?.close();
   peers.delete(socketId);
 }

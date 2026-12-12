@@ -4,6 +4,17 @@ export const COMMUNICATIONS_AUDIO_DEVICE_ID = 'communications';
 export const AUDIO_INPUT_DEVICE_KEY = 'cove:audio-input-device';
 export const AUDIO_OUTPUT_DEVICE_KEY = 'cove:audio-output-device';
 
+/** Mix Opus and the screen worklet on the same sample clock. Web Audio
+ * resamples the final mix for the chosen device. Older devices can still
+ * open their default context and use the original WebRTC audio track. */
+export function createPlaybackContext(Ctx: typeof AudioContext, useOpusClock: boolean): AudioContext {
+  if (useOpusClock) {
+    try { return new Ctx({ sampleRate: 48_000, latencyHint: 'interactive' }); }
+    catch { /* Some implementations only accept the default device rate. */ }
+  }
+  return new Ctx();
+}
+
 export interface AudioDeviceOption {
   deviceId: string;
   label: string;
@@ -142,9 +153,32 @@ export function createRemoteAudioOutput(
     throw error;
   }
   let closed = false;
+  let processor: AudioNode | null = null;
   return {
     source,
     gain,
+    // Keep volume, mute, metering and sink selection downstream of the single
+    // live audio path. A stale playback session cannot detach its replacement.
+    insertProcessor(node: AudioNode) {
+      if (closed || processor || node.context !== context) return null;
+      try {
+        source.connect(node);
+        node.connect(gain);
+        source.disconnect(gain);
+      } catch {
+        try { source.disconnect(node); } catch { /* not connected */ }
+        node.disconnect();
+        return null;
+      }
+      processor = node;
+      return () => {
+        if (closed || processor !== node) return;
+        processor = null;
+        source.disconnect(node);
+        node.disconnect();
+        source.connect(gain);
+      };
+    },
     setVolume(value: number) {
       if (!closed) gain.gain.value = Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
     },
@@ -157,6 +191,8 @@ export function createRemoteAudioOutput(
       activationElement.pause();
       activationElement.srcObject = null;
       source.disconnect();
+      processor?.disconnect();
+      processor = null;
       gain.disconnect();
     },
   };

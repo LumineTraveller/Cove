@@ -16,7 +16,7 @@ export function readFramePresentation(
 }
 
 /** Optional compositor observation. Never owns playback, tracks, or video frames. */
-export function bindFramePresentation(video: HTMLVideoElement, stream: MediaStream): () => void {
+export function bindFramePresentation(video: HTMLVideoElement, stream: MediaStream, displayed = stream): () => void {
   if (typeof video.requestVideoFrameCallback !== 'function' ||
       typeof video.cancelVideoFrameCallback !== 'function') return () => {};
   const ownerDocument = video.ownerDocument;
@@ -32,7 +32,7 @@ export function bindFramePresentation(video: HTMLVideoElement, stream: MediaStre
 
   const firstTrack = () => stream.getVideoTracks()[0] ?? null;
   const eligible = () => !disposed && selectedTrack?.readyState === 'live' &&
-    video.srcObject === stream && !video.paused && !video.ended &&
+    video.srcObject === displayed && !video.paused && !video.ended &&
     (!ownerDocument.hidden || ownerDocument.pictureInPictureElement === video);
 
   function reset() {

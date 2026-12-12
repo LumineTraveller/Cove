@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createScreenEncodingPlan,
+  av1HardwareBitrateLimit,
   isScreenEncodingWithinPlan,
   screenEncodingPlanLabel,
   screenCaptureVideoConstraints,
@@ -98,6 +99,35 @@ test('every preset, frame-rate and activity overrides the implicit 2.5 Mbps defa
       }
     }
   }
+});
+
+test('the Windows AV1 bitrate product never wraps, even at 120 FPS or while a desktop is idle', () => {
+  for (const maxFps of SCREEN_FPS_OPTIONS) {
+    for (const activity of ['static', 'active', 'motion'] as const) {
+      const plan = createScreenEncodingPlan({ maxFps, preset: '1080p', activity, gpuEncoding: true, gameMode: true });
+      const { maxBitrate, maxFramerate, scaleResolutionDownBy } = toScreenRtpEncoding(plan);
+      assert.equal(maxBitrate, { 30: 143_100_000, 60: 71_500_000, 120: 35_700_000 }[maxFps]);
+      assert.equal((maxBitrate * maxFps) >>> 0, maxBitrate * maxFps);
+      assert.ok((maxBitrate + 100_000) * maxFps > 0xffff_ffff);
+      assert.equal(maxFramerate, activity === 'static' ? 15 : maxFps);
+      assert.equal(scaleResolutionDownBy, 1);
+    }
+  }
+});
+
+test('changing frame rate keeps the hardware encoder safe until renegotiation', () => {
+  const plan = (maxFps: 30 | 120, gpuEncoding = true) =>
+    createScreenEncodingPlan({ maxFps, preset: '1440p', activity: 'motion', gpuEncoding });
+  const original = { encodings: [{ maxBitrate: 2_500_000 }] } as RTCRtpSendParameters;
+  const initial = withScreenEncodingPlan(original, plan(30));
+  assert.equal(initial.encodings[0].maxBitrate, av1HardwareBitrateLimit(30));
+  const faster = withScreenEncodingPlan(initial, plan(120));
+  assert.equal(faster.encodings[0].maxBitrate, av1HardwareBitrateLimit(120));
+  const slower = withScreenEncodingPlan(faster, plan(30));
+  assert.equal(slower.encodings[0].maxFramerate, 30);
+  assert.equal(slower.encodings[0].maxBitrate, av1HardwareBitrateLimit(120));
+  assert.equal(toScreenRtpEncoding(plan(30)).maxBitrate, av1HardwareBitrateLimit(30));
+  assert.equal(withScreenEncodingPlan(slower, plan(30, false)).encodings[0].maxBitrate, 200_000_000);
 });
 
 test('120 FPS requests preferred/maximum capture cadence without a hard minimum', () => {

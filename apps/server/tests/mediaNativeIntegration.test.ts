@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { Server, type Socket as ServerSocket } from 'socket.io';
 import { io as connect } from 'socket.io-client';
 import { createWorker, type types as T } from 'mediasoup';
-import { createPeer, peers, removePeer } from '../src/features/media/ms';
+import { createPeer, openMediaListener, peers, removePeer } from '../src/features/media/ms';
 import { registerMediaSocketHandlers } from '../src/features/media/socketHandlers';
 import { createMediaService } from '../src/features/media/mediaService';
 import { createVoiceService } from '../src/features/voice/voiceService';
@@ -16,7 +16,34 @@ function deferred<TValue>() {
   return { promise, resolve };
 }
 
-test('one screen can serve the primary stream and an independent phone stream', { timeout: 18_000 }, async t => {
+test('one shared media listener absorbs large UDP frames and only retries a rejected socket size', async () => {
+  const attempts: T.WebRtcServerOptions[] = [];
+  const opened = {} as T.WebRtcServer;
+  const listener = await openMediaListener({
+    createWebRtcServer: (async (options: T.WebRtcServerOptions) => {
+      attempts.push(options);
+      if (attempts.length === 1) throw new Error('uv_recv_buffer_size() failed: permission denied');
+      return opened;
+    }) as T.Worker['createWebRtcServer'],
+  });
+  assert.equal(listener, opened);
+  assert.equal(attempts.length, 2);
+  const [udp, tcp] = attempts[0].listenInfos;
+  assert.equal(udp.protocol, 'udp');
+  assert.equal(udp.recvBufferSize, 1024 * 1024);
+  assert.equal(udp.sendBufferSize, undefined);
+  assert.equal(tcp.protocol, 'tcp');
+  assert.equal(tcp.recvBufferSize, undefined);
+  assert.deepEqual(attempts[1].listenInfos, [{ ...udp, recvBufferSize: undefined }, tcp]);
+  let binds = 0;
+  await assert.rejects(openMediaListener({
+    async createWebRtcServer() { binds++; throw new Error('address already in use'); },
+  }), /address already in use/);
+  assert.equal(binds, 1);
+});
+
+for (const separate of [false, true])
+test(`one screen can serve desktop and phone over ${separate ? 'dedicated' : 'legacy'} publishing`, { timeout: 18_000 }, async t => {
   const worker = await createWorker({ logLevel: 'error' });
   const router = await worker.createRouter({ mediaCodecs: [
     { kind: 'video', mimeType: 'video/AV1', clockRate: 90000 },
@@ -61,15 +88,19 @@ test('one screen can serve the primary stream and an independent phone stream', 
     assert.ok(!reply?.error, JSON.stringify(reply));
     return reply;
   };
-  const publish = async (codec: 'av1' | 'vp8', transportId: string, ssrc: number, appData: object) => {
+  const delay = 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';
+  const publish = async (codec: 'av1' | 'vp8', transportId: string, ssrc: number, appData: object, signalled = false) => {
     const capability = router.rtpCapabilities.codecs!.find(entry => entry.mimeType.toLowerCase() === `video/${codec}`)!;
     return request(publisher, 'ms:produce', { transportId, kind: 'video', appData, rtpParameters: {
       codecs: [{ mimeType: capability.mimeType, payloadType: capability.preferredPayloadType, clockRate: 90000 }],
+      ...(signalled ? { headerExtensions: [{ uri: delay, id: 11 }] } : {}),
       encodings: [{ ssrc, scalabilityMode: 'L1T1' }],
     } });
   };
   const send = await request(publisher, 'ms:create-transport', { direction: 'send' });
-  const primary = await publish('av1', send.id, 12112, {
+  const primaryLink = separate ? await request(publisher, 'ms:create-transport',
+    { direction: 'send', purpose: 'screen', primary: true }) : send;
+  const primary = await publish('av1', primaryLink.id, 12112, {
     type: 'screen', outputWidth: 1920, outputHeight: 1080, maxFps: 120, mobilePlayback: true, smoothPlayback: true,
   });
   const parent = peers.get(publisher.id!)!.producers.get(primary.producerId)!;
@@ -109,6 +140,61 @@ test('one screen can serve the primary stream and an independent phone stream', 
   assert.equal(parent.appData.maxFps, 120);
   assert.equal(parent.appData.outputWidth, 1920);
   assert.equal(parent.rtpParameters.codecs[0].mimeType, 'video/AV1');
+  const peer = peers.get(publisher.id!)!;
+  assert.equal(peer.sendTransport?.id, send.id);
+  assert.equal(peer.primaryScreenTransport?.id, separate ? primaryLink.id : undefined);
+  assert.ok(peer.screenSendTransport && peer.screenSendTransport.id !== primaryLink.id);
+  publisher.emit('ms:close-screen-transport', { transportId: peer.screenSendTransport.id });
+  await request(publisher, 'ms:screen-sharing-capabilities', {});
+  assert.equal(peer.screenSendTransport, null);
+  assert.equal(parent.closed, false);
+  assert.equal(peer.sendTransport?.closed, false);
+  if (separate) {
+    assert.equal(send.immediateScreen, 1);
+    const low = await publish('av1', primaryLink.id, 17117, {
+      type: 'screen', smoothPlayback: false, immediateScreen: 1, gpuEncoding: true,
+      outputWidth: 1920, outputHeight: 1080, maxFps: 120,
+    }, true);
+    const query = { ...subscription, producerId: low.producerId };
+    const hasDelay = (consumer: any) => consumer.rtpParameters.headerExtensions.some(
+      (ext: { uri: string }) => ext.uri === delay);
+    const legacy = await request(desktop, 'ms:consume', query);
+    assert.equal(legacy.immediateScreen, undefined);
+    assert.equal(hasDelay(legacy), false);
+    const viewer = peers.get(desktop.id!)!;
+    const main = viewer.recvTransport!;
+    const extra = await request(desktop, 'ms:create-transport', { direction: 'recv', purpose: 'screen-view' });
+    assert.equal(viewer.recvTransport, main);
+    assert.notEqual(extra.id, main.id);
+    const mismatch = await desktop.timeout(3000).emitWithAck('ms:consume',
+      { ...query, screenTransportId: main.id });
+    assert.match(mismatch.error, /mismatch/);
+    const direct = await request(desktop, 'ms:consume', { ...query, immediateScreen: 1, screenTransportId: extra.id });
+    assert.equal(direct.immediateScreen, 1);
+    assert.equal(hasDelay(direct), true);
+    assert.ok(viewer.consumers.has(direct.id));
+    desktop.emit('ms:close-screen-transport', { transportId: extra.id });
+    await request(desktop, 'ms:screen-sharing-capabilities', {});
+    assert.equal(viewer.screenRecvTransport, null);
+    assert.equal(viewer.consumers.has(direct.id), false);
+    assert.ok(viewer.consumers.has(legacy.id));
+    assert.equal(main.closed, false);
+    const mobile = await request(phone, 'ms:consume', { ...query, immediateScreen: 1, screenDecodeLimits: [] });
+    assert.equal(mobile.immediateScreen, undefined);
+    assert.equal(hasDelay(mobile), false);
+    const unsupported = await request(phone, 'ms:consume', { ...query, immediateScreen: 1,
+      rtpCapabilities: { ...query.rtpCapabilities, headerExtensions: [] } });
+    assert.equal(unsupported.immediateScreen, undefined);
+    assert.equal(hasDelay(unsupported), false);
+    const smooth = await publish('av1', primaryLink.id, 18118, {
+      type: 'screen', smoothPlayback: true, immediateScreen: 1, gpuEncoding: true,
+    }, true);
+    const ordinary = await request(desktop, 'ms:consume', {
+      ...query, producerId: smooth.producerId, immediateScreen: 1,
+    });
+    assert.equal(ordinary.immediateScreen, undefined);
+    assert.equal(hasDelay(ordinary), false);
+  }
 });
 
 test('native SFU allocations remain isolated across reordered ACKs, voice leave and socket recovery', { timeout: 20_000 }, async t => {

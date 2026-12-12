@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 // Exercise main's real configuration; controller tests cover lease lifetimes.
 const source = fs.readFileSync(path.join(__dirname, '../electron/main.ts'), 'utf8');
-const start = source.indexOf('const nativeScreenCapture = new NativeScreenCaptureController({');
+const start = source.indexOf('const nativeScreenHelper = ');
 assert.ok(start >= 0);
 const end = source.indexOf('\n});', start);
 assert.ok(end > start);
@@ -26,6 +26,9 @@ for (const isPackaged of [false, true]) {
         app: { isPackaged }, path, __dirname: '/isolated-electron',
       });
       assert.equal(configuration.keepRendererActive, enabled);
+      assert.equal(configuration.helperPath, isPackaged
+        ? path.join('/isolated-resources', 'native-screen-capture-helper.exe')
+        : path.join('/isolated-electron', '../build/native-screen-capture-helper.exe'));
       assert.equal(configuration.enabled, enabled);
       assert.equal(configuration.allowCpuNv12, enabled);
       assert.equal(configuration.pixelFormat, 'bgra');

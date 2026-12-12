@@ -25,6 +25,10 @@ export function screenCaptureFeaturePolicy(options: ScreenCaptureFeatureOptions)
   if (!has(enabled, 'AllowWgcScreenCapturer')) enabled.push('AllowWgcScreenCapturer');
 
   if (options.useDriverRateControl && options.chromiumVersion?.split('.')[0] === '152') {
+    // Follow the display instead of batching high-rate video on a 64 Hz timer.
+    // Before the first composited frame, keep ticking at least once per 120 Hz frame.
+    if (!has(enabled, 'VSyncDecoding') && !has(disabled, 'VSyncDecoding'))
+      enabled.push('VSyncDecoding:occluded_tick_duration/8ms');
     // The AV1 software rate controller can reject updates and force libaom
     // fallback. Let Media Foundation's hardware encoder control bitrate.
     enabled = enabled.filter(item => featureName(item) !== MF_SOFTWARE_RATE_CONTROL);

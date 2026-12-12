@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { guardScreenVideo } from './screenInteractivePlayback';
+import { immediateScreens, type ReceiverMode } from '../transport/screenPlayout';
+import { openScreenDownlink } from '../transport/screenDownlink';
 import { createScreenWatchRecovery, isStaleScreenPublication, type ScreenPublication, type ScreenPublicationClosed } from '@cove/client-core';
 import { Socket } from 'socket.io-client';
 
 import { type RtcVideoCounterSample } from '../diagnostics/mediaDiagnostics';
 
 import {
+  Transport,
   Producer,
   Consumer,
   MediaStats,
@@ -14,6 +18,7 @@ import {
 } from '../desktopMediaSupport';
 
 export interface useScreenViewingDependencies {
+  readonly recvTransport?: import('react').MutableRefObject<Transport | null>;
   readonly setAvailableScreens: import('react').Dispatch<
     import('react').SetStateAction<AvailableScreen[]>
   >;
@@ -74,11 +79,13 @@ export interface useScreenViewingDependencies {
     kind: string,
     appData: Record<string, unknown>,
     isCurrent?: () => boolean,
+    receiverMode?: ReceiverMode,
   ) => Promise<boolean>;
 }
 
 export function useScreenViewing(deps: useScreenViewingDependencies) {
   const watchEpoch = useRef(0);
+  const downlink = useRef<ReturnType<typeof openScreenDownlink>>(undefined);
   const recovery = useRef<ReturnType<typeof createScreenWatchRecovery> | null>(null);
   const recoveryActions = useRef<{
     replacing: (peerId: string) => void;
@@ -116,12 +123,15 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
 
   const clearAvailableScreens = useCallback(() => {
     recovery.current?.cancel();
+    watchEpoch.current++;
+    downlink.current?.close();
+    downlink.current = undefined;
     deps.availableScreensRef.current.clear();
     publishAvailableScreens();
   }, [publishAvailableScreens]);
 
   const closeLocalConsumer = useCallback(
-    (consumerId: string, notifyServer: boolean) => {
+    (consumerId: string, notifyServer: boolean, retain?: 'audio') => {
       const entry = deps.consumers.current.get(consumerId);
       if (!entry) return;
       deps.consumers.current.delete(consumerId);
@@ -144,7 +154,7 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
       if (entry.sourceType === 'screen-audio') deps.setScreenReceiveHasAudio(
         [...deps.consumers.current.values()].some(item => item.sourceType === 'screen-audio' && !item.consumer.closed),
       );
-      if (entry.kind === 'video') {
+      if (entry.kind === 'video' && retain !== 'audio') {
         const current = deps.availableScreensRef.current.get(entry.socketId);
         if (!current || current.videoProducerId === entry.producerId) {
           deps.screenStreams.current.delete(entry.socketId);
@@ -164,6 +174,9 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
   const stopWatchingScreen = useCallback(() => {
     recovery.current?.cancel();
     watchEpoch.current += 1;
+    const channel = downlink.current;
+    downlink.current = undefined;
+    channel?.close();
     const peerId = deps.watchingScreenPeerRef.current;
     if (!peerId) return;
     for (const [consumerId, entry] of [...deps.consumers.current]) {
@@ -183,9 +196,50 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
     if (!deps.screenProducer.current) deps.setStats(EMPTY_STATS);
   }, [closeLocalConsumer]);
 
+  const receiveScreenVideo = useCallback(async (
+    source: Pick<AvailableScreen, 'videoProducerId' | 'socketId'>,
+    isCurrent: () => boolean,
+  ) => {
+    const { videoProducerId, socketId } = source;
+    const receive = (mode?: ReceiverMode) => deps.consumeProducer(
+      videoProducerId, socketId, 'video', { type: 'screen' }, isCurrent, mode,
+    );
+    const ok = await receive();
+    if (!ok || !isCurrent()) return false;
+    const id = deps.consumerByProducer.current.get(videoProducerId);
+    const consumer = id && deps.consumers.current.get(id)?.consumer;
+    const receiver = consumer && consumer.rtpReceiver;
+    const direct = consumer && immediateScreens.get(consumer.track);
+    if (id && consumer && receiver && (receiver.transform || direct)) {
+      const owns = () => isCurrent() && !consumer.closed &&
+        deps.consumerByProducer.current.get(videoProducerId) === id &&
+        deps.consumers.current.get(id)?.consumer === consumer;
+      const replace = (mode: ReceiverMode) => {
+        if (!owns()) return;
+        // Keep audio and the watch epoch. The replacement cannot recursively
+        // request zero-delay signalling or trigger this watcher again.
+        closeLocalConsumer(id, true, 'audio');
+        void receive(mode).then(success => {
+          if (!success && isCurrent() && !deps.consumerByProducer.current.has(videoProducerId))
+            stopWatchingScreen();
+        });
+      };
+      if (direct) direct.restore = () => replace('buffered');
+      const stop = guardScreenVideo(receiver, owns, () => replace('native'));
+      consumer.observer.once('close', stop);
+    }
+    return true;
+  }, [deps.consumeProducer, deps.consumers, deps.consumerByProducer, closeLocalConsumer, stopWatchingScreen]);
+
   recoveryActions.current = {
     replacing: peerId => {
       watchEpoch.current++;
+      // When the source disappeared during setup the old handshake can no
+      // longer confirm its audio route. Resume on the live voice connection.
+      if (downlink.current && !downlink.current.confirmed) {
+        downlink.current.close();
+        downlink.current = undefined;
+      }
       for (const [consumerId, entry] of [...deps.consumers.current]) {
         if (entry.socketId === peerId && ['screen', 'screen-audio'].includes(entry.sourceType ?? ''))
           closeLocalConsumer(consumerId, true);
@@ -194,7 +248,7 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
     resume: async (source, current) => {
       const guard = captureWatchGuard(source.socketId);
       const isCurrent = () => current() && guard();
-      const ok = await deps.consumeProducer(source.videoProducerId, source.socketId, 'video', { type: 'screen' }, isCurrent);
+      const ok = await receiveScreenVideo(source, isCurrent);
       if (!ok || !isCurrent()) return false;
       const latest = deps.availableScreensRef.current.get(source.socketId);
       if (latest?.audioProducerId)
@@ -209,11 +263,16 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
     resume: (source, current) => recoveryActions.current!.resume(source, current),
     stop: () => recoveryActions.current!.stop(),
   });
-  useEffect(() => () => recovery.current?.cancel(), []);
+  useEffect(() => () => {
+    watchEpoch.current++;
+    recovery.current?.cancel();
+    downlink.current?.close();
+    downlink.current = undefined;
+  }, []);
   const screenPublicationClosed = useCallback((closed: ScreenPublicationClosed) => recovery.current?.sourceClosed(closed), []);
 
   const watchScreen = useCallback(
-    async (socketId?: string) => {
+    async function watch(socketId?: string, separate = true): Promise<void> {
       const source = socketId
         ? deps.availableScreensRef.current.get(socketId)
         : (deps.availableScreensRef.current.values().next().value as AvailableScreen | undefined);
@@ -228,23 +287,41 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
       deps.setWatchingScreenPeer(source.socketId);
       deps.videoCounterPrev.current = null;
       deps.receiveLossPrev.current = null;
-      const videoOk = await deps.consumeProducer(source.videoProducerId, source.socketId, 'video', {
-        type: 'screen',
-      }, isCurrent);
+      // Opus voice and stereo sharing have different ptime, DTX and channel
+      // parameters but use the same payload type. Keep the A/V pair on its
+      // own BUNDLE group if both endpoints support that transport.
+      const channel = separate ? openScreenDownlink(deps.recvTransport?.current, source.socketId, () => {
+        if (downlink.current !== channel || deps.watchingScreenPeerRef.current !== source.socketId) return;
+        stopWatchingScreen();
+        void watch(source.socketId, false);
+      }) : undefined;
+      downlink.current = channel;
+      const dedicated = channel && await channel.ready;
+      if (!isCurrent()) return;
+      let videoOk = await receiveScreenVideo(source, isCurrent);
+      if (!isCurrent()) return;
+      if (!videoOk && dedicated) {
+        channel.close();
+        downlink.current = undefined;
+        videoOk = await receiveScreenVideo(source, isCurrent);
+      }
       if (!isCurrent()) return;
       if (!videoOk) {
+        channel?.close();
+        downlink.current = undefined;
         recovery.current?.cancel();
         deps.watchingScreenPeerRef.current = null;
         deps.setWatchingScreenPeer(null);
         return;
       }
+      channel?.confirm();
       const latest = deps.availableScreensRef.current.get(source.socketId);
       if (latest?.audioProducerId)
         await deps.consumeProducer(latest.audioProducerId, source.socketId, 'audio', {
           type: 'screen-audio',
         }, isCurrent);
     },
-    [deps.consumeProducer, stopWatchingScreen],
+    [deps.consumeProducer, stopWatchingScreen, receiveScreenVideo],
   );
   return {
     publishAvailableScreens,

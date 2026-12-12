@@ -3,6 +3,7 @@ import { MonitorPlay, Cursor as MousePointer2, Radio, X } from '@phosphor-icons/
 import { useWebRTC } from '../useWebRTC';
 import { useScreenFullscreen } from './useScreenFullscreen';
 import { useScreenPictureInPicture } from './useScreenPictureInPicture';
+import { useScreenPresentation } from './useScreenPresentation';
 import { diagnosticPacketLoss } from '../diagnostics/mediaDiagnostics';
 import { type RemoteControlInput } from '../../remote-control/remoteControl';
 import { RemoteScreenVideo, LocalScreenVideo } from './ScreenVideo';
@@ -53,11 +54,16 @@ export function ShareViewV2({
   const videoHostRef = useRef<HTMLDivElement>(null);
   const pictureInPicture = useScreenPictureInPicture(videoHostRef, remote?.stream ?? null);
   const floating = pictureInPicture.active || pictureInPicture.pending;
+  const publication = remote ? rtc.availableScreens.find(screen => screen.socketId === remote.socketId) : undefined;
+  const displayed = useScreenPresentation(remote, {
+    floating,
+    smooth: publication?.smoothPlayback === true && !publication.remoteControlActive && remoteControl.state !== 'active',
+    expectsAudio: Boolean(publication?.audioProducerId),
+  });
   const displayedSelf = local && !remote;
   const ownAnnotations = useScreenAnnotations({ socket, roomId, sharerSocketId: rtc.localSocketId ?? '',
     sessionId: rtc.localScreenProducerId, self: true, active: local });
-  const remoteSessionId = remote
-    ? rtc.availableScreens.find(screen => screen.socketId === remote.socketId)?.videoProducerId ?? null : null;
+  const remoteSessionId = publication?.videoProducerId ?? null;
   const viewerAnnotations = useScreenAnnotations({ socket, roomId, sharerSocketId: remote?.socketId ?? '',
     sessionId: remoteSessionId, self: false, active: Boolean(remote) });
   const annotations = remote ? viewerAnnotations : ownAnnotations;
@@ -103,6 +109,7 @@ export function ShareViewV2({
           {remote ? (
             <RemoteScreenVideo
               stream={remote.stream}
+              displayed={displayed}
               diagnosticsEnabled={rtc.statsEnabled}
               controlling={remoteControl.state === 'active' && !annotations.localActive && !floating}
               onInput={onInput}

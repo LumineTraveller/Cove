@@ -76,6 +76,22 @@ function setup(t: any) {
     read: () => readFramePresentation(track.mediaTrack(), now), setNow: (value: number) => { now = value; } };
 }
 
+test('a paced display reports real presentations under the original incoming track', t => {
+  const h = setup(t);
+  h.stop();
+  const layerTrack = new Track();
+  const layer = new Stream([layerTrack]).mediaStream();
+  h.video.srcObject = layer;
+  const stop = bindFramePresentation(h.video.element(), h.stream.mediaStream(), layer);
+  t.after(stop);
+  h.fill();
+  assert.equal(h.read()?.lowFps, 100);
+  assert.equal(readFramePresentation(layerTrack.mediaTrack()), null);
+  h.video.srcObject = h.stream.mediaStream();
+  assert.equal(h.read(), null);
+  assert.equal(layerTrack.stopCalls + h.track.stopCalls, 0);
+});
+
 test('presentation uses compositor timestamps, not delayed main-thread callback times', t => {
   const h = setup(t);
   for (let index = 0; index <= 100; index++) h.frame(index * 10, index + 1, 10_000 + index * 20);

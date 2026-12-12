@@ -304,3 +304,21 @@ test('retry keeps an already presented static frame instead of waiting indefinit
   assert.deepEqual(statuses, ['loading', 'ready', 'ready']);
   binding.dispose();
 });
+
+test('detached players are paused immediately and retire without clearing a reused element', t => {
+  installDocument(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reused of [false, true]) {
+    const video = Object.assign(new FakeVideo(), { isConnected: false, paused: true });
+    const source = stream();
+    const other = stream();
+    const binding = bindScreenVideo(video.element(), source, true, () => {});
+    binding.dispose();
+    assert.equal(video.pauses, 1);
+    t.mock.timers.tick(950);
+    assert.equal(video.srcObject, source);
+    if (reused) video.srcObject = other;
+    t.mock.timers.tick(300);
+    assert.equal(video.srcObject, reused ? other : null);
+  }
+});

@@ -1,5 +1,26 @@
 export type RtcStat = Record<string, unknown>;
 
+/** ICE can retain a previously nominated pair after switching protocols.
+ * A screen transport uses BUNDLE, so its transport report names one route. */
+export function selectedMediaPair(report: Iterable<RtcStat>): RtcStat | undefined {
+  const pairs: RtcStat[] = [];
+  let selectedId: string | undefined;
+  for (const row of report) {
+    if (row.type === 'transport' && typeof row.selectedCandidatePairId === 'string' &&
+        row.selectedCandidatePairId) selectedId = row.selectedCandidatePairId;
+    if (row.type === 'candidate-pair' && (!row.state || row.state === 'succeeded')) pairs.push(row);
+  }
+  if (selectedId) return pairs.find(row => row.id === selectedId);
+  const selected = pairs.find(row => row.selected === true);
+  if (selected) return selected;
+  const nominated = pairs.filter(row => row.nominated === true);
+  if (nominated.length < 2) return nominated[0] ?? (pairs.length === 1 ? pairs[0] : undefined);
+  const activity = (row: RtcStat) => Math.max(statNumber(row, 'lastPacketReceivedTimestamp'),
+    statNumber(row, 'lastPacketSentTimestamp'));
+  nominated.sort((a, b) => activity(b) - activity(a));
+  return activity(nominated[0]) > activity(nominated[1]) ? nominated[0] : undefined;
+}
+
 /** Track/device identifiers and RTCP CNAME/SDP extensions are not diagnostics. */
 export function diagnosticTrackSettings(value: MediaTrackSettings | null | undefined): MediaTrackSettings | null {
   if (!value) return null;

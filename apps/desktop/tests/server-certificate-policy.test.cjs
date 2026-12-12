@@ -31,9 +31,14 @@ test('actual main-window permission handlers allow fullscreen only for the Cove 
   const fs = require('node:fs');
   const vm = require('node:vm');
   const handlers = {};
+  const switches = new Map();
   let window;
   const electron = {
-    app: { isPackaged: true, on() {}, commandLine: { appendSwitch() {}, getSwitchValue() { return ''; } }, whenReady: () => new Promise(() => {}) },
+    app: { isPackaged: true, on() {}, commandLine: {
+      appendSwitch(name, value = '') { switches.set(name, value); },
+      hasSwitch(name) { return switches.has(name); },
+      getSwitchValue(name) { return switches.get(name) ?? ''; },
+    }, whenReady: () => new Promise(() => {}) },
     BrowserWindow: class {
       constructor() { this.webContents = { on() {} }; window = this; }
       on() {}

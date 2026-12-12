@@ -276,14 +276,55 @@ test('missing counters, stale windows, resets, and stats errors never count as h
 
 test('audio and video in a synchronized screen group receive the same target', async () => {
   const f = policyFixture({ synchronized: true });
-  assert.equal(f.receiver.jitterBufferTarget, 40);
-  assert.equal(f.videoConsumer?.rtpReceiver?.jitterBufferTarget, 40);
+  assert.equal(f.receiver.jitterBufferTarget, 0);
+  assert.equal(f.videoConsumer?.rtpReceiver?.jitterBufferTarget, 0);
   await f.baseline();
   await f.tick({ packetsReceived: 98, packetsLost: 2, timestamp: 2_000 });
   assert.equal(f.receiver.jitterBufferTarget, 80);
   assert.equal(f.videoConsumer?.rtpReceiver?.jitterBufferTarget, 80);
   f.stop();
   assert.equal(f.videoConsumer?.rtpReceiver?.jitterBufferTarget, null);
+  f.policy.dispose();
+});
+
+test('one local Opus concealment does not stall the video, repeated gaps still raise both floors', async () => {
+  const f = policyFixture({ synchronized: true });
+  const targets = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  await f.baseline();
+  for (let i = 1; i <= 2; i++) {
+    await f.tick({ packetsReceived: 50 + i * 100, totalSamplesReceived: (1 + i) * 48_000,
+      concealedSamples: i * 480, concealmentEvents: i });
+    assert.deepEqual(targets(), i === 1 ? [0, 0] : [20, 20]);
+  }
+  await f.tick({ packetsReceived: 350, totalSamplesReceived: 192_000, packetsLost: 16 }, 2_500);
+  assert.deepEqual(targets(), [120, 120]);
+  f.stop();
+  f.policy.dispose();
+});
+
+test('a single lossless 55 ms stall does not pin the screen to 120 ms, but loss and repeated gaps still do', async () => {
+  for (const [events, lost, target] of [[1, 0, 0], [2, 0, 120], [1, 1, 120]]) {
+    const f = policyFixture({ synchronized: true });
+    await f.baseline();
+    await f.tick({ packetsReceived: 150, totalSamplesReceived: 96_000, packetsLost: lost,
+      concealedSamples: 2640, concealmentEvents: events });
+    assert.deepEqual([f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget], [target, target]);
+    f.stop();
+    f.policy.dispose();
+  }
+});
+
+test('one missing packet raises the screen floor by a packet pair and real network loss still escalates', async () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  await f.baseline();
+  await f.tick({ packetsReceived: 149, packetsLost: 1, totalSamplesReceived: 96_000,
+    concealedSamples: 480, concealmentEvents: 1 });
+  assert.deepEqual(read(), [20, 20]);
+  await f.tick({ packetsReceived: 245, packetsLost: 5, totalSamplesReceived: 144_000,
+    concealedSamples: 1_920, concealmentEvents: 3 }, 2500);
+  assert.deepEqual(read(), [80, 80]);
+  f.stop();
   f.policy.dispose();
 });
 
@@ -306,8 +347,8 @@ test('screen video waits for paired audio before applying a target and returns t
     async getStats() { return new Map(); },
   };
   const stopAudio = policy.watch(audioConsumer, 'paired-screen', 'audio', true);
-  assert.equal(videoReceiver.jitterBufferTarget, 40);
-  assert.equal(audioReceiver.jitterBufferTarget, 40);
+  assert.equal(videoReceiver.jitterBufferTarget, 0);
+  assert.equal(audioReceiver.jitterBufferTarget, 0);
   stopAudio();
   assert.equal(videoReceiver.jitterBufferTarget, null);
   stopVideo();
@@ -331,7 +372,7 @@ test('publisher smoothing applies the same floor to audio and video and still ad
     packetsReceived: (i + 2) * 50,
     totalSamplesReceived: (i + 2) * 48_000,
   });
-  assert.deepEqual(read(), [20, 20]);
+  assert.deepEqual(read(), [0, 0]);
   f.setScreenPlayback(true);
   assert.deepEqual(read(), [35, 35]);
   await f.tick({ packetsReceived: 498, packetsLost: 2 }, 2_500);
@@ -339,11 +380,141 @@ test('publisher smoothing applies the same floor to audio and video and still ad
   f.stop();
   assert.deepEqual(read(), [null, 35], 'video keeps the floor when screen audio leaves');
   const stopLateAudio = f.policy.watch(f.consumer, 'peer-1-screen', 'audio', true);
-  assert.deepEqual(read(), [40, 40]);
+  assert.deepEqual(read(), [35, 35]);
   f.setScreenPlayback(false);
-  assert.deepEqual(read(), [40, 40]);
+  assert.deepEqual(read(), [0, 0]);
   stopLateAudio();
   assert.deepEqual(read(), [null, null]);
+  f.policy.dispose();
+});
+
+test('a high-rate presentation shares one floor with its audio until control, recovery or retirement', async () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  const pace = (active: boolean) => f.policy.setFramePacing('peer-1-screen', 'video-1', active);
+  f.setScreenPlayback(true);
+  f.policy.setFramePacing('peer-1-screen', 'stale-video', true);
+  assert.deepEqual(read(), [35, 35]);
+  pace(true);
+  assert.deepEqual(read(), [20, 20]);
+  f.setScreenPlayback(true, true);
+  assert.deepEqual(read(), [null, null]);
+  pace(false);
+  assert.deepEqual(read(), [null, null]);
+  f.setScreenPlayback(true);
+  assert.deepEqual(read(), [35, 35]);
+  pace(true);
+  await f.baseline();
+  await f.tick({ packetsReceived: 97, packetsLost: 3, totalSamplesReceived: 96_000 });
+  assert.deepEqual(read(), [80, 80]);
+  pace(false);
+  assert.deepEqual(read(), [80, 80]);
+  f.stop();
+  assert.deepEqual(read(), [null, 35]);
+  f.policy.dispose();
+  pace(true);
+  assert.deepEqual(read(), [null, null]);
+});
+
+test('native 30/60 FPS playback follows the device clock without moving either receiver on a transient', () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  const observe = (age?: number, goal?: number) => f.policy.followNativeAudio('peer-1-screen', 'video-1', age, goal);
+  observe(40, 80);
+  assert.deepEqual(read(), [0, 0]);
+  f.setScreenPlayback(true);
+  f.policy.followNativeAudio('peer-1-screen', 'retired', 40, 80);
+  observe(NaN, 80);
+  observe(40, Infinity);
+  observe(70, 80);
+  assert.deepEqual(read(), [35, 35]);
+  observe(36, 75);
+  assert.deepEqual(read(), [70, 70]);
+  observe(132, 75);
+  assert.deepEqual(read(), [70, 70], 'let the receiver settle first');
+  f.setNow(3_000);
+  observe(132, 75);
+  assert.deepEqual(read(), [35, 35]);
+  f.setNow(6_000);
+  observe(16, 100);
+  assert.deepEqual(read(), [85, 85], 'limit extra buffering on slow devices');
+  observe();
+  assert.deepEqual(read(), [35, 35]);
+  f.policy.dispose();
+});
+
+test('measured headset delay is bounded, follows the output device and is never applied in control mode', () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  const observe = (age: number, goal: number) =>
+    f.policy.followNativeAudio('peer-1-screen', 'video-1', age, goal);
+  f.setScreenPlayback(true);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', true);
+  observe(65, 98);
+  assert.deepEqual(read(), [20, 20]);
+  observe(79, 168);
+  assert.deepEqual(read(), [105, 105]);
+  observe(79, 82);
+  assert.deepEqual(read(), [20, 20]);
+  observe(12, 200);
+  assert.deepEqual(read(), [155, 155]);
+  f.setNow(3_000);
+  observe(125, 198);
+  assert.deepEqual(read(), [155, 155], 'small changes in the measured ceiling do not retime the pair');
+  observe(120, 189);
+  assert.deepEqual(read(), [144, 144]);
+  f.setScreenPlayback(true, true);
+  observe(50, 170);
+  assert.deepEqual(read(), [null, null]);
+  f.setScreenPlayback(false);
+  observe(50, 170);
+  assert.deepEqual(read(), [0, 0]);
+  f.policy.dispose();
+});
+
+test('picture-in-picture can follow the same output clock while its paced layer is detached', () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  f.setScreenPlayback(true);
+  const pace = (enabled: boolean) => f.policy.setFramePacing('peer-1-screen', 'video-1', enabled);
+  pace(true);
+  assert.deepEqual(read(), [20, 20]);
+  pace(false);
+  f.policy.followNativeAudio('peer-1-screen', 'video-1', 47, 82);
+  assert.deepEqual(read(), [66, 66]);
+  pace(true);
+  assert.deepEqual(read(), [20, 20]);
+  f.policy.dispose();
+});
+
+test('native A/V correction retires on pacing, control or audio removal and respects loss recovery', async () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  const observe = () => f.policy.followNativeAudio('peer-1-screen', 'video-1', 36, 75);
+  f.setScreenPlayback(true);
+  observe();
+  assert.deepEqual(read(), [70, 70]);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', true);
+  observe();
+  assert.deepEqual(read(), [20, 20]);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', false);
+  assert.deepEqual(read(), [35, 35]);
+  observe();
+  f.setScreenPlayback(true, true);
+  observe();
+  assert.deepEqual(read(), [null, null]);
+  f.setScreenPlayback(true);
+  assert.deepEqual(read(), [35, 35]);
+  await f.baseline();
+  await f.tick({ packetsReceived: 97, packetsLost: 3, totalSamplesReceived: 96_000 });
+  observe();
+  assert.deepEqual(read(), [80, 80]);
+  f.stop();
+  observe();
+  assert.deepEqual(read(), [null, 35]);
+  const stop = f.policy.watch(f.consumer, 'peer-1-screen', 'audio', true);
+  assert.deepEqual(read(), [35, 35]);
+  stop();
   f.policy.dispose();
 });
 
@@ -427,8 +598,8 @@ test('a receiver setter failure during an update disables and resets the whole s
     },
   });
   const f = policyFixture({ synchronized: true, videoReceiver });
-  assert.equal(f.receiver.jitterBufferTarget, 40);
-  assert.equal(videoTarget, 40);
+  assert.equal(f.receiver.jitterBufferTarget, 0);
+  assert.equal(videoTarget, 0);
   await f.baseline();
   await f.tick({ packetsReceived: 98, packetsLost: 2, timestamp: 2_000 });
   assert.equal(f.receiver.jitterBufferTarget, null);
@@ -485,5 +656,21 @@ test('a stats request finishing after stop cannot write to the receiver', async 
   await pending;
   assert.equal(writes.length, writesAtStop);
   assert.equal(writes.at(-1), null);
+  f.policy.dispose();
+});
+
+test('sporadic 10 ms screen losses with small sample-count drift have a bounded paired floor', async () => {
+  const f = policyFixture({ synchronized: true });
+  await f.baseline();
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  for (let i = 1; i <= 5; i++) {
+    await f.tick({ packetsReceived: 50 + i * 199, packetsLost: i, totalSamplesReceived: 48_000 + i * 96_000,
+      concealedSamples: 505 * i, concealmentEvents: i }, 2_500);
+    const floor = i === 1 ? 20 : 40;
+    assert.deepEqual(read(), [floor, floor]);
+  }
+  await f.tick({ jitter: .09, packetsReceived: 1144, totalSamplesReceived: 624_000 }, 2_500);
+  assert.deepEqual(read(), [120, 120]);
+  f.stop();
   f.policy.dispose();
 });

@@ -61,8 +61,24 @@ test('screen sound survives 200 ms PCM delivery bursts without underrunning or d
   assert.equal(pending.droppedFrames, 0);
   assert.equal(h.processor.underflows, 0);
   assert.equal(h.processor.droppedFrames, 0);
-  assert.equal(h.processor.target, 11520);
+  assert.equal(h.processor.target, 960, 'capacity for bursts must not require holding back a live stream');
   assert.equal(harness().processor.target, 1440);
+});
+
+test('screen audio starts with 20 ms and rejoins the live timeline after a stalled IPC delivery', () => {
+  const h = harness(48000, 'screen');
+  h.push(480, 0, () => .5);
+  assert.ok(h.render(480).left.every(sample => !sample));
+  h.push(480, 480, () => .5);
+  assert.ok(h.render(480).left.at(-1)! > .45);
+  h.push(9600, 960, () => .5);
+  for (let i = 0; i < 6; i++) {
+    h.push(480, 10560 + i * 480, () => -.5);
+    h.render(480);
+  }
+  assert.ok(h.processor.droppedFrames > 0);
+  assert.ok(h.processor.count <= h.processor.target + 480);
+  assert.ok(h.render(480).left.at(-1)! < -.45);
 });
 
 test('a small screen ring overflow removes only the excess and plays buffered PCM in order', () => {

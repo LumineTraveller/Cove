@@ -77,8 +77,47 @@ test('screen sound stays in the video RTP group with continuous stereo Opus', as
   const f = fixture(t);
   await f.api.startScreenAudio();
   assert.equal(f.produced[0].streamId, 'screen-desktop');
-  assert.deepEqual(f.produced[0].codecOptions, { opusStereo: true, opusDtx: false, opusFec: true });
+  assert.deepEqual(f.produced[0].codecOptions, { opusStereo: true, opusDtx: false, opusFec: true, opusPtime: 10 });
 });
+
+for (const permanent of [false, true]) {
+  test(`a stopped PCM generator ${permanent ? 'retires a silent producer' : 'keeps its producer after a retry'}`, async t => {
+    const f = fixture(t);
+    class Generator extends EventTarget {
+      readyState = 'live';
+      writable = new WritableStream();
+      stop() { this.readyState = 'ended'; }
+    }
+    f.replace('MediaStreamTrackGenerator', Generator);
+    f.replace('AudioData', class { close() {} });
+    let attempts = 0;
+    const active = { ...producer('first'), track: null as any, async replaceTrack({ track }: { track: any }) {
+      attempts++;
+      if (permanent || attempts === 1) throw new Error('temporary negotiation error');
+      active.track = track;
+    } };
+    f.publish(async options => { active.track = options.track; return active; });
+    await f.api.startScreenAudio();
+    const direct = active.track;
+    direct.dispatchEvent(new Event('ended'));
+    await settle();
+    assert.equal(attempts, 2);
+    assert.equal(f.produced.length, 1);
+    assert.equal(direct.readyState, 'ended');
+    assert.equal(active.closed, permanent);
+    assert.equal(f.audioStatus.at(-1), !permanent);
+    if (permanent) {
+      assert.equal(f.screenAudioProducer.current, null);
+      assert.equal(f.bridgeStops(), 1);
+      assert.equal(f.subscriptions[0].removals, 1);
+    } else {
+      assert.equal(f.screenAudioProducer.current, active);
+      assert.equal(active.track, f.contexts[0].track);
+      assert.equal(f.bridgeStops(), 0);
+    }
+    f.api.closeScreenAudio();
+  });
+}
 
 test('live screen sound keeps feeding PCM through temporary signal loss and rejects a different socket', async t => {
   const f = fixture(t);

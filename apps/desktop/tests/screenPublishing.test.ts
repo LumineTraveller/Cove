@@ -234,6 +234,7 @@ test('GPU game sharing keeps the selected size and frame rate after the startup 
   context.mock.timers.tick(5_000);
 
   assert.equal(submissions.length, 1, 'the ramp deadline must not re-enable WebRTC scaling');
+  assert.equal(parameters.encodings[0].maxBitrate, 35_700_000);
   assert.equal(parameters.degradationPreference, 'maintain-framerate-and-resolution');
   assert.equal(parameters.encodings[0].maxFramerate, 120);
   assert.equal(parameters.encodings[0].scaleResolutionDownBy, 1);

@@ -6,7 +6,7 @@ export const SCREEN_PCM_QUEUE_FRAMES = PCM_SAMPLE_RATE / 2;
 export const SCREEN_PCM_QUEUE_MAX_BYTES = SCREEN_PCM_QUEUE_FRAMES * PCM_FRAME_BYTES;
 
 export class PcmChunkQueue {
-  private chunks: Uint8Array[] = [];
+  private chunks: Uint8Array<ArrayBuffer>[] = [];
   private bytes = 0;
   droppedFrames = 0;
 
@@ -30,7 +30,7 @@ export class PcmChunkQueue {
     if (kept > 0) this.append(new Uint8Array(kept * PCM_FRAME_BYTES));
   }
 
-  private append(chunk: Uint8Array) {
+  private append(chunk: Uint8Array<ArrayBuffer>) {
     this.chunks.push(chunk);
     this.bytes += chunk.byteLength;
     let excess = this.bytes - this.maxBytes;
@@ -45,13 +45,25 @@ export class PcmChunkQueue {
     }
   }
 
-  drain(): Uint8Array | null {
-    if (!this.bytes) return null;
-    const output = new Uint8Array(this.bytes);
+  drain(packetBytes = PCM_FRAME_BYTES): Uint8Array<ArrayBuffer> | null {
+    const length = this.bytes - this.bytes % packetBytes;
+    if (!length) return null;
+    const first = this.chunks[0];
+    if (length === first.buffer.byteLength && length === first.byteLength) {
+      this.bytes -= length;
+      return this.chunks.shift()!;
+    }
+    const output = new Uint8Array(length);
     let offset = 0;
-    for (const chunk of this.chunks) { output.set(chunk, offset); offset += chunk.byteLength; }
-    this.chunks = [];
-    this.bytes = 0;
+    while (offset < length) {
+      const chunk = this.chunks[0];
+      const count = Math.min(length - offset, chunk.byteLength);
+      output.set(chunk.subarray(0, count), offset);
+      if (count === chunk.byteLength) this.chunks.shift();
+      else this.chunks[0] = chunk.subarray(count);
+      offset += count;
+    }
+    this.bytes -= length;
     return output;
   }
 

@@ -433,6 +433,12 @@ test('mobile screen transport is isolated from voice and closes independently', 
   assert.ok(mic.producerId);
   const micProducer = peer.producers.get(mic.producerId);
   const voiceTransport = peer.sendTransport;
+  assert.equal(voice.primaryScreen, 1);
+  const deniedPrimary = await emit<any>(client.socket, 'ms:create-transport',
+    { direction: 'send', purpose: 'screen', primary: true });
+  assert.match(deniedPrimary.error, /加入语音/);
+  const deniedView = await emit<any>(client.socket, 'ms:create-transport', { direction: 'recv', purpose: 'screen-view' });
+  assert.match(deniedView.error, /加入语音/);
   const rejected = await emit<any>(client.socket, 'ms:create-transport', { direction: 'send', purpose: 'screen' });
   assert.match(rejected.error, /加入语音/);
   assert.equal((await emit<any>(client.socket, 'voice:join', room.id)).ok, true);
@@ -456,12 +462,55 @@ test('mobile screen transport is isolated from voice and closes independently', 
   assert.equal(peer.producers.has(video.producerId), false);
   assert.equal(peer.producers.has(playback.producerId), false);
   assert.equal(micProducer.closed, false);
+  const pair = await emit<any>(client.socket, 'ms:create-transport',
+    { direction: 'send', purpose: 'screen', primary: true });
+  assert.equal(pair.purpose, 'screen');
+  const pairTransport = peer.primaryScreenTransport;
+  assert.equal(pairTransport.id, pair.id);
+  const invalidMic = await emit<any>(client.socket, 'ms:produce',
+    { transportId: pair.id, kind: 'audio', rtpParameters: {}, appData: { type: 'mic' } });
+  assert.match(invalidMic.error, /仅用于屏幕/);
+  const pairVideo = await emit<any>(client.socket, 'ms:produce',
+    { transportId: pair.id, kind: 'video', rtpParameters: {}, appData: { type: 'screen' } });
+  const pairSound = await emit<any>(client.socket, 'ms:produce',
+    { transportId: pair.id, kind: 'audio', rtpParameters: {}, appData: { type: 'screen-audio' } });
+  assert.ok(pairVideo.producerId && pairSound.producerId);
   const next = await emit<any>(client.socket, 'ms:create-transport', { direction: 'send', purpose: 'screen' });
   const nextTransport = peer.screenSendTransport;
+  assert.equal(pairTransport.closed, false);
+  assert.equal(peer.producers.has(pairVideo.producerId), true);
+  assert.equal(peer.producers.has(pairSound.producerId), true);
+  const replacement = await emit<any>(client.socket, 'ms:create-transport',
+    { direction: 'send', purpose: 'screen', primary: true });
+  assert.notEqual(replacement.id, pair.id);
+  const current = peer.primaryScreenTransport;
+  client.socket.emit('ms:close-screen-transport', { transportId: pair.id });
+  await emit<any>(client.socket, 'ms:screen-sharing-capabilities', {});
+  assert.equal(pairTransport.closed, true);
+  assert.equal(current.closed, false);
+  assert.equal(nextTransport.closed, false);
+  const incoming = await emit<any>(client.socket, 'ms:create-transport', { direction: 'recv' });
+  assert.equal(incoming.screenReceive, 1);
+  const view = await emit<any>(client.socket, 'ms:create-transport', { direction: 'recv', purpose: 'screen-view' });
+  assert.equal(view.purpose, 'screen-view');
+  assert.equal(peer.recvTransport.id, incoming.id);
+  const screenReceiver = peer.screenRecvTransport;
+  const wrongTrack = await emit<any>(client.socket, 'ms:consume',
+    { producerId: mic.producerId, screenTransportId: view.id, rtpCapabilities: {} });
+  assert.match(wrongTrack.error, /not a screen track/);
+  const wrongDirection = await emit<any>(client.socket, 'ms:produce',
+    { transportId: view.id, kind: 'video', rtpParameters: {}, appData: { type: 'screen' } });
+  assert.match(wrongDirection.error, /transport/i);
+  assert.equal(micProducer.closed, false);
+  assert.equal(voiceTransport.closed, false);
   client.socket.emit('voice:leave', room.id);
   await emit<any>(client.socket, 'ms:screen-sharing-capabilities', {});
   assert.equal(nextTransport.closed, true);
   assert.equal(peer.screenSendTransport, null);
+  assert.equal(current.closed, true);
+  assert.equal(peer.primaryScreenTransport, null);
+  assert.equal(screenReceiver.closed, true);
+  assert.equal(peer.screenRecvTransport, null);
   assert.ok(next.id);
 });
 

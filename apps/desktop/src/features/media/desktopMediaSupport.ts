@@ -178,6 +178,8 @@ export async function produceWithSsrcRetry<T>(produce: () => Promise<T>): Promis
 export interface RemoteScreen {
   socketId: string;
   stream: MediaStream;
+  setFramePacing?: (active: boolean) => void;
+  followNativeAudio?: (videoAge?: number, audioTarget?: number) => void;
 }
 
 export interface ScreenPlaybackSettings {

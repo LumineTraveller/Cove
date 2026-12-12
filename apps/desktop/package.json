@@ -1,6 +1,6 @@
 {
   "name": "cove-client",
-  "version": "2.1.13",
+  "version": "2.1.14",
   "description": "Cove - 即时通讯客户端",
   "author": "Cove",
   "private": true,
@@ -44,7 +44,7 @@
     "build:electron": "npm run build && npm run electron:compile && electron-builder",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test:media-transports": "tsx --test tests/mediaTransports.test.ts tests/audioPlayoutPolicy.test.ts"
+    "test:media-transports": "tsx --test tests/mediaTransports.test.ts tests/audioPlayoutPolicy.test.ts tests/screenPlayback.test.ts tests/screenUplink.test.ts"
   },
   "dependencies": {
     "@jitsi/rnnoise-wasm": "0.2.1",

@@ -16,10 +16,25 @@ import {
   intervalLossPercent,
   mediaDiagnosticSessionKey,
   nativeFrameCounterRates,
+  selectedMediaPair,
   shouldAcceptMediaDiagnosticSample,
   videoCounterRates,
   videoCounterSample,
 } from '../src/features/media/diagnostics/mediaDiagnostics';
+
+test('ICE handover uses the selected pair even while two paths are nominated', () => {
+  const old = { id: 'old', type: 'candidate-pair', state: 'succeeded', nominated: true,
+    lastPacketReceivedTimestamp: 100, bytesReceived: 1_000_000 };
+  const next = { ...old, id: 'new', bytesReceived: 8, lastPacketReceivedTimestamp: 200 };
+  const transport = { type: 'transport', selectedCandidatePairId: 'new' };
+  assert.equal(selectedMediaPair([old, next, transport]), next);
+  assert.equal(selectedMediaPair([transport, next, old]), next);
+  assert.equal(selectedMediaPair([old, { ...next, state: 'failed' }, transport]), undefined);
+  assert.equal(selectedMediaPair([old, next]), next);
+  assert.equal(selectedMediaPair([old, { ...next, lastPacketReceivedTimestamp: 100 }]), undefined);
+  assert.equal(selectedMediaPair([old]), old);
+  assert.equal(selectedMediaPair([{ ...old, selected: true }, next])?.id, 'old');
+});
 
 test('export metadata excludes device identifiers, RTCP identities and unbounded wire strings', () => {
   const secret = 'private-device-token-SDP';

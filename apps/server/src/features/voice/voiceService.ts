@@ -106,6 +106,10 @@ export function createVoiceService(deps: CreateVoiceServiceDependencies) {
       }
       peer.screenSendTransport?.close();
       peer.screenSendTransport = null;
+      peer.primaryScreenTransport?.close();
+      peer.primaryScreenTransport = null;
+      peer.screenRecvTransport?.close();
+      peer.screenRecvTransport = null;
     }
     if (!wasInVoice || !members) return;
     [...members].forEach((mid) => deps.io.to(mid).emit('voice:user-left', { socketId }));

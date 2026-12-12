@@ -8,18 +8,20 @@ import type { RemoteKeyboardEvent, RemoteShortcutEvent } from "./remote-control-
 import type { InstallationIntegrityState } from './integrity-state';
 
 let screenActivitySequence = 0;
+function screenActivity(channel: string) {
+  if (screenActivitySequence >= Number.MAX_SAFE_INTEGER) throw new Error('Screen activity limit reached');
+  const id = ++screenActivitySequence;
+  ipcRenderer.send(channel, id, true);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    ipcRenderer.send(channel, id, false);
+  };
+}
 contextBridge.exposeInMainWorld('coveScreenShareActivity', {
-  acquire: () => {
-    if (screenActivitySequence >= Number.MAX_SAFE_INTEGER) throw new Error('Screen activity limit reached');
-    const id = ++screenActivitySequence;
-    ipcRenderer.send('cove:screen-share:activity', id, true);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      ipcRenderer.send('cove:screen-share:activity', id, false);
-    };
-  },
+  acquire: () => screenActivity('cove:screen-share:activity'),
+  acquireAudioClock: () => screenActivity('cove:screen-share:audio-clock'),
 });
 
 // Keep this bridge in the sandboxed preload: it may require Electron builtins,
@@ -380,8 +382,9 @@ if (nativeEnabled) {
 }
 contextBridge.exposeInMainWorld('coveNativeScreen', {
   supported: nativeEnabled,
+  signalPlayout: process.platform === 'win32' && process.argv.includes('--cove-screen-playout=1'),
   hardwareAv1Encoding: nativeEnabled && process.argv.includes('--cove-native-screen-hardware-av1=1'),
-  opaqueAv1Input: nativeEnabled && process.argv.includes('--cove-native-av1-opaque=1'),
+  opaqueAv1Input: nativeGpuEnabled && process.argv.includes('--cove-native-av1-opaque=1'),
   // Experimental handoff only; the qualified runtime and explicit launch flag
   // are required. This grants no additional IPC, source or renderer authority.
   preferredFrameSink: nativeGpuEnabled && process.versions?.electron === '44.0.0'

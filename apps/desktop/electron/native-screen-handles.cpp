@@ -202,7 +202,7 @@ static bool childOfThisProcess(DWORD pid) {
   } while (Process32NextW(snapshot.get(), &entry));
   return false;
 }
-static HANDLE openOwnedChild(napi_env env, napi_value argument) {
+static HANDLE openOwnedChild(napi_env env, napi_value argument, DWORD access = PROCESS_DUP_HANDLE) {
   napi_valuetype type = napi_undefined;
   if (!ok(env, api.napi_typeof(env, argument, &type))) return nullptr;
   if (type != napi_number) { fail(env, "invalid_child_pid", true); return nullptr; }
@@ -213,7 +213,7 @@ static HANDLE openOwnedChild(napi_env env, napi_value argument) {
   const DWORD pid = DWORD(number);
   // Keep the real process object open for this entire session. No global PID
   // cache, per-frame Toolhelp snapshot or PID reopen after the child exits.
-  OwnedHandle process(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+  OwnedHandle process(OpenProcess(access | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
   if (!process.get() || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) {
     fail(env, "child_unavailable"); return nullptr;
   }
@@ -455,6 +455,94 @@ static napi_value NAPI_CDECL duplicateFromChild(napi_env env, napi_callback_info
   if (!process.get()) return nullptr;
   return duplicateResource(env, process, arguments[1]);
 }
+// Keep an occluded viewer's interactive audio clock at device speed. This
+// policy is scoped to one owned renderer. Never override an explicit policy
+// or change the process's CPU power mode. No machine-wide timer changes.
+static constexpr napi_type_tag kAudioClockTag{0xcbce8a670489424eULL, 0x97707ebdfc97ec13ULL};
+
+static bool updateAudioClock(HANDLE process, bool acquire) {
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+  if (!process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return false;
+  const auto kernel = GetModuleHandleW(L"kernel32.dll");
+  if (!kernel) return false;
+  using Operation = BOOL (WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, PVOID, DWORD);
+  Operation get = nullptr, set = nullptr;
+  const auto read = GetProcAddress(kernel, "GetProcessInformation");
+  const auto write = GetProcAddress(kernel, "SetProcessInformation");
+  static_assert(sizeof(get) == sizeof(read), "Win32 function pointer size");
+  std::memcpy(&get, &read, sizeof(get));
+  std::memcpy(&set, &write, sizeof(set));
+  PROCESS_POWER_THROTTLING_STATE policy{};
+  policy.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+  if (!get || !set || !get(process, ProcessPowerThrottling, &policy, sizeof(policy))) return false;
+  constexpr DWORD timer = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+  if (acquire) {
+    if (policy.ControlMask & timer) return false;
+    policy.ControlMask |= timer;
+    policy.StateMask &= ~timer;
+  } else {
+    if (!(policy.ControlMask & timer) || (policy.StateMask & timer)) return false;
+    policy.ControlMask &= ~timer;
+  }
+  return set(process, ProcessPowerThrottling, &policy, sizeof(policy)) != FALSE;
+#else
+  (void)process; (void)acquire;
+  return false;
+#endif
+}
+
+struct AudioClockLease {
+  OwnedHandle process;
+  explicit AudioClockLease(HANDLE handle) : process(handle) {}
+  ~AudioClockLease() { release(); }
+  void release() {
+    if (process.get()) updateAudioClock(process.get(), false);
+    process.close();
+  }
+};
+static void NAPI_CDECL finalizeAudioClock(napi_env, void* data, void*) {
+  delete static_cast<AudioClockLease*>(data);
+}
+static napi_value NAPI_CDECL releaseAudioClock(napi_env env, napi_callback_info info) {
+  napi_value self = nullptr, result = nullptr; size_t count = 0;
+  if (!ok(env, api.napi_get_cb_info(env, info, &count, nullptr, &self, nullptr))) return nullptr;
+  bool tagged = false;
+  if (!ok(env, api.napi_check_object_type_tag(env, self, &kAudioClockTag, &tagged))) return nullptr;
+  if (!tagged) return fail(env, "invalid_audio_clock", true);
+  void* data = nullptr;
+  if (!ok(env, api.napi_unwrap(env, self, &data))) return nullptr;
+  if (data) static_cast<AudioClockLease*>(data)->release();
+  if (!ok(env, api.napi_get_undefined(env, &result))) return nullptr;
+  return result;
+}
+static napi_value NAPI_CDECL acquireAudioClock(napi_env env, napi_callback_info info) {
+  napi_value arguments[2]{}; size_t count = 2;
+  if (!ok(env, api.napi_get_cb_info(env, info, &count, arguments, nullptr, nullptr))) return nullptr;
+  if (count != 1) return fail(env, "expected_renderer_pid", true);
+  OwnedHandle child(openOwnedChild(env, arguments[0], PROCESS_SET_INFORMATION));
+  if (!child.get()) return nullptr;
+  napi_value object = nullptr;
+  if (!ok(env, api.napi_create_object(env, &object))) return nullptr;
+  if (!ok(env, api.napi_type_tag_object(env, object, &kAudioClockTag))) return nullptr;
+  const napi_property_descriptor close{"close", nullptr, releaseAudioClock, nullptr, nullptr, nullptr, napi_default, nullptr};
+  if (!ok(env, api.napi_define_properties(env, object, 1, &close))) return nullptr;
+  if (!updateAudioClock(child.get(), true)) {
+    if (!ok(env, api.napi_get_undefined(env, &object))) return nullptr;
+    return object;
+  }
+  auto* lease = new (std::nothrow) AudioClockLease(child.get());
+  if (!lease) {
+    updateAudioClock(child.get(), false);
+    return fail(env, "native_handle_allocation_failed");
+  }
+  child.take();
+  if (!ok(env, api.napi_wrap(env, object, lease, finalizeAudioClock, nullptr, nullptr))) {
+    delete lease;
+    return nullptr;
+  }
+  return object;
+}
+
 NAPI_MODULE_INIT() {
   static_assert(sizeof(void*) == 8, "Native screen handles require Windows x64");
   InitOnceExecuteOnce(&apiOnce, loadApi, nullptr, nullptr);
@@ -467,12 +555,13 @@ NAPI_MODULE_INIT() {
   if (!ok(env, api.napi_get_boolean(env, compareObjectHandles != nullptr, &cachedCpuFrames))) return nullptr;
   if (!ok(env, api.napi_get_boolean(env, supportsCachedCpuFramesInto(), &pooledCpuFrames))) return nullptr;
   const napi_property_descriptor properties[]{
+    {"acquireAudioClock", nullptr, acquireAudioClock, nullptr, nullptr, nullptr, napi_enumerable, nullptr},
     {"openChild", nullptr, openChild, nullptr, nullptr, nullptr, napi_enumerable, nullptr},
     {"duplicateFromChild", nullptr, duplicateFromChild, nullptr, nullptr, nullptr, napi_enumerable, nullptr},
     {"supportsCpuFrames", nullptr, nullptr, nullptr, nullptr, cpuFrames, napi_enumerable, nullptr},
     {"supportsCachedCpuFrames", nullptr, nullptr, nullptr, nullptr, cachedCpuFrames, napi_enumerable, nullptr},
     {"supportsCachedCpuFramesInto", nullptr, nullptr, nullptr, nullptr, pooledCpuFrames, napi_enumerable, nullptr},
   };
-  if (!ok(env, api.napi_define_properties(env, exports, 5, properties))) return nullptr;
+  if (!ok(env, api.napi_define_properties(env, exports, sizeof(properties) / sizeof(*properties), properties))) return nullptr;
   return exports;
 }

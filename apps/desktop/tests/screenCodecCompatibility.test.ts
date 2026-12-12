@@ -215,6 +215,8 @@ test('GPU publishing uses the authorized native monitor and restarts a failed se
     assert.equal(publication.appData.outputHeight, dimensions.height);
     assert.equal(publication.encodings[0].scalabilityMode, 'L1T1');
     assert.equal(publication.encodings[0].maxFramerate, 60);
+    assert.equal(publication.encodings[0].maxBitrate, 71_500_000);
+    assert.equal(publication.codecOptions.videoGoogleMaxBitrate, 71_500);
     assert.equal(publication.encodings[0].scaleResolutionDownBy, 1);
     assert.ok(f.senders[0].transform instanceof Av1Transform);
     assert.equal(workersTerminated, 0);

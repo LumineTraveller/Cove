@@ -18,6 +18,78 @@ function candidate() {
   return { stream: { getVideoTracks: () => [track] }, commit() {}, stop() {} } as unknown as NativeCaptureCandidate;
 }
 
+test('hardware AV1 uses reusable opaque textures and retries the same display with NV12 on failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const encodingInfo = t.mock.fn(async () => ({ supported: true, powerEfficient: true }));
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaCapabilities: { encodingInfo } } });
+  t.after(() => old ? Object.defineProperty(globalThis, 'navigator', old) : Reflect.deleteProperty(globalThis, 'navigator'));
+  const checked = { ...settings, gpuEncoding: true, textureInput: true };
+  const attempts: NativeScreenCaptureOptions[] = [];
+  const signal = new AbortController().signal;
+  const start = prepareNativeScreen(lease, checked, 'bt709-limited', signal, () => true, false,
+    async (source, options) => {
+      assert.equal(source, display);
+      attempts.push(options);
+      return options.cpuNv12 ? candidate() : fail(options, 'import_failed');
+    });
+  await flush();
+  t.mock.timers.tick(250);
+  await flush();
+  const ready = await start;
+  assert.equal(ready?.plan.fps, 120);
+  assert.equal(ready?.plan.degradationPreference, 'maintain-framerate-and-resolution');
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].conservativeDelivery, undefined);
+  assert.equal(attempts[0].colorSpace, undefined);
+  assert.equal(attempts[0].useGenerator, true);
+  assert.equal(attempts[0].opaqueDesktopView, true);
+  assert.equal(attempts[0].cpuNv12, undefined);
+  assert.equal(attempts[1].cpuNv12, true);
+  assert.equal(attempts[1].opaqueDesktopView, undefined);
+  assert.equal(attempts[1].colorSpace, 'bt709-limited');
+  for (const recovering of [true, false]) {
+    const profile = recovering ? checked : { ...checked, textureInput: undefined };
+    await prepareNativeScreen(lease, profile, 'bt709-limited', signal, () => true, recovering,
+      async (_, options) => {
+        assert.equal(options.cpuNv12, true);
+        assert.equal(options.opaqueDesktopView, undefined);
+        assert.equal(options.fps, 120);
+        return candidate();
+      });
+  }
+  assert.equal(encodingInfo.mock.callCount(), 3, 'all routes still check hardware support');
+});
+
+test('a desktop switch keeps the last working GPU delivery until a real transport failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const encodingInfo = async () => ({ supported: true, powerEfficient: true });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { mediaCapabilities: { encodingInfo } } });
+  t.after(() => old ? Object.defineProperty(globalThis, 'navigator', old) : Reflect.deleteProperty(globalThis, 'navigator'));
+  for (const last of ['desktop_unavailable', 'transfer_failed']) {
+    const attempts: NativeScreenCaptureOptions[] = [];
+    const started = prepareNativeScreen(lease, { ...settings, gpuEncoding: true, textureInput: true },
+      'bt709-limited', new AbortController().signal, () => true, 'desktop', async (source, options) => {
+        assert.equal(source, display);
+        attempts.push(options);
+        if (attempts.length === 1) return fail(options, 'desktop_unavailable');
+        if (attempts.length === 2) return fail(options, last);
+        return candidate();
+      });
+    await flush();
+    t.mock.timers.tick(250);
+    await flush();
+    t.mock.timers.tick(850);
+    assert.equal((await started)?.plan.fps, 120);
+    assert.equal(attempts[0].opaqueDesktopView, true);
+    assert.equal(attempts[1].opaqueDesktopView, true);
+    assert.equal(attempts[1].conservativeDelivery, undefined);
+    assert.equal(attempts[2].opaqueDesktopView, last === 'transfer_failed' ? undefined : true);
+    assert.equal(attempts[2].cpuNv12, last === 'transfer_failed' ? true : undefined);
+  }
+});
+
 test('delivery failures can recover using native CPU NV12 with the current codec and unchanged capture settings', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const attempts: NativeScreenCaptureOptions[] = [];

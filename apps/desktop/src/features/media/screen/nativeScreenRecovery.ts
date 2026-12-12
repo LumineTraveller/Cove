@@ -17,6 +17,8 @@ export interface NativeScreenSettings {
   gameMode: boolean;
   nativeResolution: boolean;
   gpuEncoding: boolean;
+  /** Direct opaque GPU textures are independent of the user's choice of encoder. */
+  textureInput?: boolean;
 }
 
 export interface NativeScreenDisplayLease {
@@ -100,6 +102,10 @@ function stoppedAttemptReason(attempt?: Readonly<NativeScreenCaptureAttempt>): s
 
 type NativeScreenPreparation = { capture: NativeCaptureCandidate; plan: ScreenEncodingPlan };
 
+export function interruptedDisplay(reason?: string | null) {
+  return reason === 'desktop_unavailable' || reason === 'display_changed' || reason === 'duplication_busy';
+}
+
 /** Retry only the display authorized for this publication, using independent native transports. */
 export async function prepareNativeScreen(
   lease: NativeScreenDisplayLease,
@@ -107,7 +113,7 @@ export async function prepareNativeScreen(
   colorSpace: NativeScreenColorSpace | undefined,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  recovering = false,
+  recovering: boolean | 'desktop' = false,
   acquire: typeof tryNativeScreenCapture = tryNativeScreenCapture,
 ): Promise<NativeScreenPreparation | null> {
   const { preset, fps, gameMode, nativeResolution, gpuEncoding } = settings;
@@ -115,18 +121,24 @@ export async function prepareNativeScreen(
   const mode = gameMode ? 'motion' : 'active';
   const current = () => !signal.aborted && isCurrent();
   let reason: string | undefined;
+  const preferTexture = gpuEncoding && settings.textureInput === true;
+  let textureInput = preferTexture && recovering !== true;
   for (let index = 0; index < retryDelaysMs.length ||
       (recovering && reason !== undefined && transientRecoveryReasons.has(reason)); ++index) {
     const delay = retryDelaysMs[index] ?? Math.min(8_000, 4_000 + (index - retryDelaysMs.length) * 1_000);
     await waitForNativeRetry(delay, signal);
     if (!current()) return null;
     const failure: { attempt?: Readonly<NativeScreenCaptureAttempt> } = {};
-    const conservativeDelivery = recovering || index > 0;
-    const cpuNv12 = gpuEncoding || (index % 3 === 2 && colorSpace !== undefined);
+    // An opaque texture keeps its own RGB color metadata. Only declare a YUV
+    // matrix for uploads, so the packed CPU shortcut cannot steal this first
+    // attempt. The broker can then reuse its bounded, release-fenced imports.
+    const conservativeDelivery = !textureInput && (!!recovering || index > (preferTexture ? 1 : 0));
+    const cpuNv12 = gpuEncoding ? !textureInput : index % 3 === 2 && colorSpace !== undefined;
     const capture = await acquire(lease.display, {
       maxWidth: bounds.width, maxHeight: bounds.height, fps, nativeResolution,
-      colorSpace: gpuEncoding ? 'bt709-limited' : colorSpace,
+      colorSpace: textureInput ? undefined : gpuEncoding ? 'bt709-limited' : colorSpace,
       ...(gameMode ? { gameMode: true } : {}),
+      ...(textureInput ? { opaqueDesktopView: true, useGenerator: true } : {}),
       ...(cpuNv12 ? { cpuNv12: true } : {}),
       ...(conservativeDelivery ? { conservativeDelivery: true, useGenerator: true } : {}),
       contentHint: 'detail',
@@ -161,6 +173,9 @@ export async function prepareNativeScreen(
       capture.stop();
     }
     reason = stoppedAttemptReason(failure.attempt);
+    // A secure desktop can outlast several attempts. It says nothing about
+    // texture support. A transfer or device fault still selects native NV12.
+    if (!interruptedDisplay(reason)) textureInput = false;
     if (reason && terminalFailureReasons.has(reason)) break;
   }
   throw nativeScreenError(reason);

@@ -2,6 +2,7 @@ import { useCallback, useRef } from 'react';
 import { Socket } from 'socket.io-client';
 
 import { ApplicationAudioPipeline } from '../application-audio/applicationAudio';
+import { screenUplink } from '../transport/screenUplink';
 import {
   Transport,
   Producer,
@@ -51,13 +52,13 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
     if (deps.screenAudioProducer.current && !deps.screenAudioProducer.current.closed) return;
     const bridge = window.coveScreenAudio;
     if (!bridge) throw new Error('无法启动排除 Cove 音频的系统捕获。');
-    const transport = deps.sendTransport.current;
+    const transport = screenUplink(deps.sendTransport.current);
     if (!transport) throw new Error('屏幕音频会话已结束');
     const operation = ++audioGeneration.current;
     const generation = deps.mediaGeneration.current;
     const socketId = deps.socket.id;
     const ownsMedia = () => operation === audioGeneration.current &&
-      generation === deps.mediaGeneration.current && transport === deps.sendTransport.current && !transport.closed;
+      generation === deps.mediaGeneration.current && transport === screenUplink(deps.sendTransport.current) && !transport.closed;
     const isCurrent = () => ownsMedia() && publicationCurrent() && socketId === deps.socket.id;
     const ensureCurrent = () => { if (!isCurrent()) throw new Error('屏幕音频操作已取消'); };
     const run = async () => {
@@ -67,7 +68,23 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
       try {
         // Keep the captured pipeline in a stable closure. The IPC listener must
         // continue forwarding every PCM chunk to the same MediaStream destination.
-        const audioPipeline = new ApplicationAudioPipeline(deps.screenShareVolumeRef.current, 'screen');
+        const audioPipeline = new ApplicationAudioPipeline(deps.screenShareVolumeRef.current, 'screen',
+          async track => {
+            const live = producer;
+            if (!live) return;
+            const needsReplacement = () => ownsMedia() && deps.screenAudioProducer.current === live &&
+              !live.closed && live.track !== track;
+            if (!needsReplacement()) return;
+            try { await live.replaceTrack({ track }); }
+            catch {
+              // Negotiation may have just finished. Keep both the producer
+              // and its CNAME, and never touch a subsequent publication.
+              if (needsReplacement()) await live.replaceTrack({ track });
+            }
+          }, () => {
+            // A failed fallback must not leave a silent producer advertised.
+            if (ownsMedia() && deps.screenAudioPipeline.current === audioPipeline) closeScreenAudio();
+          });
         pipeline = audioPipeline;
         // Own the pipeline before awaiting native setup, so teardown can release
         // it immediately even while the start acknowledgement is still pending.
@@ -91,15 +108,16 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
         ensureCurrent();
         if (!capture?.ok) throw new Error(capture?.error ?? '无法启动排除 Cove 自身声音的系统捕获。');
 
-        const track = audioPipeline.track;
-        await waitForMediaTrackWarmup(track);
+        await waitForMediaTrackWarmup(audioPipeline.track);
         ensureCurrent();
+        let publishedTrack = audioPipeline.track;
         producer = await produceWithSsrcRetry(() => {
           ensureCurrent();
+          publishedTrack = audioPipeline.track;
           return transport.produce({
-            track,
+            track: publishedTrack,
             streamId: `screen-${deps.socket.id}`,
-            codecOptions: { opusStereo: true, opusDtx: false, opusFec: true },
+            codecOptions: { opusStereo: true, opusDtx: false, opusFec: true, opusPtime: 10 },
             appData: { type: 'screen-audio' },
             stopTracks: false,
             disableTrackOnPause: true,
@@ -107,6 +125,11 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
           });
         });
         ensureCurrent();
+        // A fallback while produce() was negotiating is still part of this publication.
+        if (publishedTrack !== audioPipeline.track) {
+          await producer.replaceTrack({ track: audioPipeline.track });
+          ensureCurrent();
+        }
         deps.screenAudioProducer.current = producer;
         if (deps.forceMutedRef.current || !deps.screenDemandActiveRef.current) producer.pause();
         deps.setScreenShareHasAudio(true);
