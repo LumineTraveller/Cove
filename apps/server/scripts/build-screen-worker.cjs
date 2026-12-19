@@ -19,6 +19,67 @@ const binary = 'mediasoup-worker' + (platform === 'win32' ? '.exe' : '');
 const header = 'include/RTC/RTP/Codecs/AV1.hpp';
 const implementation = 'src/RTC/RTP/Codecs/AV1.cpp';
 
+// libuv 1.51 uses alloc_cb.len / 65536 datagrams per nonblocking read.
+// The extra slots belong to the read, never to an individual RTP packet.
+// Pin the callback and ring contracts as well as the libuv version.
+function prepareLinuxUdp(target, load) {
+  load('subprojects/libuv.wrap', 'c940eb25419f0539666a41fef58e5a65e98258f90cac41e5d01003b97f65a2c9');
+  load('src/RTC/PortManager.cpp', 'ab67190ff6913b1d2445893fb06d831ac0dcb71f30eeff8455ff3c7acfa8e587');
+  load('include/DepLibUring.hpp', '1300427249eca6d0230612ce65c875fa4f7b4139be2de4ab77f9a6a906ca1306');
+  fs.copyFileSync(path.join(server, 'native/screen-worker/UdpReceiveBatch.hpp'),
+    path.join(target, 'include/UdpReceiveBatch.hpp'));
+
+  const udp = 'src/handles/UdpSocketHandle.cpp';
+  fs.writeFileSync(path.join(target, udp), load(udp,
+    'bcf63f9138266f6c21a056d486c4a36b39ebb0a32d82f14609a5464674bca12b')
+    .replace('#include "handles/UdpSocketHandle.hpp"', '#include "handles/UdpSocketHandle.hpp"\n#include "UdpReceiveBatch.hpp"')
+    .replace('uint8_t ReadBuffer[ReadBufferSize];', 'uint8_t ReadBuffer[cove::UdpReceiveBatch::slots * ReadBufferSize];')
+    .replace('buf->len = ReadBufferSize;',
+      'buf->len = uv_udp_using_recvmmsg(this->uvHandle) ? sizeof(ReadBuffer) : ReadBufferSize;')
+    .replace('socket->OnUvRecv(nread, buf, addr, flags);',
+      `#ifdef MS_LIBURING_SUPPORTED
+		cove::udpBatch.receive(reinterpret_cast<const uint8_t*>(buf->base),
+		  nread > 0 ? static_cast<size_t>(nread) : 0,
+		  (flags & UV_UDP_MMSG_CHUNK) && !(flags & UV_UDP_PARTIAL), cove::submitPendingVideo);
+#endif
+		socket->OnUvRecv(nread, buf, addr, flags);
+#ifdef MS_LIBURING_SUPPORTED
+		cove::udpBatch.endCallback();
+#endif`)
+    .replace('send_libuv:', 'send_libuv:\n\tcove::udpBatch.finish(cove::submitPendingVideo);')
+    .replace('this->closed = true;',
+      `#ifdef MS_LIBURING_SUPPORTED
+	cove::udpBatch.finish(cove::submitPendingVideo);
+#endif
+	this->closed = true;`));
+
+  const router = 'src/RTC/Router.cpp';
+  fs.writeFileSync(path.join(target, router), load(router,
+    'c27a470c34c05f62076e976cdcca20edf9b0325d0f36041633ad3ab30d6d8852')
+    .replace('#include "DepLibUring.hpp"', '#include "DepLibUring.hpp"\n#include "UdpReceiveBatch.hpp"')
+    // Only the RTP dispatch, never a data channel or RTCP repair.
+    .replace(/(void Router::OnTransportProducerRtpPacketReceived\([\s\S]*?)DepLibUring::Submit\(\);/,
+      `$1if (producer->GetKind() == RTC::Media::Kind::VIDEO && !packet->HasMarker())
+					cove::udpBatch.videoFragment();
+				DepLibUring::Submit();`));
+
+  const ring = 'src/DepLibUring.cpp';
+  fs.writeFileSync(path.join(target, ring), load(ring,
+    'aded2e71dde6558f56e7108bcfac674696a9812ad98e796500c44827921b2045')
+    .replace('#include "DepLibUring.hpp"', '#include "DepLibUring.hpp"\n#include "UdpReceiveBatch.hpp"')
+    .replace('const socklen_t addrlen = Utils::IP::GetAddressLen(addr);',
+      `const socklen_t addrlen = Utils::IP::GetAddressLen(addr);
+	addr = cove::retainUdpAddress(addr, addrlen, userData->idx);`)
+    .replace('return DepLibUring::liburing->PrepareWrite(',
+      'cove::udpBatch.immediate();\n\treturn DepLibUring::liburing->PrepareWrite(')
+    .replace('const auto err = io_uring_submit(std::addressof(this->ring));',
+      `if (cove::udpBatch.defer(cove::udpBatch.candidate() ? DepLibUV::GetTimeUs() : 0,
+	      io_uring_sq_ready(&this->ring) < 64 && io_uring_sq_space_left(&this->ring) > 128 &&
+	      this->availableUserDataEntries.size() > 128))
+		return;
+	const auto err = io_uring_submit(std::addressof(this->ring));`));
+}
+
 function prepare(target) {
   const pkg = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
   if (pkg.name !== 'mediasoup' || pkg.version !== version)
@@ -48,6 +109,7 @@ function prepare(target) {
       filter: file => entry !== 'subprojects' || file.endsWith('.wrap') || path.basename(file) === 'subprojects',
     });
   }
+  if (platform === 'linux') prepareLinuxUdp(target, load);
   fs.copyFileSync(path.join(server, 'native/screen-worker/EnhancementFrames.hpp'),
     path.join(target, 'include/EnhancementFrames.hpp'));
   fs.writeFileSync(path.join(target, header), hpp

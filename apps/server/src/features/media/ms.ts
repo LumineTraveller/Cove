@@ -162,7 +162,14 @@ const CODECS = [
 /** Audio and bursts of fragmented video share one UDP socket. A single
  * high-rate key frame can exceed a 64 KiB receive queue while the worker
  * is scheduled out. This capacity is per listener, not per participant. */
-export async function openMediaListener(owner: Pick<T.Worker, 'createWebRtcServer'>) {
+export async function openMediaListener(
+  owner: Pick<T.Worker, 'createWebRtcServer'>,
+  linuxQueueMiB = process.platform === 'linux' ? process.env.COVE_LINUX_UDP_QUEUE_MIB : undefined,
+) {
+  // Linux accounts twice the SO_RCVBUF request in ss (rb). The host must
+  // allow at least half the requested queue in net.core.rmem_max. Keep the
+  // existing 1 MiB request on other platforms and unsized installations.
+  const queueMiB = linuxQueueMiB === '8' ? 8 : linuxQueueMiB === '4' ? 4 : 2;
   const listen = (recvBufferSize?: number) => owner.createWebRtcServer({
     listenInfos: [
       { protocol: 'udp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT, recvBufferSize },
@@ -170,7 +177,7 @@ export async function openMediaListener(owner: Pick<T.Worker, 'createWebRtcServe
     ],
   });
   try {
-    return await listen(1024 * 1024);
+    return await listen(queueMiB * 512 * 1024);
   } catch (error) {
     // Older or constrained hosts may deny SO_RCVBUF. A normal bind error
     // must still reach the existing startup and cleanup path immediately.

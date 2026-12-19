@@ -16,6 +16,22 @@ function deferred<TValue>() {
   return { promise, resolve };
 }
 
+test('Linux media queue sizes account for kernel overhead and only change UDP receive capacity', async () => {
+  for (const [value, requestMiB] of [['2', 1], ['4', 2], ['8', 4], ['-1', 1], ['64', 1], ['', 1]] as const) {
+    const owner = {
+      createWebRtcServer: (async ({ listenInfos }: T.WebRtcServerOptions) => {
+        const [udp, tcp] = listenInfos;
+        assert.equal(udp.recvBufferSize, requestMiB * 1024 ** 2);
+        assert.equal(udp.sendBufferSize, undefined);
+        assert.equal(tcp.recvBufferSize, undefined);
+        assert.equal(tcp.sendBufferSize, undefined);
+        return {} as T.WebRtcServer;
+      }) as T.Worker['createWebRtcServer'],
+    };
+    await openMediaListener(owner, value);
+  }
+});
+
 test('one shared media listener absorbs large UDP frames and only retries a rejected socket size', async () => {
   const attempts: T.WebRtcServerOptions[] = [];
   const opened = {} as T.WebRtcServer;
@@ -25,7 +41,7 @@ test('one shared media listener absorbs large UDP frames and only retries a reje
       if (attempts.length === 1) throw new Error('uv_recv_buffer_size() failed: permission denied');
       return opened;
     }) as T.Worker['createWebRtcServer'],
-  });
+  }, '2');
   assert.equal(listener, opened);
   assert.equal(attempts.length, 2);
   const [udp, tcp] = attempts[0].listenInfos;

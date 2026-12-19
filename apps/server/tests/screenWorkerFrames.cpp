@@ -3,6 +3,7 @@
 #include "../native/screen-worker/Av1NackClock.hpp"
 #include "../native/screen-worker/Av1Delivery.hpp"
 #include "../native/screen-worker/Av1LayerOpportunity.hpp"
+#include "../native/screen-worker/UdpReceiveBatch.hpp"
 #include <cassert>
 #include <vector>
 
@@ -351,7 +352,67 @@ static void verifySimpleAv1Refresh() {
   }
 }
 
+static void verifyReceiveBatch() {
+  cove::UdpReceiveBatch batch;
+  unsigned submitted = 0;
+  auto flush = [&] { ++submitted; };
+  std::uint8_t rtp[12] = {0x80, 45};
+  auto receive = [&] { batch.receive(rtp, sizeof(rtp), true, flush); };
+  auto fragment = [&](std::uint64_t us) {
+    receive();
+    batch.videoFragment();
+    assert(batch.defer(us, true));
+    batch.endCallback();
+  };
+  fragment(500);
+  ++rtp[3]; // A new sequence number in the same frame.
+  fragment(503);
+  assert(submitted == 0 && batch.queued());
+  batch.receive(nullptr, 0, false, flush); // MMSG_FREE, including a missing marker.
+  batch.finish(flush);
+  assert(submitted == 1 && !batch.queued());
+  fragment(1000);
+  ++rtp[7]; // Timestamp change.
+  fragment(1010);
+  ++rtp[11]; // SSRC change.
+  fragment(1020);
+  assert(submitted == 3);
+  rtp[1] = 111; // Sharing an Opus packet on the same UDP handle.
+  receive();
+  assert(submitted == 4 && !batch.defer(1030, true));
+  rtp[1] = 45;
+  fragment(2000);
+  receive();
+  assert(!batch.defer(2001, true)); // RTP marker or regular submit.
+  assert(!batch.queued());
+  fragment(3000);
+  receive();
+  batch.videoFragment();
+  assert(!batch.defer(3000 + cove::UdpReceiveBatch::budgetUs, true));
+  fragment(4000);
+  receive();
+  batch.videoFragment();
+  assert(!batch.defer(4001, false)); // Low ring capacity.
+  fragment(5000);
+  receive();
+  batch.immediate(); // A TCP write must retain its normal submit.
+  batch.videoFragment();
+  assert(!batch.defer(5010, true));
+  fragment(6000);
+  rtp[1] = 205;
+  receive();
+  assert(submitted == 5 && !batch.receiving()); // RTCP feedback.
+  rtp[1] = 45;
+  batch.receive(rtp, sizeof(rtp), false, flush);
+  batch.videoFragment();
+  assert(!batch.defer(7000, true)); // Single-read backend.
+  fragment(8000);
+  batch.finish(flush); // Closing a socket while processing a chunk.
+  assert(submitted == 6 && !batch.queued());
+}
+
 int main() {
+  verifyReceiveBatch();
   verifyAv1Nacks();
   verifyAv1Delivery();
   verifyAv1LayerBudget();
