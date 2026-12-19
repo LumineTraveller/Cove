@@ -257,6 +257,85 @@ test('an unsupported GPU encoding request cannot silently start a software share
   assert.match(f.alerts[0], /GPU 编码/);
 });
 
+test('a replacement AV1 worker can request a single refresh without reviving an old sender', async t => {
+  const f = fixture(t, false, ['video/AV1']);
+  const workers: EventTarget[] = [];
+  f.replace('Worker', class extends EventTarget {
+    constructor() {
+      super();
+      workers.push(this);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: 'ready' })));
+    }
+    terminate() {}
+  });
+  f.replace('RTCRtpScriptTransform', class {});
+  const errors: Error[] = [];
+  const owner = new AbortController();
+  t.after(() => owner.abort());
+  const guard = createAv1ScreenSender(owner.signal, error => errors.push(error));
+  await guard.ready;
+  const requests: unknown[] = [];
+  guard.bind({
+    transform: null,
+    getParameters: () => ({ encodings: [{ active: true }] }),
+    setParameters: async (_: unknown, options: unknown) => { requests.push(options); },
+  } as unknown as RTCRtpSender, {});
+  const tell = (worker: number, data: string) =>
+    workers[worker].dispatchEvent(new MessageEvent('message', { data }));
+  tell(0, 'keyframe-with-sequence');
+  tell(0, 'request-keyframe');
+  assert.equal(requests.length, 0);
+  tell(0, 'failed');
+  await Promise.resolve();
+  tell(0, 'request-keyframe');
+  assert.equal(requests.length, 0);
+  tell(1, 'request-keyframe');
+  await Promise.resolve();
+  tell(1, 'request-keyframe');
+  tell(1, 'keyframe-with-sequence');
+  owner.abort();
+  tell(1, 'request-keyframe');
+  assert.deepEqual(requests, [{ encodingOptions: [{ keyFrame: true }] }]);
+  assert.deepEqual(errors, []);
+});
+
+test('only the 30 FPS sender provides the last accepted AV1 reference to its replacement', async t => {
+  const f = fixture(t, false, ['video/AV1']);
+  const workers: EventTarget[] = [];
+  const options: { trackWrites?: true; previous?: unknown }[] = [];
+  f.replace('Worker', class extends EventTarget {
+    constructor() {
+      super();
+      workers.push(this);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: 'ready' })));
+    }
+    terminate() {}
+  });
+  f.replace('RTCRtpScriptTransform', class {
+    constructor(_worker: Worker, params: (typeof options)[number]) { options.push(params); }
+  });
+  for (const fps of [30, 60, 120]) {
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const guard = createAv1ScreenSender(controller.signal, error => { throw error; }, fps);
+    await guard.ready;
+    const first = workers.at(-1)!;
+    guard.bind({ transform: null } as unknown as RTCRtpSender, {});
+    assert.equal(options.at(-1)?.trackWrites, fps === 30 ? true : undefined);
+    const previous = { source: 333, id: 72, at: performance.timeOrigin + performance.now() };
+    if (fps === 30) {
+      for (const id of [71, 72]) first.dispatchEvent(new MessageEvent('message', {
+        data: { type: 'forwarded', value: { ...previous, id } },
+      }));
+    }
+    first.dispatchEvent(new MessageEvent('message', { data: 'failed' }));
+    assert.notEqual(workers.at(-1), first);
+    assert.deepEqual(options.at(-1)?.previous, fps === 30 ? previous : undefined);
+    assert.equal(options.at(-1)?.trackWrites, undefined);
+    controller.abort();
+  }
+});
+
 test('the GPU sender stops on a reported WebRTC software fallback without restarting a worker', async t => {
   const f = fixture(t, false, ['video/AV1']);
   t.mock.timers.enable({ apis: ['setTimeout'] });

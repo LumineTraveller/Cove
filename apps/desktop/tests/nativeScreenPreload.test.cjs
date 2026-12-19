@@ -23,7 +23,8 @@ function bridge(enabled = true, options = {}) {
     ipcRenderer: ipc, sharedTexture: options.sharedTexture === false ? {} : {
       setSharedTextureReceiver: callback => { receiver = callback; }, subtle: options.subtle,
     } };
-  vm.runInNewContext(source, { require: name => { assert.equal(name, 'electron'); return electron; }, exports: {},
+  const world = vm.runInNewContext(source + '\n;globalThis', {
+    ...(options.page ?? {}), require: name => { assert.equal(name, 'electron'); return electron; }, exports: {},
     process: { platform: options.platform ?? 'win32', env: {}, versions: options.versions ?? { electron: '44.0.0' }, argv: [
       ...(enabled ? ['--cove-native-gpu-capture=1'] : []), ...(options.argv ?? []),
       ...(options.cpuFrameTiming ? ['--cove-native-cpu-frame-timing=1'] : []),
@@ -32,11 +33,40 @@ function bridge(enabled = true, options = {}) {
     clearTimeout: key => { timers.delete(key); timerDelays.delete(key); },
     console, Uint8Array, Buffer, VideoFrame, performance: options.performance,
     ...(options.Promise ? { Promise: options.Promise } : {}) });
-  return { api: api.coveNativeScreen, activity: api.coveScreenShareActivity, ipc, calls, sent, events, cpuFrames, timers, timerDelays, receive: (...args) => receiver(...args),
+  return { world, capture: api.coveScreenAudio, api: api.coveNativeScreen, activity: api.coveScreenShareActivity, ipc, calls, sent, events, cpuFrames, timers, timerDelays, receive: (...args) => receiver(...args),
     receiveCpu: (...args) => ipc.listeners('cove:native-screen:cpu-frame')[0]({}, ...args),
     receiveCachedGpu: (...args) => ipc.listeners('cove:native-screen:cached-gpu-frame')[0]({}, ...args),
     hasReceiver: () => Boolean(receiver), hasCpuReceiver: () => ipc.listenerCount('cove:native-screen:cpu-frame') > 0 };
 }
+test('screen audio input uses its own same-window ticket and releases unused tickets', () => {
+  const messages = new EventEmitter();
+  let serial = 0;
+  const f = bridge(true, { page: {
+    location: { protocol: 'file:' }, origin: 'file://', crypto: { randomUUID: () => 'ticket-' + ++serial },
+    addEventListener: messages.on.bind(messages), removeEventListener: messages.off.bind(messages),
+  } });
+  const sent = [];
+  f.ipc.postMessage = (...args) => sent.push(args);
+  const port = { close() {} };
+  const lease = f.capture.openInput(21);
+  const event = { source: f.world, origin: 'null', data: { screenInput: lease.ticket }, ports: [port] };
+  for (const wrong of [{ source: {} }, { origin: 'http://test.invalid' }, { ports: [] },
+    { data: { screenOutput: lease.ticket } }, { data: { screenInput: 'different' } }])
+    messages.emit('message', { ...event, ...wrong });
+  assert.equal(sent.length, 0);
+  messages.emit('message', event);
+  messages.emit('message', event);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], 'cove:screen-audio:input');
+  assert.equal(sent[0][1], 21);
+  assert.equal(sent[0][2][0], port);
+  const unused = f.capture.openInput(22);
+  unused.close();
+  messages.emit('message', { ...event, data: { screenInput: unused.ticket } });
+  assert.equal(sent.length, 1);
+  assert.equal(messages.listenerCount('message'), 0);
+  assert.equal(bridge(true, { platform: 'darwin' }).capture.openInput, undefined);
+});
 test('screen-share activity works without a native backend and releases only its own token once', () => {
   const f = bridge(false), one = f.activity.acquire(), two = f.activity.acquire();
   one(); one(); two();
@@ -53,6 +83,41 @@ test('screen sound requests only a playback lifetime token, never a target proce
     ['cove:screen-share:audio-clock', 1, true], ['cove:screen-share:audio-clock', 1, false],
   ]);
 });
+test('screen audio accepts a single self-posted port on a packaged file page or a same-origin development page', () => {
+  const channel = 'cove:screen-audio:output';
+  assert.equal(bridge().activity.openScreenOutput, undefined);
+  for (const protocol of ['file:', 'https:']) {
+    const messages = new EventEmitter();
+    const origin = protocol === 'file:' ? 'file://' : 'https://test.invalid';
+    const f = bridge(true, { argv: ['--cove-native-screen-hardware-av1=1'], page: {
+      location: { protocol }, origin, crypto: { randomUUID: () => 'local-ticket' },
+      addEventListener: messages.on.bind(messages), removeEventListener: messages.off.bind(messages),
+    } });
+    const opened = [], replies = [];
+    f.ipc.postMessage = (...args) => opened.push(args);
+    const lease = f.activity.openScreenOutput(value => replies.push(value));
+    const port = { close() {} };
+    const transfer = { source: f.world, origin: protocol === 'file:' ? 'null' : origin,
+      data: { screenOutput: lease.ticket }, ports: [port] };
+    for (const wrong of [{ source: {} }, { origin: 'https://other.invalid' }, { ports: [] },
+        { data: { screenOutput: 'other' } }, ...(protocol === 'https:' ? [{ origin: 'null' }] : [])])
+      messages.emit('message', { ...transfer, ...wrong });
+    assert.equal(opened.length, 0);
+    messages.emit('message', transfer);
+    messages.emit('message', transfer);
+    assert.deepEqual(opened.map(([name, id, ports]) => [name, id, ...ports]), [[channel, 1, port]]);
+    f.ipc.emit(channel, {}, 2, 'stale');
+    f.ipc.emit(channel, {}, 1, 'active');
+    lease.close();
+    lease.close();
+    f.ipc.emit(channel, {}, 1, 'late');
+    assert.deepEqual(replies, ['active']);
+    assert.equal(f.sent.filter(m => m[2] === 'close').length, 1);
+    assert.equal(messages.listenerCount('message'), 0);
+    assert.equal(f.ipc.listenerCount(channel), 0);
+  }
+});
+
 const metadata = { requestId: 'native_request_1', sessionId: 'session-1234', slot: 0, serial: 1,
   width: 64, height: 64, timestamp: 1000, refresh: false };
 const cpuMetadata = { ...metadata, storage: 'cpu', pixelFormat: 'nv12', colorSpace: 'bt709-limited' };

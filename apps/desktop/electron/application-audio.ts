@@ -1,7 +1,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import path from 'node:path';
-import { app, type WebContents } from 'electron';
+import { app, type MessagePortMain, type WebContents } from 'electron';
 import { PcmChunkQueue, SCREEN_PCM_QUEUE_MAX_BYTES } from './pcmChunkQueue';
 import { WindowsScreenAudioCapture } from './windowsScreenAudioCapture';
 
@@ -97,11 +97,60 @@ export class ApplicationAudioCaptureController {
   private inFlightSequence: number | null = null;
   private readonly legacy: boolean;
   private flushTimer: NodeJS.Timeout | null = null;
+  private generation = 0;
+  private route?: {
+    port: MessagePortMain;
+    state: 'draining' | 'ready' | 'live';
+    timer: ReturnType<typeof setTimeout>;
+  };
+
+  get screenSession() {
+    return this.profile === 'screen' && this.capture ? this.generation : undefined;
+  }
+
+  // Move the existing, authorized capture at a packet boundary. No PCM
+  // reaches the new port until the old callback has consumed its last
+  // credit and the worker has taken ownership of the *same* track.
+  attachScreenPort(owner: WebContents, session: unknown, port: MessagePortMain) {
+    if (this.route || session === undefined || session !== this.screenSession ||
+        this.owner !== owner || owner.isDestroyed()) {
+      port.close();
+      return;
+    }
+    const release = () => {
+      if (this.route?.port !== port) return;
+      this.releasePort();
+      this.flush();
+    };
+    this.route = { port, state: 'draining', timer: setTimeout(release, 100) };
+    port.once('close', release);
+    port.on('message', ({ data }: { data: unknown }) => {
+      const route = this.route;
+      if (!route || route.port !== port || owner !== this.owner) return;
+      if (route.state === 'ready' && data === 'reading') {
+        clearTimeout(route.timer);
+        route.state = 'live';
+        this.flush();
+      } else if (route.state === 'live') this.acknowledge(owner, data, port);
+    });
+    port.start();
+    this.flush();
+  }
+
+  private releasePort() {
+    const route = this.route;
+    if (!route) return;
+    this.route = undefined;
+    clearTimeout(route.timer);
+    if (route.state === 'live') this.inFlightSequence = null;
+    route.port.close();
+  }
 
   private bindCapture(owner: WebContents, capture: { stop(): void }) {
     this.stop();
     this.capture = capture;
     this.owner = owner;
+    this.generation++;
     if (this.profile !== 'screen')
       this.flushTimer = setInterval(() => this.flush(), this.legacy ? 40 : 10);
   }
@@ -175,6 +224,7 @@ export class ApplicationAudioCaptureController {
           console.error('[screen-audio] 采集停止', error);
           this.stop();
         });
+      return this.capture === capture ? this.screenSession : undefined;
     } catch (error) {
       if (this.capture === capture) this.stop();
       throw error;
@@ -182,6 +232,7 @@ export class ApplicationAudioCaptureController {
   }
 
   stop() {
+    this.releasePort();
     if (this.flushTimer) clearInterval(this.flushTimer);
     this.flushTimer = null;
     this.queued = [];
@@ -200,13 +251,27 @@ export class ApplicationAudioCaptureController {
     if (!owner) return;
     if (owner.isDestroyed()) { this.stop(); return; }
     if (!this.legacy) {
-      // One IPC message in flight. Preload acknowledges after the renderer's
-      // callback, so the bounded queue retains only recent PCM during UI stalls.
+      // One in flight across both routes. Fall back to the original IPC
+      // listener on an unsupported transfer or a closed worker.
       if (this.inFlightSequence !== null) return;
+      const route = this.route;
+      if (route && route.state !== 'live') {
+        if (route.state === 'ready') return;
+        route.state = 'ready';
+        try { route.port.postMessage('ready'); return; }
+        catch { this.releasePort(); }
+      }
       const chunk = this.boundedQueue.drain();
       if (!chunk) return;
-      this.inFlightSequence = ++this.sequence;
-      owner.send(this.chunkChannel, chunk, this.inFlightSequence);
+      const sequence = this.inFlightSequence = ++this.sequence;
+      if (route?.state === 'live') {
+        try { route.port.postMessage([chunk, sequence]); return; }
+        catch {
+          this.releasePort();
+          this.inFlightSequence = sequence;
+        }
+      }
+      owner.send(this.chunkChannel, chunk, sequence);
       return;
     }
     if (!this.queued.length) return;
@@ -218,7 +283,9 @@ export class ApplicationAudioCaptureController {
     owner.send(this.chunkChannel, new Uint8Array(chunk));
   }
 
-  acknowledge(owner: WebContents, sequence: unknown) {
+  acknowledge(owner: WebContents, sequence: unknown, port?: MessagePortMain) {
+    const active = this.route?.state === 'live' ? this.route.port : undefined;
+    if (active !== port) return;
     // Late ACKs after stop/restart, forged ACKs and other windows cannot release
     // the current capture's credit. The sequence never resets across starts.
     if (owner !== this.owner || !Number.isSafeInteger(sequence) || sequence !== this.inFlightSequence) return;

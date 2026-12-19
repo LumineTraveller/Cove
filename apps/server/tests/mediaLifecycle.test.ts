@@ -33,6 +33,101 @@ function producer(id = 'producer') {
   return result;
 }
 
+test('a screen repair needs fresh NACKs, a current subscription and the publisher cooldown', async t => {
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  const origin = createPeer('repair-source');
+  origin.roomId = 'room';
+  const screen = producer('repair-video');
+  screen.kind = 'video';
+  screen.appData.type = 'screen';
+  origin.producers.set(screen.id, screen as never);
+  const s = setup(t, {
+    findProducerOwner: id => id === screen.id
+      ? { peer: origin, producer: screen as never, socketId: 'repair-source' } : null,
+  });
+  t.after(() => peers.delete('repair-source'));
+  let calls = 0;
+  let nacks = 1;
+  const viewer = {
+    id: 'mine', kind: 'video', producerId: screen.id, closed: false, paused: false, producerPaused: false,
+    getStats: async () => [{ nackCount: nacks }],
+    requestKeyFrame: async () => { ++calls; },
+  };
+  s.peer.consumers.set(viewer.id, viewer as never);
+  const repair = (consumerId = viewer.id) => s.handlers.get('ms:request-screen-keyframe')!({ consumerId });
+  await repair('other');
+  viewer.paused = true;
+  await repair();
+  viewer.paused = false;
+  origin.roomId = 'another';
+  await repair();
+  origin.roomId = 'room';
+  await repair();
+  assert.equal(calls, 0);
+  now += 3001;
+  nacks = 4;
+  await Promise.all([repair(), repair()]);
+  assert.equal(calls, 1);
+  const second = { ...viewer, id: 'second' };
+  s.peer.consumers.set(second.id, second as never);
+  await repair(second.id);
+  assert.equal(calls, 1, 'two consumers cannot double the publication rate');
+  now += 3001;
+  await repair();
+  assert.equal(calls, 1, 'cannot reuse old loss evidence');
+  now += 3001;
+  const pending = deferred<{ nackCount: number }[]>();
+  viewer.getStats = () => pending.promise;
+  const stale = repair();
+  s.peer.consumers.delete(viewer.id);
+  pending.resolve([{ nackCount: 12 }]);
+  await stale;
+  assert.equal(calls, 1);
+  await repair(second.id);
+  assert.equal(calls, 2);
+});
+
+test('startup repair is limited to a recent AV1 enhancement layer transition on the current desktop', async t => {
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  const origin = createPeer('svc-origin');
+  origin.roomId = 'room';
+  t.after(() => peers.delete('svc-origin'));
+  const screen = Object.assign(producer('layered'), { kind: 'video',
+    rtpParameters: { codecs: [{ mimeType: 'video/AV1' }], encodings: [{ scalabilityMode: 'L1T2' }] } });
+  screen.appData.type = 'screen';
+  origin.producers.set(screen.id, screen as never);
+  const s = setup(t, {
+    mediaRouter: { canConsume: () => true } as any,
+    findProducerOwner: () => ({ peer: origin, producer: screen as never, socketId: 'svc-origin' }),
+  });
+  let calls = 0;
+  const viewer = Object.assign(new EventEmitter(), {
+    id: 'first', kind: 'video', type: 'svc', producerId: screen.id, appData: {}, rtpParameters: {},
+    observer: new EventEmitter(), closed: false, paused: false, producerPaused: false, close() {},
+    currentLayers: { spatialLayer: 0, temporalLayer: 1 },
+    getStats: async () => [{ packetCount: 120, packetsLost: 0, nackCount: 0, score: 10 }],
+    requestKeyFrame: async () => { ++calls; },
+  });
+  s.peer.recvTransport = { closed: false, consume: async () => viewer } as any;
+  await s.handlers.get('ms:consume')!({ producerId: screen.id, rtpCapabilities: {} },
+    (r: any) => assert.equal(r.id, viewer.id));
+  const repair = () => s.handlers.get('ms:request-screen-keyframe')!({ consumerId: viewer.id, reason: 'startup' });
+  await repair();
+  viewer.observer.emit('layerschange', { spatialLayer: 0, temporalLayer: 0 });
+  await repair();
+  assert.equal(calls, 0);
+  viewer.observer.emit('layerschange', viewer.currentLayers);
+  now += 300;
+  await Promise.all([repair(), repair()]);
+  assert.equal(calls, 1);
+  now += 3_100;
+  viewer.observer.emit('layerschange', viewer.currentLayers);
+  await repair();
+  assert.equal(calls, 1, 'later switches never re-arm the startup allowance');
+});
+
 test('screen closure only forwards replacement intent matching its registered publication', async t => {
   const s = setup(t, { onDemandMediaType: () => 'screen', isSharingScreen: () => false });
   const screen = producer('screen');

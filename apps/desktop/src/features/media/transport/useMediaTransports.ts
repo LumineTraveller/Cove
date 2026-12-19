@@ -17,9 +17,10 @@ import {
   RemoteScreen,
   AvailableScreen,
 } from '../desktopMediaSupport';
-import { ScreenTransportUnavailable, supportScreenUplink, waitForScreenTransport } from './screenUplink';
+import { microphoneEchoMode } from '../microphone/microphoneEcho';
+import { screenUplinkDevices, ScreenTransportUnavailable, supportScreenUplink, waitForScreenTransport } from './screenUplink';
 import { awaitingScreenVideo, screenDownlink, supportScreenDownlink } from './screenDownlink';
-import { immediateScreenAccepted, immediateScreens, screenPlayoutOffer, supportsImmediateScreen, type ReceiverMode } from './screenPlayout';
+import { immediateScreenAccepted, immediateScreens, repairingScreenVideo, screenPlayoutOffer, supportsImmediateScreen, type ReceiverMode } from './screenPlayout';
 import { checkAv1ScreenPublication } from '../screen/createAv1ScreenSender';
 import { prepareScreenReceiver } from '../screen/screenInteractivePlayback';
 import { AudioPlayoutPolicy, readAudioPlayoutMode } from './audioPlayoutPolicy';
@@ -86,6 +87,7 @@ export interface useMediaTransportsDependencies {
     playbackGain?: () => number,
   ) => void;
   readonly audioCtxRef: import('react').MutableRefObject<AudioContext | null>;
+  readonly rawAudioRef?: import('react').MutableRefObject<MediaStream | null>;
   readonly masterOutputVolumeRef: import('react').MutableRefObject<number>;
   readonly startMeters: () => void;
   readonly screenStreams: import('react').MutableRefObject<Map<string, MediaStream>>;
@@ -187,7 +189,10 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       };
       bindSend(st);
       if (sendParams.primaryScreen === 1) {
-        supportScreenUplink(st, async (current, fail) => {
+        const screenDevice = screenUplinkDevices(device, caps, () => new Device());
+        supportScreenUplink(st, async (current, fail, videoCeiling) => {
+          // Load only the screen profile, in parallel with server signalling.
+          const profile = screenDevice(videoCeiling);
           const params = await emitAsync<Record<string, unknown>>(deps.socket, 'ms:create-transport', {
             direction: 'send', purpose: 'screen', primary: true,
           });
@@ -196,9 +201,10 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
               deps.socket.emit('ms:close-screen-transport', { transportId: params.id });
           };
           try {
+            const selected = await profile;
             if (!current() || typeof params.id !== 'string' || !params.id || params.id === st.id || params.purpose !== 'screen')
               throw new Error('共享通道不可用');
-            const upload = device.createSendTransport(params as never);
+            const upload = selected.createSendTransport(params as never);
             try { bindSend(upload); } catch (error) { upload.close(); throw error; }
             const context = {
               transport: upload, capability: params.iceRestart, ownerSocketId,
@@ -342,7 +348,9 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         createdStream.removeTrack(createdConsumer.track);
         if (deps.screenStreams.current.get(peerId) !== createdStream) return;
         if (createdStream.getTracks().length === 0) deps.screenStreams.current.delete(peerId);
-        if (createdStream.getVideoTracks().length === 0)
+        const previous = createdConsumer.track;
+        if (!createdStream.getVideoTracks().length &&
+            !createdStream.getAudioTracks().some(audio => repairingScreenVideo(audio, previous)))
           deps.setRemoteScreen(current => current?.stream === createdStream ? null : current);
       };
       const cleanup = () => {
@@ -387,15 +395,22 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         const adaptive = isScreenMedia && receiverMode !== 'native' && readAudioPlayoutMode() === 'adaptive';
         const immediate = adaptive && !receiverMode && appData?.type === 'screen' && kind === 'video' &&
           supportsImmediateScreen(deps.ensureAudioCtx);
-        const params = await emitAsync<Record<string, unknown>>(deps.socket, 'ms:consume', {
+        const request = emitAsync<Record<string, unknown>>(deps.socket, 'ms:consume', {
           producerId,
           rtpCapabilities: device.rtpCapabilities,
           ...(rt !== voice ? { screenTransportId: rt.id } : {}),
           ...(immediate ? { immediateScreen: 1 } : {}),
         });
 
+        // The normal GPU route bypasses the transform. Do not start a
+        // redundant decoder there, or bind a worker to a stale consumer.
+        const preparing = adaptive && !immediate
+          ? prepareScreenReceiver(kind, request.then(p => p?.rtpParameters, () => undefined))
+          : undefined;
+        const params = await request;
         serverConsumerId = typeof params.id === 'string' ? params.id : undefined;
         if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
+          void preparing?.then(p => p?.dispose());
           cleanup();
           return false;
         }
@@ -409,7 +424,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
             : 'mic';
         const direct = immediateScreenAccepted(immediate, params);
         if (adaptive && !direct) {
-          presentation = await prepareScreenReceiver(kind, params.rtpParameters);
+          presentation = await (preparing ?? prepareScreenReceiver(kind, params.rtpParameters));
           if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
             cleanup();
             return false;
@@ -482,6 +497,16 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
                 deps.screenReceiveVolumeRef.current,
                 new Audio(),
                 deps.masterOutputGain.current ?? context.destination,
+                {
+                  allowed() {
+                    // Browser-only AEC does not see playback outside Chromium.
+                    const mic = deps.rawAudioRef?.current;
+                    return deps.selectedAudioOutputRef.current === 'default' &&
+                      (!mic || microphoneEchoMode(mic) === 'all');
+                  },
+                  verify: () => policy.screenOutputAvailable(`screen-${peerId}`, consumer.id),
+                  canFollow: () => policy.canFollowScreenOutput(`screen-${peerId}`, consumer.id),
+                },
               );
               presentation?.register(consumer.track, output);
               deps.remoteAudioOutputs.current.set(consumer.id, output);

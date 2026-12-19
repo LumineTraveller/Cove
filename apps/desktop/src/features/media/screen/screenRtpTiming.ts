@@ -9,7 +9,7 @@ class ArrivalDelay {
 
   constructor(private limit: number, private windowMs: number, private minimum = 1) {}
 
-  observe(now: number, mediaMs: number) {
+  observe(now: number, mediaMs: number, playing = false) {
     this.ms = Math.max(0, this.ms + (now - (this.arrival ?? now)) - mediaMs * 1.001);
     this.arrival = now;
     if (this.ms <= this.limit) {
@@ -18,7 +18,11 @@ class ArrivalDelay {
       return false;
     }
     this.since ??= now;
-    return ++this.count >= this.minimum && now - this.since >= this.windowMs;
+    // A video keyframe can delay a complete series of Opus packets at
+    // the same bottleneck. If the actual output confirms it is consuming
+    // those packets, let this one train drain. No packet is held here.
+    const horizon = playing && this.ms < 80 ? 320 : this.windowMs;
+    return ++this.count >= this.minimum && now - this.since >= horizon;
   }
 
   reset(now: number) {
@@ -73,13 +77,13 @@ export class ScreenRtpTiming {
     if (ticksPerMs === 48) this.audioDelay = new ArrivalDelay(36, 90);
   }
 
-  observe(timestamp: number, now: number) {
+  observe(timestamp: number, now: number, playing = false) {
     const ticks = this.last === undefined ? 0 : (timestamp - this.last) | 0;
     if (this.last !== undefined && (ticks <= 0 || ticks > this.ticksPerMs * 1_000)) return null;
     this.last = timestamp;
     const deltaMs = ticks / this.ticksPerMs;
     this.elapsed += deltaMs;
-    if (this.audioDelay?.observe(now, deltaMs)) return null;
+    if (this.audioDelay?.observe(now, deltaMs, playing)) return null;
     return { timestampUs: Math.round(this.elapsed * 1_000), ticks };
   }
 }
@@ -94,25 +98,91 @@ export class ScreenRtpReorder<T extends { timestamp: number }> {
   private step = 0;
   private previousStep = 0;
   private olderStep = 0;
+  private firstAudioPacket?: T;
+  private prerollEnd?: number;
   private readonly waiting: T[] = [];
   private readonly recent: number[] = [];
   private slot = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private endOfBatch?: ReturnType<typeof setTimeout>;
+  private previousVideoAt?: number;
   private closed = false;
 
   constructor(
     private readonly audio: boolean,
     private readonly copy: (frame: T) => T,
     private readonly deliver: (frame: T) => void,
+    private readonly shortOpus?: (frame: T) => boolean,
+    private readonly audioHeadroom?: (frame: T, ticks: number, opened: number, next?: T) => number,
   ) {}
+
+  // A running transform still forwards native audio while a decoder is
+  // being reopened. Its latest timestamp disambiguates a missing first
+  // packet from an intentional clock change. This is only a reorder
+  // boundary; the decoder still starts its own timeline at zero.
+  resumeAfter(timestamp: number) {
+    if (this.closed || !this.audio || this.last !== undefined || this.firstAudioPacket) return;
+    this.prerollEnd = this.last = timestamp;
+    this.step = 480;
+  }
 
   push(frame: T) {
     if (this.closed) return;
+    if (this.prerollEnd !== undefined) {
+      const ticks = (frame.timestamp - this.prerollEnd) | 0;
+      // Same bounded history as duplicate detection. An older packet
+      // from pre-roll must not rewind the new decoder during a restart.
+      if (ticks >= -32 * 480 && ticks <= 0 && ticks % 480 === 0) return;
+      if (ticks > 32 * 480 || ticks < 0) this.prerollEnd = undefined;
+    }
+    if (this.audio && this.last === undefined && this.shortOpus) {
+      // A 10 ms stream needs two packets before the worklet can play.
+      // Order that first pair before choosing a clock origin. Otherwise a
+      // reversed first pair on resubscription looks like a clock reset.
+      // A 20 ms packet can start on its own and must not wait.
+      const first = this.firstAudioPacket;
+      if (first) {
+        const step = (frame.timestamp - first.timestamp) | 0;
+        if (!step) return; // a duplicate cannot complete the pair
+        this.firstAudioPacket = undefined;
+        if (step < 0 && step >= -32 * 480 && step % 480 === 0 && this.shortOpus(frame)) {
+          if (step >= -7 * 480) {
+            this.prerollEnd = (frame.timestamp - 480) >>> 0;
+            this.emit(frame);
+            if (!this.closed) this.push(first);
+          } else {
+            // A held pre-roll batch can be released behind the first
+            // current packet. Old samples still belong to WebRTC.
+            this.prerollEnd = (first.timestamp - 480) >>> 0;
+            this.emit(first);
+          }
+          return;
+        }
+        this.prerollEnd = (first.timestamp - 480) >>> 0;
+        this.emit(first);
+        if (this.closed) return;
+      } else if (this.shortOpus(frame)) {
+        this.step = 480;
+        this.firstAudioPacket = this.copy(frame);
+        return;
+      }
+    }
     const relative = this.last === undefined ? 0 : (frame.timestamp - this.last) | 0;
     // A retransmission can complete after one or more newer frames. Ignore
     // only a timestamp this decoder actually saw, not an unknown clock jump.
     if (relative <= 0 && this.recent.includes(frame.timestamp)) return;
-    if (!this.waiting.length && !this.hole(relative)) {
+    let burst = false;
+    if (!this.audio) {
+      // A large RTP step following an idle capture is real. Several
+      // pictures arriving much earlier than their timestamp spacing can
+      // instead be a packet batch released behind a late keyframe.
+      const now = performance.now();
+      burst = this.previousVideoAt !== undefined && this.step > 0 &&
+        relative > this.step * 3.5 && relative <= this.step * 8.5 &&
+        (now - this.previousVideoAt) * 90 + this.step * 1.5 < relative;
+      this.previousVideoAt = now;
+    }
+    if (!this.waiting.length && !burst && !this.hole(relative)) {
       this.emit(frame);
       return;
     }
@@ -122,25 +192,55 @@ export class ScreenRtpReorder<T extends { timestamp: number }> {
       this.emit(frame);
       while (this.waiting.length && !this.hole((this.waiting[0].timestamp - this.last!) | 0))
         this.emit(this.waiting.shift()!);
-      if (!this.waiting.length) clearTimeout(this.timer);
+      if (!this.waiting.length) this.stopTimers();
       return;
     }
     // Keep the deadline of the first hole even when more packets arrive.
     if (!this.waiting.length) {
-      const timeout = this.audio ? (relative === 3 * this.step ? 4 : 8) : 18;
-      this.timer = setTimeout(this.flush, timeout);
+      // A missing pair can arrive in the same short reorder window as
+      // a single slot. Larger gaps get only a turn to drain a packet batch.
+      const timeout = this.audio ? (relative >= 4 * this.step ? 4 : 8) : burst ? 0 : 18;
+      const room = this.audio && this.step === 480 && relative <= 1920 && this.audioHeadroom;
+      if (room) {
+        // Start with the ordinary loss deadline. Only use time already
+        // gained when consecutive packets arrived ahead of the RTP clock.
+        const opened = performance.now();
+        this.timer = setTimeout(() => {
+          const [head, next] = this.waiting;
+          if (head && ((head.timestamp - this.last!) | 0) === relative) {
+            const extra = room(head, relative, opened, next);
+            const left = opened + Math.min(16, timeout + extra) - performance.now();
+            if (extra > 0 && left >= 1) {
+              this.timer = setTimeout(this.flush, left);
+              return;
+            }
+          }
+          this.flush();
+        }, timeout);
+      } else this.timer = setTimeout(this.flush, timeout);
     }
     this.waiting.push(this.copy(frame));
     this.waiting.sort((a, b) => (a.timestamp - b.timestamp) | 0);
-    if (this.waiting.length >= 3) this.flush();
+    // A paced video burst can release four or more 10 ms audio
+    // packets together, with the final packet first. Keep the original
+    // deadline. Flush immediately when the missing head arrives.
+    if (this.audio) {
+      if (this.waiting.length >= (this.step === 480 ? 8 : 3)) this.flush();
+    } else if (this.waiting.length >= 8) this.flush();
+    else if (this.waiting.length === 3) {
+      // A late head can be the fourth callback of this same delivery.
+      // Give it the rest of this turn, never another reorder window.
+      this.endOfBatch = setTimeout(this.flush, 0);
+    }
   }
 
   private hole(ticks: number) {
     // Video can alternate between 720 and 810 ticks at 120 fps.
     // Opus has an exact sample count per packet.
     if (this.step <= 0) return false;
-    if (this.audio) return ticks === 2 * this.step || (this.step === 480 && ticks === 3 * this.step);
-    return ticks >= this.step * 1.5 && ticks <= this.step * 3.5;
+    if (this.audio) return ticks === 2 * this.step || (this.step === 480 &&
+      ticks > 2 * 480 && ticks <= 8 * 480 && ticks % 480 === 0);
+    return ticks >= this.step * 1.5 && ticks <= this.step * (this.waiting.length ? 8.5 : 3.5);
   }
 
   private emit(frame: T) {
@@ -178,14 +278,21 @@ export class ScreenRtpReorder<T extends { timestamp: number }> {
     this.step = ticks;
   }
 
-  private readonly flush = () => {
+  private stopTimers() {
     clearTimeout(this.timer);
+    clearTimeout(this.endOfBatch);
+    this.timer = this.endOfBatch = undefined;
+  }
+
+  private readonly flush = () => {
+    this.stopTimers();
     while (this.waiting.length) this.emit(this.waiting.shift()!);
   };
 
   close() {
     this.closed = true;
-    clearTimeout(this.timer);
+    this.stopTimers();
+    this.firstAudioPacket = undefined;
     this.waiting.length = 0;
     this.recent.length = 0;
   }
@@ -199,11 +306,33 @@ export class ScreenRtpFlow {
   private spacing = 0;
   private resumeAt?: number;
   private count = 0;
+  private proof?: { since: number; sequence: number; toc: number; packets: number };
 
-  observe(now: number, audioTimestamp?: number): boolean {
+  get verifyingAudio() { return this.proof !== undefined; }
+
+  // The decoder already handed off to WebRTC. Only a short, verified
+  // loss on an active 10 ms stream is eligible for one earlier retry.
+  afterAudioGap(timestamp: number, sequence: number, toc: number) {
+    if (timestamp === this.rtp && this.last !== undefined && this.spacing >= 960 &&
+        this.spacing <= 2880 && this.spacing % 480 === 0 && opusPacketSamples(toc) === 480)
+      this.proof = { since: this.last, sequence, toc, packets: 0 };
+  }
+
+  observe(now: number, audioTimestamp?: number, sequence?: number, toc?: number): boolean | 'audio-running' {
     const spacing = audioTimestamp !== undefined && this.rtp !== undefined ?
       (audioTimestamp - this.rtp) | 0 : 0;
     this.rtp = audioTimestamp;
+    const proof = this.proof;
+    let warm = false;
+    if (proof) {
+      const elapsed = now - proof.since;
+      const count = ++proof.packets;
+      // Require 100 ms of fresh packets at the source rate. A burst
+      // draining in one task, format change or new gap cancels the proof.
+      if (spacing !== 480 || sequence !== ((proof.sequence + count) & 0xffff) ||
+          toc !== proof.toc || Math.abs(elapsed - count * 10) > 25) this.proof = undefined;
+      else warm = elapsed >= 100 && count >= 10;
+    }
     if (this.last === undefined || now - this.last >= 500) {
       this.count = 0;
       this.resumeAt = now + 200;
@@ -217,7 +346,13 @@ export class ScreenRtpFlow {
     }
     this.last = now;
     this.spacing = spacing;
+    if (warm) {
+      this.proof = undefined;
+      this.resumeAt = undefined;
+      return 'audio-running';
+    }
     if (this.resumeAt === undefined || ++this.count < 3 || now < this.resumeAt) return false;
+    this.proof = undefined;
     this.resumeAt = undefined;
     return true;
   }
@@ -225,7 +360,7 @@ export class ScreenRtpFlow {
 
 // Opus TOC configuration numbers encode the duration of a single frame.
 // Only 10 and 20 ms packets are eligible for the accelerated audio path.
-function opusPacketSamples(toc: number) {
+export function opusPacketSamples(toc: number) {
   if ((toc & 3) !== 0) return 0;
   const config = toc >> 3;
   if (config >= 16) return 120 << (config & 3); // CELT
@@ -242,6 +377,27 @@ export class ScreenOpusContinuity {
   private sequence?: number;
   private olderRepair = -Infinity;
   private newerRepair = -Infinity;
+
+  private deliveredAt = -Infinity;
+
+  matchesGap(ticks: number, toc: number, sequence: number | undefined): sequence is number {
+    return this.interval === 480 && ticks >= 960 && ticks <= 2880 &&
+      sequence !== undefined && this.sequence !== undefined &&
+      ((sequence - this.sequence) & 0xffff) * 480 === ticks &&
+      toc === this.previousToc && opusPacketSamples(toc) === 480;
+  }
+
+  // Only a coalesced 10 ms Opus train can use this credit. Audio
+  // format, sequence number and timestamp must all describe the gap.
+  reorderHeadroom(ticks: number, toc: number, sequence: number | undefined,
+    opened: number, coalesced: boolean) {
+    if (ticks > 1920 || !this.matchesGap(ticks, toc, sequence) ||
+        !Number.isFinite(opened) || opened < this.deliveredAt) return 0;
+    const early = ticks / 48 + (coalesced ? 10 : 0) - (opened - this.deliveredAt);
+    // Ignore sub-quantum clock jitter. Never wait beyond a normal packet
+    // train's deadline, even if the receiver itself woke up late.
+    return early >= 6 ? Math.floor(early) : 0;
+  }
 
   // Conceal at most 20 ms in any second. A longer outage, a different TOC or
   // an unknown sequence belongs to the native decoder and its jitter buffer.
@@ -262,6 +418,7 @@ export class ScreenOpusContinuity {
       this.olderRepair = missing === 960 ? now : this.newerRepair;
       this.newerRepair = now;
     } else if (ticks) this.interval = ticks;
+    this.deliveredAt = now;
     this.previousToc = toc;
     this.sequence = sequence;
     return missing;

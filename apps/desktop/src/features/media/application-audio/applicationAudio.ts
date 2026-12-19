@@ -243,6 +243,16 @@ export class ApplicationAudioPipeline {
     this.schedule(buffer, this.context.currentTime, true);
   }
 
+  attachScreenWorker(
+    create: () => Worker,
+    open: () => { ticket: string; close(): void },
+    current: () => boolean,
+  ) {
+    if (this.closed || !this.screenWriter || this.directFailed) return false;
+    try { this.screenWriter.attach(create(), open, current); return true; }
+    catch { return false; }
+  }
+
   get track(): MediaStreamTrack {
     if (this.screenWriter) return this.screenWriter.track;
     const track = this.destination.stream.getAudioTracks()[0];

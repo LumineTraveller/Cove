@@ -2,15 +2,257 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { observeScreenVideoAge, screenAudioTargetMs, screenDeviceReserve, ScreenDelayRecovery, ScreenFrameCadence, ScreenOutputClock, ScreenTimedFrames, ScreenTransit } from '../src/features/media/screen/screenFrameCadence';
-import { isScreenAudioPreroll, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoRefresh } from '../src/features/media/screen/screenRtpTiming';
-import { confirmInteractiveDisplay, prepareScreenReceiver, screenOutputDelay, startInteractivePlayback, startScreenResync, startScreenSound, withScreenRecovery, type ScreenSound } from '../src/features/media/screen/screenInteractivePlayback';
+import { observeScreenVideoAge, screenAudioTargetMs, screenDeviceReserve, ScreenDelayRecovery, ScreenFrameCadence, ScreenInputRate, ScreenOutputClock, ScreenRefreshQueue, ScreenTimedFrames, ScreenTransit } from '../src/features/media/screen/screenFrameCadence';
+import { isScreenAudioPreroll, opusPacketSamples, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoRefresh } from '../src/features/media/screen/screenRtpTiming';
+import { awaitingScreenRepair, confirmInteractiveDisplay, guardScreenVideo, prepareScreenReceiver, screenOutputDelay, startInteractivePlayback, startScreenResync, startScreenSound, withScreenRecovery, type ScreenSound } from '../src/features/media/screen/screenInteractivePlayback';
+
+test('decoder recovery is limited to a sustained, local hardware-to-software overload', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['overloaded', 'ordinary', 'software', 'capable', 'sparse', 'transient', 'loss',
+    'rtx', 'changed-codec', 'resized', 'switched', 'wrong-model', 'unproven', 'invalid', 'stale', 'stopped']) {
+    const hw = 'ExternalDecoder (D3D11VideoDecoder)';
+    let count = 0;
+    let current = true;
+    const row = {
+      type: 'inbound-rtp', kind: 'video', ssrc: 65, codecId: 'av1', frameHeight: 1080, frameWidth: 1920,
+      timestamp: 850, framesReceived: 100, framesDecoded: mode === 'unproven' ? 8 : 100, totalDecodeTime: .08,
+      packetsReceived: 2400, packetsLost: 0, nackCount: 0, pliCount: 0,
+      decoderImplementation: mode === 'software' ? 'dav1d' : hw, powerEfficientDecoder: mode !== 'software',
+    };
+    const receiver = { track: {}, async getStats() { return new Map([['v', { ...row }]]); } };
+    const stop = guardScreenVideo(receiver as never, () => current, () => assert.fail(mode),
+      undefined, () => { ++count; });
+    const tick = async (ms: number) => { t.mock.timers.tick(ms); await Promise.resolve(); };
+    await tick(850);
+    row.decoderImplementation = mode === 'wrong-model' ? 'dav1d (fallback from: unknown)' :
+      `dav1d (fallback from: ${hw})`;
+    row.powerEfficientDecoder = false;
+    if (mode === 'resized') row.frameWidth = 1280;
+    if (mode === 'changed-codec') row.codecId = 'other';
+    if (mode === 'switched') row.ssrc++;
+    for (let i = 0; i < 6; ++i) {
+      if (mode !== 'stale') row.timestamp += i === 0 ? 1000 : 300;
+      row.packetsReceived += 650;
+      row.framesReceived += mode === 'ordinary' ? 18 : 36;
+      const decoded = mode === 'ordinary' ? 10 : mode === 'capable' || (mode === 'transient' && i !== 1) ? 36 : 21;
+      row.framesDecoded += decoded;
+      row.totalDecodeTime += mode === 'invalid' ? NaN : decoded * (mode === 'sparse' ? .002 : mode === 'ordinary' ? .024 : .014);
+      if (mode === 'loss') row.packetsLost++;
+      if (mode === 'rtx') row.nackCount += 5;
+      if (mode === 'stopped' && i === 2) current = false;
+      await tick(i === 0 ? 1000 : 300);
+      assert.equal(count, (mode === 'overloaded' && i >= 2) || (mode === 'ordinary' && i >= 4) ? 1 : 0, mode);
+    }
+    stop();
+  }
+});
+
+test('a blocked reference packet needs fresh NACKs, no frame progress and no browser PLI', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const row = { type: 'inbound-rtp', kind: 'video', ssrc: 61, framesReceived: 40, framesDecoded: 38,
+    packetsReceived: 600, packetsLost: 1, pliCount: 1, nackCount: 2, timestamp: 850 };
+  let requests = 0;
+  let reads = 0;
+  const receiver = { track: {}, async getStats() { ++reads; return new Map([['v', { ...row }]]); } };
+  const stop = guardScreenVideo(receiver as never, () => true,
+    () => assert.fail('a repair must retain the consumer'), () => { ++requests; });
+  const advance = async (ms: number) => {
+    row.timestamp += ms;
+    row.packetsReceived += 55;
+    row.nackCount += 3;
+    t.mock.timers.tick(ms);
+    await Promise.resolve();
+  };
+  await advance(850);
+  row.framesDecoded++;
+  row.framesReceived++;
+  await advance(300);
+  assert.equal(requests, 0);
+  await advance(300);
+  assert.equal(requests, 1);
+  for (let i = 0; i < 4; ++i) await advance(1000);
+  assert.equal(requests, 1, 'a single stuck frame is not retried indefinitely');
+  row.framesReceived++;
+  row.framesDecoded++;
+  await advance(1000);
+  row.pliCount++;
+  await advance(300);
+  assert.equal(requests, 1, 'the browser already requested a fresh picture');
+  row.packetsLost = 0;
+  await advance(1000);
+  assert.equal(requests, 1);
+  stop();
+  const count = reads;
+  await advance(3000);
+  assert.equal(reads, count);
+});
+
+test('frozen RTP delivery advances one loss check and gives its repair time to arrive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  let requests = 0;
+  let reads = 0;
+  const row = { type: 'inbound-rtp', kind: 'video', ssrc: 80, framesReceived: 81, framesDecoded: 81,
+    packetsReceived: 850, packetsLost: 1, pliCount: 0, nackCount: 2 };
+  const track = {} as MediaStreamTrack;
+  const receiver = {
+    track, getSynchronizationSources: () => [{ source: 80, rtpTimestamp: 42 }],
+    async getStats() {
+      reads++;
+      return new Map([['v', { ...row, timestamp: now }]]);
+    },
+  };
+  const stop = guardScreenVideo(receiver as never, () => true, () => assert.fail(), () => { ++requests; });
+  const advance = async (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await Promise.resolve();
+  };
+  await advance(150);
+  assert.equal(reads, 0);
+  await advance(150);
+  assert.equal(reads, 1);
+  row.packetsReceived += 50;
+  row.nackCount += 3;
+  await advance(300);
+  assert.equal(requests, 1);
+  assert.equal(awaitingScreenRepair(track), true);
+  assert.equal(awaitingScreenRepair({} as MediaStreamTrack), false);
+  for (const ms of [150, 150, 150, 150, 150, 150, 100]) await advance(ms);
+  assert.equal(reads, 3, 'an idle screen cannot turn the fast check into polling');
+  assert.equal(requests, 1);
+  stop();
+  await advance(2100);
+  assert.equal(awaitingScreenRepair(track), false);
+  assert.equal(reads, 3);
+});
+
+test('only an isolated startup key followed by sustained packet traffic can request a layer repair', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const scenario of ['partial', 'late', 'decoded', 'idle', 'pli', 'assembling', 'unsupported']) {
+    const row = {
+      type: 'inbound-rtp', kind: 'video', ssrc: 95, framesReceived: 1, framesDecoded: 1,
+      packetsReceived: 80, packetsLost: 0, pliCount: 0, nackCount: 0, keyFramesDecoded: 1,
+    };
+    const reasons: string[] = [];
+    const receiver = { track: {}, async getStats() {
+      return new Map([['v', { ...row, timestamp: now }]]);
+    } };
+    const stop = guardScreenVideo(receiver as never, () => true, () => assert.fail(), why => reasons.push(why));
+    const tick = async (ms: number) => {
+      now += ms;
+      t.mock.timers.tick(ms);
+      await Promise.resolve();
+    };
+    await tick(850);
+    row.packetsReceived += scenario === 'idle' ? 0 : 96;
+    if (scenario === 'late') now += 3_000;
+    if (scenario === 'decoded') row.framesDecoded++;
+    if (scenario === 'assembling') row.framesReceived++;
+    if (scenario === 'pli') row.pliCount++;
+    if (scenario === 'unsupported') row.keyFramesDecoded = NaN;
+    await tick(300);
+    await tick(1_000);
+    assert.deepEqual(reasons, scenario === 'partial' ? ['startup'] : [], scenario);
+    stop();
+  }
+});
 
 class Frame {
   closed = 0;
   constructor(readonly id: number) {}
   close() { this.closed++; }
 }
+
+test('one delayed frame train keeps a healthy high-rate display active without forcing slower sources to 120 Hz', () => {
+  const signal = new ScreenInputRate();
+  let now = 0;
+  const window = (count: number, fps: number, gap: number, active = true, display = true) => {
+    now += gap;
+    for (let i = 0; i < count; ++i) signal.observe(now += 1000 / fps);
+    return signal.highRate(count, count * 1000 / fps + gap, display, active);
+  };
+  assert.equal(window(60, 120, 0, false), true);
+  assert.equal(window(35, 120, 210), true, 'one late keyframe');
+  assert.equal(window(35, 120, 210), false, 'sustained slowdown');
+  assert.equal(window(35, 120, 210, false), false, 'cannot activate on a slow stream');
+  assert.equal(window(60, 120, 0, false), true);
+  assert.equal(window(30, 60, 0), false);
+  assert.equal(window(25, 60, 100), false, 'genuine 60 fps after a gap');
+  assert.equal(window(35, 120, 210, true, false), false, 'display stalled');
+  assert.equal(window(60, 120, 0, true, false), false);
+  assert.equal(window(60, 120, 500), false, 'suspension');
+});
+
+test('regular pacing needs matching input windows and surplus display ticks', () => {
+  const rate = new ScreenInputRate();
+  assert.equal(rate.regular(15, 500, 89), undefined, 'first incomplete 120 FPS window');
+  assert.equal(rate.regular(30, 500, 89), undefined);
+  assert.equal(rate.regular(31, 510, 88), 60);
+  assert.equal(rate.regular(26, 500, 40, 60), 60, 'brief delivery jitter');
+  assert.equal(rate.regular(29, 500, 31, 60), undefined, 'display cannot keep up');
+  assert.equal(rate.regular(60, 500, 88), undefined);
+  assert.equal(rate.regular(16, 512, 31), undefined);
+  assert.equal(rate.regular(15, 502, 31), 30);
+  assert.equal(rate.regular(15, 500, 0, 30), undefined);
+  assert.equal(rate.regular(20, 500, 70), undefined);
+  assert.equal(rate.regular(15, 500, 32), undefined);
+  assert.equal(rate.regular(15, 500, 32), 30);
+});
+
+test('regular pacing presents each decoded picture once across independent source and display clocks', () => {
+  for (const fps of [30, 60] as const) for (const display of [90, 120, 144, 174, 240]) {
+    const queue = new ScreenRefreshQueue<Frame>(fps);
+    const source: Frame[] = [];
+    const intervals: number[] = [];
+    const tick = 1000 / display, step = 1000 / fps;
+    let previous = 0, seen = 0, goal = 44;
+    for (let i = 0; i <= display * 12; ++i) {
+      const now = tick * i + .42 * Math.sin(i * .65);
+      while (source.length * step + (source.length % 11 === 7 ? 8 : 0) <= now) {
+        const frame = new Frame(source.length);
+        source.push(frame);
+        assert.equal(queue.push(frame, now), true);
+      }
+      if (i % 31 === 0) goal = queue.followAudio(goal, 12 * Math.sin(now / 1800));
+      const frame = queue.take(now, goal, tick);
+      if (!frame) continue;
+      if (seen) intervals.push(now - previous);
+      assert.equal(frame.id, seen++);
+      frame.close();
+      assert.equal(queue.take(now, goal, tick), undefined);
+      previous = now;
+    }
+    assert.ok(seen >= fps * 12 - 4);
+    assert.ok(Math.max(...intervals) <= step + tick * 1.6);
+    queue.reset();
+    assert.ok(source.every(f => f.closed === 1));
+  }
+});
+
+test('a burst hands back to the live element without leaking queued pictures', () => {
+  const queue = new ScreenRefreshQueue<Frame>(60);
+  const frames = Array.from({ length: 7 }, (_, n) => new Frame(n));
+  for (let n = 0; n < frames.length; n++) assert.equal(queue.push(frames[n], n), n < 6);
+  assert.ok(frames.every(f => f.closed === 1));
+  assert.equal(queue.take(30, 30, 6), undefined);
+  assert.equal(queue.followAudio(35, NaN), 35);
+  assert.equal(queue.followAudio(35, 180), 35);
+  assert.equal(queue.followAudio(35, 32), 39);
+  assert.equal(queue.followAudio(15, -17), 14);
+  const first = new Frame(7);
+  const fresh = new Frame(8);
+  queue.push(first, 36);
+  queue.push(fresh, 290);
+  assert.equal(first.closed, 1);
+  assert.equal(queue.take(290, 30, 6), fresh);
+  fresh.close();
+  queue.reset();
+  assert.equal(fresh.closed, 1);
+});
 
 test('device timing is bounded and a slow device can prime two more real frames', () => {
   for (const value of [undefined, NaN, -10, Infinity, 0]) assert.equal(screenAudioTargetMs(value), undefined);
@@ -96,6 +338,93 @@ test('screen playout follows a changed audio sink, then expires stale feedback w
   assert.ok(frames.every(f => f.closed === 1));
 });
 
+test('a quiet interval does not exhaust the reserve for sparse 29 ms bursts, with or without sound', () => {
+  const period = 1000 / 120;
+  for (const paired of [false, true]) {
+    const cadence = new ScreenFrameCadence<Frame>(paired ? 78 : undefined);
+    const input = Array.from({ length: 2500 }, (_, i) => new Frame(i));
+    const intervals: number[] = [];
+    let last = 0, next = 0, played = 0;
+    for (let tick = 0; tick < 5040; ++tick) {
+      const now = tick * period / 2;
+      while (next < input.length) {
+        const delayed = next > 0 && next % 530 === 0;
+        if (next * period + (delayed ? 29 : 0) > now) break;
+        cadence.push(input[next++], now);
+      }
+      if (paired && tick % 48 === 0 && played > 0) {
+        // The speaker has a short path. It cannot authorize skipping or
+        // exhausting the last few frames of network protection.
+        cadence.followAudio(10 - (last - (played - 1) * period), now);
+      }
+      const frame = cadence.take(now);
+      if (!frame) continue;
+      assert.equal(frame.id, played++);
+      if (played >= 455) intervals.push(now - last);
+      last = now;
+      frame.close();
+    }
+    assert.equal(played, input.length);
+    assert.ok(Math.max(...intervals) <= period + .01, 'each sparse burst fits the protected reserve');
+    assert.ok(input.every(f => f.closed === 1));
+    cadence.reset();
+  }
+});
+
+test('a drained cadence shows the first recovered picture without pre-filling twice; suspension starts a new timeline', () => {
+  const cadence = new ScreenFrameCadence<Frame>(78);
+  const initial = new Frame(1);
+  cadence.push(initial, 0);
+  assert.equal(cadence.take(50), undefined);
+  assert.equal(cadence.take(58.34), initial);
+  const next = new Frame(2);
+  cadence.push(next, 200);
+  assert.equal(cadence.take(200), next);
+  assert.equal(cadence.take(201), undefined);
+  const afterPause = new Frame(3);
+  cadence.push(afterPause, 900);
+  assert.equal(cadence.take(900), undefined);
+  assert.equal(cadence.take(958.34), afterPause);
+  for (const frame of [initial, next, afterPause]) frame.close();
+  cadence.reset();
+  assert.deepEqual([initial.closed, next.closed, afterPause.closed], [1, 1, 1]);
+});
+
+test('software recovery waits for sustained local delay before asking for a key frame', () => {
+  const guard = new ScreenDelayRecovery();
+  const check = (at: number, age?: number, goal = 50) => guard.needsSoftwareCorrection(age, goal, at);
+  for (let i = 0; i < 20; i++) assert.equal(check(i * 100, 99, 30), false);
+  assert.equal(check(2000, 180), false);
+  assert.equal(check(2200, 180), false);
+  assert.equal(check(2300, undefined), false);
+  assert.equal(check(2400, 160), false);
+  assert.equal(check(3400, 160), false);
+  assert.equal(check(3500, 160, 135), false);
+  assert.equal(check(3600, 160), false);
+  assert.equal(check(3700, 160), false);
+  assert.equal(check(3800, 160), true);
+  guard.retired(3900, 'failed');
+  for (let i = 0; i < 30; i++) assert.equal(check(4000 + i * 200, 220), false);
+  assert.equal(check(12500, 140), false);
+  assert.equal(check(12600, 140), false);
+  assert.equal(check(12700, 140), true);
+});
+
+test('a fresh presentation backlog is not decoder delay and cannot hide an actual decoder stall', () => {
+  const guard = new ScreenDelayRecovery();
+  guard.observeQueue(54, 100);
+  assert.equal(guard.needsCorrection(94, 50, 104), false);
+  assert.equal(guard.needsCorrection(94, 50, 305), false);
+  assert.equal(guard.needsCorrection(94, 50, 600), false);
+  assert.equal(guard.needsCorrection(94, 50, 820), true, 'expire a stale queue sample');
+  const late = new ScreenDelayRecovery();
+  late.observeQueue(26, 100);
+  assert.equal(late.needsCorrection(140, 50, 105), true, 'severe native backlog still recovers');
+  const regular = new ScreenDelayRecovery();
+  regular.observeQueue(60, 100);
+  assert.equal(regular.needsCorrection(140, 50, 105, true), true, 'ordinary playback has no local layer');
+});
+
 test('display timing uses a median, ignores stale samples and cancels a queued callback', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const ages: number[] = [];
@@ -117,6 +446,28 @@ test('display timing uses a median, ignores stale samples and cancels a queued c
   sample(3_000, 60);
   assert.equal(cancellations, 1);
   assert.deepEqual(ages, [52]);
+});
+
+test('a paced clock groups fresh frames together and waits between groups', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let callback: VideoFrameRequestCallback | undefined;
+  const ages: number[] = [];
+  const stop = observeScreenVideoAge({
+    requestVideoFrameCallback(next: VideoFrameRequestCallback) { callback = next; return 1; },
+    cancelVideoFrameCallback() {},
+  } as HTMLVideoElement, age => ages.push(age), 'paced')!;
+  t.after(stop);
+  let at = 200;
+  for (const age of [50, 60, 48, 54, 53]) {
+    const deliver = callback!;
+    callback = undefined;
+    deliver(at, { expectedDisplayTime: at, receiveTime: at - age } as VideoFrameCallbackMetadata);
+    at += 8.33;
+  }
+  assert.deepEqual(ages, [53]);
+  assert.equal(callback, undefined);
+  t.mock.timers.tick(160);
+  assert.equal(typeof callback, 'function');
 });
 
 test('a sudden loss of two frames of reserve is checked immediately and one outlier cannot steer playback', t => {
@@ -348,6 +699,116 @@ test('only a suspected hole waits, swapped video and audio packets keep their or
   }
 });
 
+test('an Opus restart sorts the first 10 ms pair within existing preroll and starts a 20 ms stream immediately', () => {
+  const base = 0x1_0000_0000 - 480;
+  for (const ids of [[1, 1, 0, 2], [0, 1, 2], [0, 2, 1], [0, 0, 1, 2]]) {
+    const received: number[] = [];
+    const clock = new ScreenRtpTiming(48);
+    const order = new ScreenRtpReorder<{timestamp: number; id: number}>(true, frame => ({ ...frame }), frame => {
+      assert.equal(clock.observe(frame.timestamp, 50 + frame.id * 10)?.timestampUs, frame.id * 10_000);
+      received.push(frame.id);
+    }, () => opusPacketSamples(244) === 480);
+    for (const id of ids) {
+      const frame = { timestamp: (base + 480 * id) >>> 0, id };
+      order.push(frame);
+      frame.id = -1;
+    }
+    assert.deepEqual(received, [0, 1, 2]);
+    order.close();
+  }
+  const long: number[] = [];
+  const opus = new ScreenRtpReorder<{timestamp: number}>(true, f => f, f => long.push(f.timestamp),
+    () => opusPacketSamples(252) === 480);
+  opus.push({ timestamp: 48 });
+  assert.deepEqual(long, [48]);
+  opus.close();
+  const closed = new ScreenRtpReorder<{timestamp: number}>(true, f => f, () => assert.fail(), () => true);
+  closed.push({ timestamp: 100 });
+  closed.close();
+  closed.push({ timestamp: 580 });
+});
+
+test('the native pre-roll clock admits the complete first burst without delaying an ordered packet', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const part of [[1, 2, 3, 4], [3, 1, 2, 4], [4, 3, 2, 1], [4, 2, 1, 3]]) {
+    const base = 0x1_0000_0000 - 480;
+    const delivered: number[] = [];
+    const pair = new ScreenRtpReorder<{timestamp: number; id: number}>(true, f => ({ ...f }),
+      f => delivered.push(f.id), () => true);
+    pair.resumeAfter(base);
+    for (const id of [-1, 0, ...part, 5, 6]) {
+      pair.push({ timestamp: (base + id * 480) >>> 0, id });
+      if (id === 1 && part[0] === 1) assert.deepEqual(delivered, [1]);
+    }
+    assert.deepEqual(delivered, [1, 2, 3, 4, 5, 6]);
+    pair.close();
+  }
+});
+
+test('an old 160 ms pre-roll released after the current audio packet cannot rewind the new clock', () => {
+  const base = 0x1_0000_0000 - 480;
+  for (const prior of [false, true]) {
+    const output: number[] = [];
+    const clock = new ScreenRtpTiming(48);
+    const order = new ScreenRtpReorder<{timestamp: number; id: number}>(true, f => ({ ...f }), f => {
+      assert.equal(clock.observe(f.timestamp, f.id * 10)?.timestampUs, f.id * 10_000);
+      output.push(f.id);
+    }, () => true);
+    if (prior) order.resumeAfter(base - 480);
+    for (const id of [0, ...Array.from({length: 16}, (_, i) => i - 16), 1, 2, 3])
+      order.push({ timestamp: (base + id * 480) >>> 0, id });
+    assert.deepEqual(output, [0, 1, 2, 3]);
+    order.close();
+  }
+});
+
+test('a burst of 10 ms Opus packets at a video boundary restores every original without waiting on the next batch', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const base = 0x1_0000_0000 - 3 * 480;
+  function* permutations(ids: number[]): Generator<number[]> {
+    if (!ids.length) { yield []; return; }
+    for (const first of ids)
+      for (const tail of permutations(ids.filter(i => i !== first))) yield [first, ...tail];
+  }
+  const cases = [...permutations([2, 3, 4, 5]), [9, 7, 8, 6, 5, 4, 3, 2]];
+  for (const part of cases) {
+    const output: number[] = [];
+    const order = new ScreenRtpReorder<{timestamp: number; id: number}>(true, f => ({ ...f }), f => {
+      output.push(f.id);
+    }, () => true);
+    for (const id of [0, 1, ...part]) {
+      const frame = { id, timestamp: (base + 480 * id) >>> 0 };
+      order.push(frame);
+      frame.id = -1;
+    }
+    const expected = Array.from({ length: 2 + part.length }, (_, i) => i);
+    assert.deepEqual(output, expected, part.join(','));
+    t.mock.timers.tick(20);
+    assert.deepEqual(output, expected);
+    order.close();
+  }
+  const received: number[] = [];
+  const order = new ScreenRtpReorder<{timestamp: number}>(true, f => f, f => received.push(f.timestamp));
+  for (const id of [0, 1, 5, 4, 3]) order.push({ timestamp: id * 480 });
+  t.mock.timers.tick(3);
+  assert.deepEqual(received, [0, 480]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(received, [0, 480, 1440, 1920, 2400], 'a lost packet cannot extend the first deadline');
+  order.close();
+
+  // The two interior packets in a 30 ms step arrived 6.4 ms behind
+  // their successor. Neither slot should be concealed or replayed.
+  const repaired: number[] = [];
+  const pair = new ScreenRtpReorder<{timestamp: number}>(true, f => f, f => repaired.push(f.timestamp));
+  for (const id of [0, 1, 4]) pair.push({ timestamp: id * 480 });
+  t.mock.timers.tick(7);
+  assert.deepEqual(repaired, [0, 480]);
+  pair.push({ timestamp: 960 });
+  pair.push({ timestamp: 1440 });
+  assert.deepEqual(repaired, [0, 480, 960, 1440, 1920]);
+  pair.close();
+});
+
 test('a short interval after a late capture does not stall the next AV1 frame', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const shown: number[] = [];
@@ -431,6 +892,94 @@ test('missing codecs, unavailable browser APIs and other codecs leave the receiv
   assert.equal(await prepareScreenReceiver('video', { codecs: [{ mimeType: 'video/AV1' }] }), undefined);
 });
 
+test('codec probe and worker start during negotiation and a late incompatible reply cannot intercept RTP', async t => {
+  let created = 0;
+  let stopped = 0;
+  let probed = 0;
+  class Worker {
+    onmessage?: (event: { data: string }) => void;
+    constructor() { ++created; queueMicrotask(() => this.onmessage?.({ data: 'ready' })); }
+    terminate() { ++stopped; }
+  }
+  class Decoder {
+    static async isConfigSupported() { ++probed; return { supported: true }; }
+  }
+  for (const [name, value] of Object.entries({
+    Worker, RTCRtpScriptTransform: class {}, MediaStreamTrackGenerator: class {}, VideoDecoder: Decoder,
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : Reflect.deleteProperty(globalThis, name));
+  }
+  let reply!: (params: unknown) => void;
+  const pending = prepareScreenReceiver('video', new Promise(resolve => { reply = resolve; }));
+  assert.equal(created, 1);
+  assert.equal(probed, 1);
+  assert.equal(stopped, 0);
+  reply({ codecs: [{ mimeType: 'video/VP8' }] });
+  assert.equal(await pending, undefined);
+  assert.equal(stopped, 1);
+  assert.equal(await prepareScreenReceiver('video', Promise.resolve(undefined)), undefined);
+  assert.equal(stopped, 2);
+  const active = await prepareScreenReceiver('video', Promise.resolve({ codecs: [{ mimeType: 'video/AV1' }] }));
+  assert.ok(active);
+  assert.equal(stopped, 2);
+  active.dispose();
+  assert.equal(stopped, 3);
+});
+
+test('software AV1 stays on the original track until a paired screen requests timed repair', async t => {
+  const probes: unknown[] = [];
+  const messages: Array<{ softwareVideo?: boolean; paced?: MessagePort } | string> = [];
+  let supported = true;
+  const api = {
+    Worker: class {
+      onmessage?: (event: { data: string }) => void;
+      constructor() { queueMicrotask(() => this.onmessage?.({ data: 'ready' })); }
+      terminate() {}
+      postMessage(message: string) { messages.push(message); }
+    },
+    RTCRtpScriptTransform: class {},
+    VideoDecoder: class {
+      static async isConfigSupported(config: VideoDecoderConfig) {
+        probes.push(config.hardwareAcceleration);
+        return { supported: supported && config.hardwareAcceleration === 'prefer-software' };
+      }
+    },
+    MediaStreamTrackGenerator: class {},
+  };
+  for (const [name, value] of Object.entries(api)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : Reflect.deleteProperty(globalThis, name));
+  }
+
+  const params = { codecs: [{ mimeType: 'video/AV1' }] };
+  const track = Object.assign(new EventTarget(), { readyState: 'live' }) as MediaStreamTrack;
+  const receiver = await prepareScreenReceiver('video', params);
+  assert.ok(receiver);
+  t.after(receiver.dispose);
+  assert.deepEqual(probes, ['prefer-hardware', 'prefer-software']);
+  receiver.bind({ track } as RTCRtpReceiver);
+  receiver.register(track);
+  const channel = new MessageChannel();
+  t.after(() => { channel.port1.close(); channel.port2.close(); });
+  assert.equal(startInteractivePlayback(track, () => {}, () => {}), undefined);
+  assert.equal(startScreenResync(track, channel.port1, () => {}), undefined);
+  assert.equal(messages.length, 0);
+  const stop = startScreenResync(track, channel.port1, () => {}, true);
+  assert.ok(stop);
+  const start = messages[0];
+  assert.ok(typeof start === 'object' && start.softwareVideo && start.paced === channel.port1);
+  stop();
+  assert.equal(messages.at(-1), 'stop');
+  receiver.dispose();
+  assert.equal(startScreenResync(track, channel.port1, () => {}, true), undefined);
+  supported = false;
+  assert.equal(await prepareScreenReceiver('video', params), undefined);
+  assert.equal(track.readyState, 'live');
+});
+
 test('a failed screen worker rebinds forwarding without retiring the WebRTC track', async t => {
   const workers: FakeWorker[] = [];
   class FakeWorker {
@@ -494,6 +1043,48 @@ test('a failed screen worker rebinds forwarding without retiring the WebRTC trac
   receiver.dispose();
   assert.equal(workers[1].terminated, true);
   assert.equal(input.readyState, 'live');
+});
+
+test('a verified RTP flow expedites only the first activation and cannot defeat decoder backoff', async t => {
+  let signal!: () => void;
+  class Worker {
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      signal = () => this.onmessage?.({ data: 'flow' });
+      queueMicrotask(() => this.onmessage?.({ data: 'ready' }));
+    }
+    postMessage() {}
+    terminate() {}
+  }
+  for (const [name, value] of Object.entries({ Worker, RTCRtpScriptTransform: class {},
+    MediaStreamTrackGenerator: class {}, VideoDecoder: class { static async isConfigSupported() { return { supported: true }; } } })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : Reflect.deleteProperty(globalThis, name));
+  }
+  const input = Object.assign(new EventTarget(), { readyState: 'live', muted: false });
+  const track = input as MediaStreamTrack;
+  const rx = (await prepareScreenReceiver('video', { codecs: [{ mimeType: 'video/AV1' }] }))!;
+  t.after(rx.dispose);
+  rx.bind({ track } as RTCRtpReceiver);
+  rx.register(track);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  let interrupt!: () => void;
+  const stop = withScreenRecovery([track], 850, (_ready, fail) => { ++calls; interrupt = fail; return () => {}; });
+  t.after(stop);
+  input.dispatchEvent(new Event('unmute'));
+  t.mock.timers.tick(201);
+  assert.equal(calls, 0);
+  signal();
+  t.mock.timers.tick(1);
+  assert.equal(calls, 1);
+  interrupt();
+  signal();
+  t.mock.timers.tick(1499);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  assert.equal(calls, 2);
 });
 
 test('continuous RTP after repeated local output faults gets one delayed retry, not an endless loop', t => {
@@ -686,6 +1277,45 @@ function soundFixture() {
   return { processor, messages, send, block, select: () => processor.port.onmessage({ data: 'select' }) };
 }
 
+test('standby copies follow the rendered stereo clock and never consume additional media', () => {
+  const { processor, send, block, select } = soundFixture();
+  const sent: Array<{ cover: Float32Array; at: number }> = [];
+  processor.input.postMessage = (data: any) => { if (data?.cover) sent.push(structuredClone(data)); };
+  send(.25); send(.5);
+  select();
+  block();
+  assert.equal(sent.length, 0);
+  processor.port.onmessage({ data: { webClock: 10_000 } });
+  const rendered = Array.from({ length: 4 }, () => block());
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].at, 10_000 + 128 / 48);
+  const expected = [0, 1].flatMap(ch => rendered.flatMap(output => Array.from(output[ch])).slice(0, 480));
+  assert.deepEqual(Array.from(sent[0].cover), expected);
+  assert.equal(processor.available, 960 - 5 * 128);
+  send(.75);
+  for (let i = 0; i < 4; ++i) block();
+  assert.equal(sent[1].at, sent[0].at + 10);
+  processor.port.onmessage({ data: { webClock: 0 } });
+  send(.5);
+  for (let i = 0; i < 4; ++i) block();
+  assert.equal(sent.length, 2);
+});
+
+test('an unavailable standby port cannot interrupt the live worklet', () => {
+  const h = soundFixture();
+  h.processor.input.postMessage = () => { throw new Error('closed'); };
+  h.send(.5); h.send(.75);
+  h.select();
+  h.processor.port.onmessage({ data: { webClock: 10_000 } });
+  for (let i = 0; i < 4; ++i) h.block();
+  assert.equal(h.processor.cover, null);
+  const [left, right] = h.block();
+  assert.equal(left[0], .75);
+  assert.equal(right[0], -.75);
+  assert.equal(h.processor.available, 320);
+  assert.deepEqual(h.messages, ['ready']);
+});
+
 test('a single output plays native audio until video is ready, then follows current stereo samples', () => {
   const h = soundFixture();
   assert.equal(h.block()[0][0], .25);
@@ -714,6 +1344,37 @@ test('queue overflow or an unsupported packet length immediately returns to the 
     for (let n = 0; n < 8; n++) h.send(.75, size);
     assert.equal(h.block()[0][127], .25);
     assert.deepEqual(h.messages, ['ready', size === 240 ? 'native' : 'recovering']);
+  }
+});
+
+test('a verified screen audio clock recovers a late packet train earlier but a slowing device stays native', () => {
+  for (const slow of [false, true]) {
+    const h = soundFixture();
+    let rendered = 0;
+    const transitions: [number, string][] = [];
+    function record(packet: number) {
+      while (transitions.length < h.messages.length) {
+        const event = h.messages[transitions.length];
+        transitions.push([packet, event]);
+        if (event === 'ready') h.select();
+      }
+    }
+    for (let n = 0; n < 320; ++n) {
+      // The upstream queue grows by 40 ms and drains at once. A real
+      // output slowdown at that boundary must still fail the fresh test.
+      const wait = n >= 130 && n < 220 ? Math.min((n - 129) * 2, 40) : 0;
+      const due = slow && n >= 224 ? 2232 + (n - 223) * 6.4 : n * 10 + wait;
+      while (rendered < due * 48) {
+        h.block();
+        record(n);
+        rendered += 128;
+      }
+      h.send(.5);
+      record(n);
+    }
+    assert.deepEqual(transitions.slice(0, 2), [[2, 'ready'], [223, 'recovering']]);
+    assert.deepEqual(transitions.slice(2), slow ? [] : [[248, 'ready']]);
+    assert.equal(h.processor.failed, false);
   }
 });
 
@@ -831,6 +1492,119 @@ test('a complete 90 ms batch rejoins the current sample, even when delivered in 
   assert.deepEqual(h.messages, ['ready']);
   for (let i = 0; i < 54; ++i) h.block();
   assert.deepEqual(h.messages, ['ready', 'native']);
+});
+
+test('only a verified warm audio interruption advances the next proof of flow', () => {
+  function run(arm: boolean, fault: 'normal' | 'gap' | 'stall' | 'burst') {
+    const flow = new ScreenRtpFlow();
+    let stamp = 0xffffc400;
+    const hits: number[] = [];
+    for (let k = 0; k <= 550; k++) {
+      const arrived = k * 10;
+      const lost = k === 45 || (fault === 'gap' && k === 52);
+      stamp = (stamp + (lost ? 1920 : 480)) >>> 0;
+      const time = fault === 'stall' && k > 48 ? arrived + 80 :
+        fault === 'burst' && k >= 49 && k <= 57 ? 570 : arrived;
+      const seq = (65533 + k - 45) & 0xffff;
+      if (flow.observe(time, stamp, seq, 244)) hits.push(k);
+      if (arm && k === 45) flow.afterAudioGap(stamp, seq, 244);
+    }
+    return hits;
+  }
+  assert.deepEqual(run(true, 'normal'), [20, 55]);
+  assert.deepEqual(run(false, 'normal'), [20, 545]);
+  assert.deepEqual(run(true, 'gap'), [20]);
+  assert.deepEqual(run(true, 'stall'), [20, 537]);
+  assert.deepEqual(run(true, 'burst'), [20, 545]);
+  const stream = new ScreenOpusContinuity();
+  stream.observe(0, 244, 65533, 0);
+  stream.observe(480, 244, 65534, 10);
+  assert.equal(stream.matchesGap(1920, 244, 2), true);
+  assert.equal(stream.matchesGap(1920, 244, 1), false);
+  assert.equal(stream.matchesGap(1920, 244, undefined), false);
+  assert.equal(stream.matchesGap(1920, 252, 2), false);
+  assert.equal(stream.matchesGap(3360, 244, 5), false);
+});
+
+test('sequence, packet duration and the original RTP clock must still agree on warm recovery', () => {
+  for (const fault of ['none', 'sequence', 'duration', 'timestamp', 'source', 'empty', 'long']) {
+    const flow = new ScreenRtpFlow();
+    for (let i = 0; i <= 35; ++i) flow.observe(i * 10, i * 480);
+    const start = fault === 'long' ? 42 : 39;
+    flow.observe(start * 10, start * 480);
+    flow.afterAudioGap(start * 480 + Number(fault === 'source'), 65530, 244);
+    const results: number[] = [];
+    for (let n = 1; n <= 90; ++n) {
+      const seq = (65530 + n) & 65535;
+      const r = flow.observe((start + n) * 10,
+        (start + n) * 480 + Number(fault === 'timestamp' && n === 3) * 20,
+        fault === 'empty' && n === 5 ? undefined : seq + Number(fault === 'sequence' && n === 7),
+        fault === 'duration' && n === 6 ? 252 : 244);
+      if (r === 'audio-running') results.push(n);
+    }
+    assert.deepEqual(results, fault === 'none' ? [10] : [], fault);
+  }
+});
+
+test('only an interrupted warm audio receiver can advance its own pending retry', async t => {
+  const controls: Array<(message: string) => void> = [];
+  class Probe {
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      const push = (data: string) => this.onmessage?.({ data });
+      controls.push(push);
+      queueMicrotask(() => push('ready'));
+    }
+    terminate() {}
+    postMessage() {}
+  }
+  for (const [name, value] of Object.entries({
+    Worker: Probe, RTCRtpScriptTransform: class {}, MediaStreamTrackGenerator: class {},
+    VideoDecoder: class {}, AudioDecoder: class {}, AudioWorkletNode: class {},
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : Reflect.deleteProperty(globalThis, name));
+  }
+  const source = Object.assign(new EventTarget(), { kind: 'audio', readyState: 'live', muted: false });
+  const track = source as unknown as MediaStreamTrack;
+  const rx = (await prepareScreenReceiver('audio', { codecs: [{ mimeType: 'audio/opus', clockRate: 48_000 }] }))!;
+  t.after(rx.dispose);
+  rx.bind({ track } as RTCRtpReceiver);
+  rx.register(track);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0, starts = 0;
+  let interrupt!: () => void;
+  t.mock.method(performance, 'now', () => now);
+  const wait = (ms: number) => { now += ms; t.mock.timers.tick(ms); };
+  const stop = withScreenRecovery([track], 450, (ready, failed) => {
+    interrupt = failed;
+    if (++starts < 3) ready();
+    return () => {};
+  });
+  t.after(stop);
+  const resume = () => controls[0]('audio-running');
+  resume(); wait(449);
+  assert.equal(starts, 0, 'no start without a valid initial media clock');
+  wait(1); wait(2010);
+  interrupt(); wait(110);
+  controls[0]('flow'); wait(1);
+  assert.equal(starts, 1, 'ordinary flow cannot replace a pending retry');
+  resume(); resume(); wait(1);
+  assert.equal(starts, 2, 'claim exactly one pending audio retry');
+  wait(2000);
+  interrupt(); source.muted = true;
+  resume(); wait(120);
+  assert.equal(starts, 2);
+  source.muted = false;
+  resume(); wait(1);
+  assert.equal(starts, 3);
+  interrupt();
+  resume(); wait(300);
+  assert.equal(starts, 3, 'a cold failure does not inherit earlier playback proof');
+  stop();
+  resume(); wait(10_000);
+  assert.equal(starts, 3);
 });
 
 test('only sustained RTP flow re-arms a failed decoder after a real outage', () => {
@@ -1007,6 +1781,20 @@ test('Opus concealment requires a single frame matching the known packet duratio
   }
 });
 
+test('late network delivery cannot keep restarting the decoder or make an on-time picture look early', () => {
+  const r = new ScreenDelayRecovery();
+  for (let t = 0; t <= 4000; t += 200) {
+    assert.equal(r.needsCorrection(112, 77, t, true, 36), false);
+    assert.equal(r.needsCorrection(106, 77, t + 50, true, 88), false);
+  }
+  assert.equal(r.needsCorrection(148, 77, 4250, true, 119), false);
+  assert.equal(r.needsCorrection(151, 77, 4500, true, 116), true);
+  r.retired(4800, 'failed');
+  assert.equal(r.needsCorrection(180, 77, 5050, true, 164), false);
+  for (const t of [13_000, 13_300, 13_600])
+    assert.equal(r.needsCorrection(31, 77, t, true, 25), t === 13_600);
+});
+
 test('timing recovery needs sustained lateness, space for the normal queue and a cooldown', () => {
   const guard = new ScreenDelayRecovery();
   assert.equal(guard.needsCorrection(125, 75, 0), false);
@@ -1071,19 +1859,25 @@ test('only a measured slow output can extend the initial screen delay estimate',
 
 test('the worklet timestamps the first rendered sample of the marked packet, not its arrival', () => {
   const { processor, messages, select, send, block } = soundFixture();
+  const confirmations: unknown[] = [];
+  processor.input.postMessage = (stamp: unknown) => confirmations.push(stamp);
   select();
   send(.5);
-  processor.receive({ stereo: new Float32Array(960), receivedAt: 12345 });
+  processor.receive({ stereo: new Float32Array(960), receivedAt: 12345, packet: 19 });
   for (let i = 0; i < 3; i++) block();
   assert.deepEqual(messages, ['ready']);
   block();
-  const mark = messages[1] as unknown as { type: string; sampleTime: number; samples: number; receivedAt: number };
+  const mark = messages[1] as unknown as { type: string; sampleTime: number; samples: number; receivedAt: number; packet: number };
+  assert.equal(mark.packet, 19);
   assert.equal(mark.type, 'played');
   assert.equal(mark.receivedAt, 12345);
   assert.equal(mark.samples, 480);
   assert.equal(mark.sampleTime, 480 / 48000);
+  assert.deepEqual(confirmations, [12345]);
   block();
   assert.equal(messages.length, 2);
+  for (let n = 0; n < 5; ++n) send(.25);
+  assert.deepEqual(confirmations, [12345, null]);
 });
 
 test('an overdue picture is confirmed rapidly without moving the clock after a single stall', t => {
@@ -1235,6 +2029,22 @@ test('a transient upstream delay does not restart the video decoder while the au
   }
 });
 
+test('a playing audio clock drains a single delayed train, while stale feedback, large debt and bad clocks stay strict', () => {
+  const burst = new ScreenRtpTiming(48);
+  const expired = new ScreenRtpTiming(48);
+  const severe = new ScreenRtpTiming(48);
+  const sustained = new ScreenRtpTiming(48);
+  let arrival = 0;
+  for (let i = 0; i < 45; ++i) {
+    arrival = Math.max(arrival, i * 10 + (i > 0 && i <= 18 ? 50 : 0));
+    assert.equal(burst.observe(i * 480, arrival, true)?.timestampUs, i * 10_000);
+    if (i <= 12) assert.equal(!!expired.observe(i * 480, arrival, i < 12), i < 12);
+    if (i <= 10) assert.equal(!!severe.observe(i * 480, i ? i * 10 + 100 : 0, true), i < 10);
+    if (i <= 33) assert.equal(!!sustained.observe(i * 480, i ? i * 10 + 50 : 0, true), i < 33);
+  }
+  assert.equal(burst.observe(43 * 480, 450, true), null);
+});
+
 test('an upstream queue requests a fresh picture without a storm, including around timestamp wrap', () => {
   const probe = new ScreenVideoRefresh();
   const requests: number[] = [];
@@ -1271,6 +2081,117 @@ test('confirmed debt at startup waits for a keyframe opportunity and at least th
   assert.equal(probe.observe(117100, 4550, false), false);
   assert.equal(probe.observe(126100, 4650, false), false);
   assert.equal(probe.observe(135100, 4750, false), true);
+});
+
+test('a coalesced video burst cannot retire a decoder when its fourth callback supplies the missing reference', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const base = 0xffffef00;
+  for (const step of [750, 1500]) {
+    for (const ids of [[2, 3, 4, 1], [4, 3, 2, 1], [3, 2, 4, 1]]) {
+      const seen: number[] = [];
+      const queue = new ScreenRtpReorder<{ timestamp: number; id: number }>(false, p => ({ ...p }),
+        p => seen.push(p.id));
+      const send = (id: number) => {
+        const p = { id, timestamp: (base + id * step) >>> 0 };
+        queue.push(p);
+        p.id = -1; // The transform releases frame storage immediately after the call.
+      };
+      for (const id of [-3, -2, -1, 0, ...ids, 5]) send(id);
+      assert.deepEqual(seen, [-3, -2, -1, 0, 1, 2, 3, 4, 5]);
+      // A timer from the first batch must not flush a subsequent hole.
+      send(7);
+      t.mock.timers.tick(17);
+      assert.equal(seen.at(-1), 5);
+      t.mock.timers.tick(1);
+      assert.equal(seen.at(-1), 7);
+      for (const id of [9, 10, 11]) send(id);
+      queue.close();
+      t.mock.timers.tick(50);
+      assert.equal(seen.at(-1), 7);
+    }
+  }
+});
+
+test('an actual idle video source advances immediately and a late head cannot extend an existing deadline', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const seen: number[] = [];
+  const queue = new ScreenRtpReorder<{ timestamp: number }>(false, p => ({ ...p }),
+    p => seen.push(p.timestamp));
+  const frame = (id: number) => queue.push({ timestamp: id * 1_500 });
+  for (const id of [0, 1, 2, 3, 7]) {
+    now = id * 1_000 / 60;
+    frame(id);
+    assert.equal(seen.at(-1), id * 1_500);
+  }
+  frame(9);
+  t.mock.timers.tick(17);
+  frame(10);
+  assert.equal(seen.length, 5);
+  t.mock.timers.tick(1);
+  assert.deepEqual(seen.slice(-2), [13_500, 15_000]);
+  queue.close();
+});
+
+test('only media time gained by a verified Opus burst is available for reordering', () => {
+  const clock = new ScreenOpusContinuity();
+  assert.equal(clock.reorderHeadroom(960, 244, 0, 112, true), 0);
+  clock.observe(0, 244, 65533, 100);
+  clock.observe(480, 244, 65534, 110);
+  // The normal loss deadlines remain 8 ms and 4 ms respectively.
+  assert.equal(clock.reorderHeadroom(960, 244, 0, 130, false), 0);
+  assert.equal(clock.reorderHeadroom(1920, 244, 2, 150, false), 0);
+  assert.equal(clock.reorderHeadroom(960, 244, 0, 125, false), 0);
+  assert.equal(clock.reorderHeadroom(960, 244, 0, 114, false), 16);
+  assert.equal(clock.reorderHeadroom(1920, 244, 2, 150, true), 10);
+  assert.equal(clock.reorderHeadroom(1440, 244, 1, 131, false), 9);
+  assert.equal(clock.reorderHeadroom(960, 244, undefined, 114, true), 0);
+  assert.equal(clock.reorderHeadroom(960, 252, 0, 114, true), 0);
+  assert.equal(clock.reorderHeadroom(960, 244, 1, 114, true), 0);
+  assert.equal(clock.reorderHeadroom(2400, 244, 3, 116, true), 0);
+  assert.equal(clock.reorderHeadroom(960, 244, 0, NaN, true), 0);
+  assert.equal(clock.reorderHeadroom(960, 244, 0, 109, true), 0);
+});
+
+test('a warm Opus batch does not repay the same native playout time twice', () => {
+  for (const frames of [480, 960]) {
+    const h = soundFixture();
+    let played = 0;
+    for (let n = 0; n < 182; ++n) {
+      while (played < n * frames) { h.block(); played += 128; }
+      h.send(.5, frames);
+      if (n === 1) h.select();
+    }
+    while (h.processor.available >= 128) h.block();
+    for (let n = 0; n < 4; ++n) h.block();
+    assert.equal(h.processor.dryFrames, 512);
+    const available = h.processor.available + 960;
+    h.send(.75, frames);
+    if (frames === 480) h.send(.75, 480);
+    const [left, right] = h.block();
+    assert.equal(left[127], .75);
+    assert.equal(right[127], -.75);
+    const elapsed = available - h.processor.available - 128;
+    assert.ok(elapsed <= 512);
+    assert.ok(Math.abs(elapsed - (available - (frames === 480 ? 640 : 960))) <= 1);
+    assert.deepEqual(h.messages, ['ready']);
+  }
+});
+
+test('a lasting change in network delay is not mistaken for an unfinished batch', () => {
+  for (const step of [16, 18, 20]) {
+    const h = soundFixture();
+    let played = 0;
+    for (let n = 0; n < 320; ++n) {
+      const due = n * 480 + (n < 201 ? 0 : step * 48);
+      while (played < due) { h.block(); played += 128; }
+      h.send(.5);
+      if (n === 1) h.select();
+    }
+    assert.equal(h.processor.failed, false);
+    assert.deepEqual(h.messages, ['ready']);
+  }
 });
 
 test('a duplicate older than the original eight-frame history is discarded at 120 fps', () => {

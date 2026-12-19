@@ -1,23 +1,42 @@
 import { ScreenOutputClock } from './screenFrameCadence';
+import { openScreenSpeaker } from './screenAudioOutput';
 import type { createRemoteAudioOutput } from '../audio/audioDevices';
 
 type SoundOutput = ReturnType<typeof createRemoteAudioOutput>;
 type FrameTrack = MediaStreamTrack & { writable: WritableStream<VideoFrame> };
 type Generator = new (options: { kind: 'video' }) => FrameTrack;
-type ReceiverStart = { output: WritableStream<VideoFrame> } | { audio: MessagePort; measure: boolean } | { paced: MessagePort };
+type ReceiverStart = { output: WritableStream<VideoFrame> } |
+  { audio: MessagePort; measure: boolean; speaker?: MessagePort } | { paced: MessagePort };
 type Observer = (event: 'unavailable' | 'video') => void;
 interface Receiver {
   start(options: ReceiverStart, callback: Observer): () => void;
   output?: SoundOutput;
-  resumed: Set<() => void>;
+  resumed: Set<(audioRunning?: boolean) => void>;
+  flowingAt?: number;
   hasVideoOutput: () => boolean;
+  softwareVideo?: boolean;
 }
 
 const tracks = new WeakMap<MediaStreamTrack, Receiver>();
+
+export function softwareScreenReceiver(track?: MediaStreamTrack) {
+  return !!track && tracks.get(track)?.softwareVideo === true;
+}
+
+const repairUntil = new WeakMap<MediaStreamTrack, number>();
+
+export function awaitingScreenRepair(track: MediaStreamTrack) {
+  return performance.now() < (repairUntil.get(track) ?? -Infinity);
+}
+function hasRecentFlow(track: MediaStreamTrack | undefined) {
+  const primary = track && tracks.get(track);
+  return primary?.flowingAt !== undefined && performance.now() - primary.flowingAt < 500 &&
+    (!primary.output || primary.output.source.context.state === 'running');
+}
 const modules = new WeakMap<BaseAudioContext, Promise<void>>();
 const firstFrame = new WeakMap<MediaStream, () => void>();
 
-function onScreenFlow(track: MediaStreamTrack | undefined, onResume: () => void) {
+function onScreenFlow(track: MediaStreamTrack | undefined, onResume: (audioRunning?: boolean) => void) {
   const receiver = track && tracks.get(track);
   if (!receiver) return;
   receiver.resumed.add(onResume);
@@ -33,6 +52,8 @@ export function withScreenRecovery(
   begin: (ready: () => void, interrupted: () => void) => (() => void) | undefined,
 ) {
   let release: (() => void) | undefined;
+  let waiting = true;
+  let interruptedAudio = false;
   let exhausted = false;
   let retries = 0;
   let disposed = false;
@@ -42,10 +63,12 @@ export function withScreenRecovery(
   const live = () => tracks.every(track => !track || track.readyState === 'live');
   const activate = () => {
     if (disposed || !live()) return;
+    waiting = interruptedAudio = false;
     let activeAt: number | undefined;
     release = begin(() => { activeAt = performance.now(); }, () => {
       if (disposed || !live()) return;
       const duration = activeAt === undefined ? 0 : performance.now() - activeAt;
+      interruptedAudio = duration >= 1_000 && tracks.length === 1 && tracks[0]?.kind === 'audio';
       if (duration >= 5_000) retries = 0;
       if (duration >= 1_000 && retries === 0) worked = probe = true;
       if (retries >= 2) {
@@ -74,10 +97,30 @@ export function withScreenRecovery(
   const visibility = () => {
     if (worked && !document.hidden) recovery();
   };
-  const unwatch = tracks.map(track => onScreenFlow(track, recovery));
+  // A receiver already validates a continuous RTP window, including on
+  // a delayed subscription. Use that proof once to start playout early.
+  // An unmute event alone must never defeat cold-start or retry backoff.
+  const flowing = () => hasRecentFlow(tracks[0]) && tracks.every(track => !track || !track.muted);
+  const onFlow = (audioRunning = false) => {
+    if (audioRunning) {
+      // Advance one pending retry after real media recovery. Cold
+      // decoder failures and the video retry budget are independent.
+      if (disposed || !interruptedAudio || !live() || tracks[0]?.muted) return;
+      interruptedAudio = false;
+      clearTimeout(timer);
+      if (exhausted) { retries = 0; exhausted = false; }
+      timer = setTimeout(activate, 0);
+      return;
+    }
+    if (!waiting) { recovery(); return; }
+    if (disposed || !live() || !flowing()) return;
+    clearTimeout(timer);
+    timer = setTimeout(activate, 0);
+  };
+  const unwatch = tracks.map(track => onScreenFlow(track, onFlow));
   for (const track of tracks) track?.addEventListener('unmute', recovery);
   globalThis.document?.addEventListener('visibilitychange', visibility);
-  timer = setTimeout(activate, delay);
+  timer = setTimeout(activate, flowing() ? 0 : delay);
   return () => {
     disposed = true;
     clearTimeout(timer);
@@ -102,7 +145,14 @@ async function supportsInteractiveVideo() {
     return await Promise.race([
       VideoDecoder.isConfigSupported({
         codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true,
-      }).then(result => result.supported === true),
+      }).then(async result => {
+        if (result.supported) return true;
+        if (result.supported !== false) return false;
+        const fallback = await VideoDecoder.isConfigSupported({
+          codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-software', optimizeForLatency: true,
+        });
+        return fallback.supported === true ? 'software' as const : false;
+      }),
       new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), 400); }),
     ]);
   } finally {
@@ -113,47 +163,63 @@ async function supportsInteractiveVideo() {
 /** Install only on supported screen consumers, before the first RTP packet.
  * The receiver and its original track remain the authoritative stream. */
 export async function prepareScreenReceiver(kind: string, parameters: unknown) {
-  const codec = (parameters as { codecs?: RTCRtpCodec[] } | undefined)?.codecs?.[0];
-  if (!codec || !generator() || typeof RTCRtpScriptTransform !== 'function' ||
+  if (!generator() || typeof RTCRtpScriptTransform !== 'function' ||
       typeof Worker !== 'function' || typeof VideoDecoder !== 'function') return;
-  const mime = codec.mimeType?.toLowerCase();
-  if (kind === 'video' ? mime !== 'video/av1' : mime !== 'audio/opus' ||
-    codec.clockRate !== 48_000 || typeof AudioDecoder !== 'function' || typeof AudioWorkletNode !== 'function')
-    return;
+  if (kind === 'audio' && (typeof AudioDecoder !== 'function' || typeof AudioWorkletNode !== 'function')) return;
+  const accepts = (params: unknown) => {
+    const codec = (params as { codecs?: RTCRtpCodec[] } | undefined)?.codecs?.[0];
+    const mime = typeof codec?.mimeType === 'string' ? codec.mimeType.toLowerCase() : undefined;
+    return kind === 'video' ? mime === 'video/av1'
+      : kind === 'audio' && mime === 'audio/opus' && codec?.clockRate === 48_000;
+  };
+  if (!(parameters instanceof Promise) && !accepts(parameters)) return;
 
   let worker: Worker | undefined;
   try {
-    if (kind === 'video' && !await supportsInteractiveVideo()) return;
     worker = new Worker(new URL('./screenReceiverWorker.ts', import.meta.url), {
       type: 'module', name: 'cove-screen-receiver',
     });
     const endpoint = worker;
     // A missing worker in an older bundle must not intercept the native stream.
-    const ready = await new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(false), 400);
+    let failed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const loading = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), 400);
       endpoint.onmessage = ({ data }) => { clearTimeout(timer); resolve(data === 'ready'); };
-      endpoint.onerror = () => { clearTimeout(timer); resolve(false); };
+      endpoint.onerror = endpoint.onmessageerror = () => { failed = true; clearTimeout(timer); resolve(false); };
     });
-    if (!ready) { worker.terminate(); return; }
+    // Worker startup, codec capability and the SFU reply are independent.
+    // Never attach a transform until all three agree on the received format.
+    const capability = kind === 'video' ? supportsInteractiveVideo().catch(() => false) : true;
+    if (!accepts(await parameters)) {
+      clearTimeout(timer);
+      worker.terminate();
+      return;
+    }
+    const [ready, supported] = await Promise.all([loading, capability]);
+    if (failed || !ready || !supported) { worker.terminate(); return; }
 
     let owner: MediaStreamTrack | undefined;
     let attached: RTCRtpReceiver | undefined;
     let transform: RTCRtpScriptTransform | undefined;
     let relay: Worker | undefined;
     let disposed = false;
-    let failed = false;
     let generation = 0;
     let delivering = false;
     let observer: Observer | undefined;
     const receiver: Receiver = {
       resumed: new Set(),
       hasVideoOutput: () => delivering && !failed,
+      softwareVideo: supported === 'software',
       start(options, onEvent) {
         if (disposed || failed || !attached || observer) throw new Error('Screen receiver unavailable');
         const id = ++generation;
         observer = onEvent;
         const transfer = 'output' in options ? options.output : 'audio' in options ? options.audio : options.paced;
-        try { endpoint.postMessage({ id, ...options }, [transfer]); }
+        const ports = 'audio' in options && options.speaker ? [transfer, options.speaker] : [transfer];
+        try {
+          endpoint.postMessage({ id, ...options, ...(supported === 'software' && { softwareVideo: true }) }, ports);
+        }
         catch (error) { observer = undefined; throw error; }
         return () => {
           if (id !== generation) return;
@@ -183,7 +249,12 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
     endpoint.onerror = endpoint.onmessageerror = fail;
     endpoint.onmessage = ({ data }) => {
       if (data === 'error') fail();
-      else if (data === 'flow') receiver.resumed.forEach(resume => resume());
+      else if (data === 'flow') {
+        receiver.flowingAt = performance.now();
+        receiver.resumed.forEach(resume => resume());
+      } else if (data === 'audio-running' && kind === 'audio') {
+        receiver.resumed.forEach(resume => resume(true));
+      }
       else if (data.id === generation) {
         delivering = data.type === 'video';
         observer?.(data.type);
@@ -203,7 +274,9 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
       bind(rtp: RTCRtpReceiver) {
         if (disposed || failed || rtp.transform) return;
         try {
-          transform = new RTCRtpScriptTransform(endpoint, { kind });
+          transform = new RTCRtpScriptTransform(endpoint, {
+            kind, ...(supported === 'software' && { softwareVideo: true }),
+          });
           rtp.transform = transform;
           attached = rtp;
         } catch { dispose(); }
@@ -223,10 +296,10 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
   }
 }
 
-/** Keep the original receiver connected if the hardware decoder cannot start. */
-export function startScreenResync(track: MediaStreamTrack, port: MessagePort, interrupted: () => void) {
+/** Keep the original receiver connected while verifying the replacement. */
+export function startScreenResync(track: MediaStreamTrack, port: MessagePort, interrupted: () => void, allowSoftware = false) {
   const receiver = tracks.get(track);
-  if (!receiver) return;
+  if (!receiver || (receiver.softwareVideo && !allowSoftware)) return;
   try {
     return receiver.start({ paced: port }, event => {
       if (event === 'unavailable') interrupted();
@@ -273,6 +346,11 @@ export function startScreenSound(
   let restore: (() => void) | null = null;
   let stopDecoder: (() => void) | undefined;
   let releaseClock: (() => void) | undefined;
+  let speaker: ReturnType<typeof openScreenSpeaker>;
+  const webTarget = () => clock.target(context as AudioContext, outputDelay(context));
+  // A device estimate can prime video, but cannot prove a faster audio
+  // route. Only a selected worklet emits the five measured packet stamps.
+  const verifiedTarget = () => clock.measuredTarget(context as AudioContext, outputDelay(context));
   const timeout = setTimeout(fail, 3_000);
 
   function stop() {
@@ -280,6 +358,7 @@ export function startScreenSound(
     active = false;
     clearTimeout(timeout);
     try { releaseClock?.(); } catch { /* Playback cleanup is independent of Windows timers. */ }
+    speaker?.close();
     restore?.();
     stopDecoder?.();
     if (node) {
@@ -312,23 +391,39 @@ export function startScreenSound(
     node.port.onmessage = ({ data }) => {
       if (!active) return;
       if (measure && data?.type === 'played') {
-        clock.observe(data, context as AudioContext, outputDelay(context));
+        const at = clock.observe(data, context as AudioContext, outputDelay(context));
+        if (at !== undefined && Number.isSafeInteger(data.packet)) speaker?.stamp(data.packet, at, data.sampleTime);
         return;
       }
       if (data === 'recovering') {
         clock = new ScreenOutputClock();
-        recovering?.();
+        if (!speaker?.coverWebRecovery(() => { if (active) recovering?.(); })) recovering?.();
         return;
       }
       if (data !== 'ready') { fail(); return; }
+      speaker?.webReady();
       clearTimeout(timeout);
       onReady({
         select() { if (active) node?.port.postMessage('select'); },
         outputDelay: () => active ? outputDelay(context) : undefined,
-        targetAge: () => active ? clock.target(context as AudioContext, outputDelay(context)) : undefined,
+        targetAge: () => active ? speaker?.targetAge() ?? webTarget() : undefined,
       });
     };
-    restore = output.insertProcessor(node);
+    if (measure) {
+      try {
+        speaker = openScreenSpeaker(track, output, verifiedTarget, webClock => {
+          try { node?.port.postMessage({ webClock: webClock ?? 0 }); }
+          catch { /* Keep the selected route alive if a standby port closes. */ }
+        });
+      }
+      catch { /* Optional output not supported by this device. */ }
+    }
+    restore = output.insertProcessor(node, speaker?.gate);
+    if (!restore && speaker) {
+      speaker.close();
+      speaker = undefined;
+      restore = output.insertProcessor(node);
+    }
     if (!restore) { fail(); return; }
     // A hidden Windows renderer can consume only 10 ms every 15.6 ms.
     // Acquire the clock before the first packet, not after filling the queue.
@@ -336,7 +431,7 @@ export function startScreenSound(
     catch { /* Clock recovery in the worklet also covers older builds. */ }
     const channel = new MessageChannel();
     node.port.postMessage({ input: channel.port1 }, [channel.port1]);
-    stopDecoder = receiver.start({ audio: channel.port2, measure }, fail);
+    stopDecoder = receiver.start({ audio: channel.port2, measure, ...(speaker && { speaker: speaker.port }) }, fail);
   };
   void install().catch(fail);
   return stop;
@@ -351,7 +446,8 @@ export function startInteractivePlayback(
 ) {
   const video = tracks.get(track);
   const Track = generator();
-  if (!video || !Track) return;
+  // A second CPU decoder is only justified by measured local queueing.
+  if (!video || !Track || video.softwareVideo) return;
   let active = true;
   let generated: FrameTrack | undefined;
   let stopVideo: (() => void) | undefined;
@@ -392,6 +488,57 @@ export function startInteractivePlayback(
   return stop;
 }
 
+type VideoDecodeStats = {
+  ssrc: number; timestamp: number; packetsLost: number; nackCount: number;
+  framesReceived: number; framesDecoded: number;
+  frameWidth?: number; frameHeight?: number; totalDecodeTime?: number; codecId?: string;
+  decoderImplementation?: string; powerEfficientDecoder?: boolean;
+};
+
+/** A key-frame loss can make Chromium permanently replace a working
+ * D3D11 decoder with software in the same receiver. Require the previous
+ * hardware path, the explicit fallback and sustained decode pressure. */
+class ScreenDecoderHealth {
+  private hardware?: VideoDecodeStats;
+  private behind = 0;
+
+  observe(now: VideoDecodeStats | undefined, prior?: VideoDecodeStats) {
+    if (now?.powerEfficientDecoder === true && Number.isFinite(now.ssrc) && Number.isFinite(now.timestamp) &&
+        now.decoderImplementation?.includes('D3D11VideoDecoder') &&
+        !now.decoderImplementation.includes('fallback') && (now.framesDecoded ?? 0) >= 30 &&
+        (now.frameWidth ?? 0) > 0 && (now.frameHeight ?? 0) > 0) {
+      this.hardware = now;
+      this.behind = 0;
+      return;
+    }
+    const original = this.hardware;
+    if (!original || !now || !prior || original.ssrc !== now.ssrc || prior.ssrc !== now.ssrc ||
+        now.frameWidth !== original.frameWidth || now.frameHeight !== original.frameHeight ||
+        now.codecId !== original.codecId || now.timestamp < original.timestamp ||
+        now.powerEfficientDecoder !== false || !now.decoderImplementation?.startsWith('dav1d (fallback from:') ||
+        !now.decoderImplementation.includes('D3D11VideoDecoder')) {
+      this.hardware = undefined;
+      this.behind = 0;
+      return;
+    }
+    if (prior.powerEfficientDecoder !== false) return 'check';
+    const elapsed = now.timestamp - prior.timestamp;
+    const input = now.framesReceived - prior.framesReceived;
+    const output = now.framesDecoded - prior.framesDecoded;
+    const decode = ((now.totalDecodeTime ?? NaN) - (prior.totalDecodeTime ?? NaN)) * 1_000;
+    const missed = input - output;
+    const overloaded = elapsed >= 250 && elapsed <= 1_500 && input >= 8 && output >= 2 &&
+      missed >= 3 && missed >= input * .12 && decode * input >= elapsed * output * .90 &&
+      Number.isFinite(decode) && Number.isFinite(now.packetsLost) && now.packetsLost === prior.packetsLost &&
+      now.nackCount >= prior.nackCount && now.nackCount <= prior.nackCount + 2;
+    this.behind = overloaded ? this.behind + 1 : 0;
+    // Allow ordinary-rate streams time to establish their timed layer.
+    // A working alternate takes precedence over replacing this receiver.
+    if (this.behind >= (input * 1_000 >= 80 * elapsed ? 2 : 4)) return 'replace';
+    if (this.behind || now.timestamp - original.timestamp < 3_000) return 'check';
+  }
+}
+
 /** The browser can stop assembling video before the first frame or after
  * initial success. Only resubscribe if packets continue and repeated keyframe
  * requests are not restoring playback. Never disturb a working second path. */
@@ -399,7 +546,11 @@ export function guardScreenVideo(
   receiver: RTCRtpReceiver,
   current: () => boolean,
   recover: () => void,
+  requestKeyFrame?: (reason: 'loss' | 'startup') => void,
+  replaceDecoder?: () => void,
 ) {
+  const watchingSince = performance.now();
+  const decoder = new ScreenDecoderHealth();
   let disposed = false;
   type Progress = {
     ssrc: number; packetsReceived: number; pliCount: number; framesDecoded: number;
@@ -410,8 +561,11 @@ export function guardScreenVideo(
   let stalled = 0;
   let samples = 0;
   let statsFailures = 0;
+  let lastRequest = -Infinity;
+  let requestedAtFrame = -1;
   const check = async () => {
     if (disposed || !current()) return;
+    let verifyGap = false;
     try {
       const report = await receiver.getStats();
       if (disposed || !current()) return;
@@ -422,6 +576,44 @@ export function guardScreenVideo(
       if (row && (row.framesReceived > 0 || row.framesDecoded > 0 || row.codecId)) started = true;
       const prev = previous;
       previous = row;
+      if (replaceDecoder) {
+        const action = decoder.observe(row, prev);
+        if (action === 'replace' && !tracks.get(receiver.track)?.hasVideoOutput()) {
+          disposed = true;
+          replaceDecoder();
+          return;
+        }
+        verifyGap = action === 'check';
+      }
+      // A missing reference packet can block frame assembly for three
+      // seconds despite repeated NACKs. The first AV1 temporal-layer change
+      // can also forward just the tail of a frame with continuous RTP sequence
+      // numbers. In that case the server must confirm the layer change.
+      if (requestKeyFrame && row?.framesDecoded > 0 && Number.isFinite(row.framesReceived) &&
+          Number.isFinite(row.pliCount) && row.timestamp - lastRequest >= 3_000 &&
+          row.framesDecoded !== requestedAtFrame && !tracks.get(receiver.track)?.hasVideoOutput()) {
+        const startup = performance.now() - watchingSince < 2_700 &&
+          row.framesDecoded === 1 && row.keyFramesDecoded === 1 &&
+          row.framesReceived === 1 && row.nackCount >= 0 && row.nackCount <= 3 &&
+          row.packetsLost === 0 && row.pliCount === 0;
+        const loss = row.packetsLost > 0 && row.nackCount > 0;
+        if (startup || loss) {
+          if (!prev || prev.ssrc !== row.ssrc) verifyGap = true;
+          else if ((startup || row.nackCount > prev.nackCount) && row.pliCount === prev.pliCount) {
+            const duration = row.timestamp - prev.timestamp;
+            if (duration >= 250 && duration < 1_500 &&
+                row.framesReceived === prev.framesReceived && row.framesDecoded === prev.framesDecoded &&
+                (startup ? row.nackCount === prev.nackCount && row.packetsReceived >= prev.packetsReceived + 48 :
+                  row.packetsReceived >= prev.packetsReceived + 8 && row.nackCount >= prev.nackCount + 2)) {
+              requestedAtFrame = row.framesDecoded;
+              lastRequest = row.timestamp;
+              repairUntil.set(receiver.track, performance.now() + 3_000);
+              requestKeyFrame(startup ? 'startup' : 'loss');
+            } else if (!startup || prev.framesDecoded !== 1 || row.packetsReceived > prev.packetsReceived)
+              verifyGap = true;
+          }
+        }
+      }
       let restart = false;
       if (row && prev && row.ssrc === prev.ssrc && row.packetsReceived >= prev.packetsReceived + 5 &&
           row.pliCount > prev.pliCount && !tracks.get(receiver.track)?.hasVideoOutput()) {
@@ -452,8 +644,42 @@ export function guardScreenVideo(
       if (++statsFailures >= 5) return;
     }
     if (!disposed && current() && (started || ++samples < 5))
-      timer = setTimeout(check, started ? 1_000 : 700);
+      schedule(verifyGap ? 300 : started ? 1_000 : 700);
   };
-  let timer = setTimeout(check, 850);
+
+  // The synchronization source advances only when a frame is delivered
+  // to the track. Wake the existing stats check once on a frozen timestamp.
+  // Static screens, occlusion or a slow display alone cannot trigger a PLI.
+  let timer: ReturnType<typeof setTimeout>;
+  let stamp: number | undefined;
+  let checked = false;
+  function frozen() {
+    try {
+      const latest = receiver.getSynchronizationSources().find(s => s.source !== 1234);
+      if (!latest || !Number.isFinite(latest.rtpTimestamp)) return false;
+      if (stamp !== latest.rtpTimestamp) {
+        stamp = latest.rtpTimestamp;
+        checked = false;
+      } else if (!checked) {
+        checked = true;
+        return true;
+      }
+    } catch { /* Keep the normal stats interval. */ }
+    return false;
+  }
+  function schedule(delay: number) {
+    if (!requestKeyFrame || delay <= 300 || typeof receiver.getSynchronizationSources !== 'function') {
+      timer = setTimeout(check, delay);
+      return;
+    }
+    const tick = () => {
+      if (disposed || !current()) return;
+      delay -= 150;
+      if (frozen()) { void check(); return; }
+      timer = delay > 150 ? setTimeout(tick, 150) : setTimeout(check, delay);
+    };
+    timer = setTimeout(tick, 150);
+  }
+  schedule(850);
   return () => { disposed = true; clearTimeout(timer); };
 }

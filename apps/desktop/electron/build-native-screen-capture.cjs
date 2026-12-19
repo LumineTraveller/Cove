@@ -43,8 +43,9 @@ fs.mkdirSync(path.dirname(output), { recursive: true });
 const result = spawnSync(compiler, [
   '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static',
   ...(acquireMode === undefined ? [] : [`-DCOVE_NATIVE_CAPTURE_NONBLOCKING_ACQUIRE=${acquireMode === 'poll' ? 1 : 0}`]),
-  path.join(__dirname, 'native-screen-capture-helper.cpp'), '-o', output,
-  '-ld3d11', '-ld3dcompiler', '-ldxgi', '-lkernel32', '-luser32', '-lgdi32',
+  '-DCOVE_SCREEN_AUDIO_OUTPUT=1', path.join(__dirname, 'native-screen-capture-helper.cpp'),
+  path.join(__dirname, 'screen-audio-output.cpp'), '-o', output,
+  '-ld3d11', '-ld3dcompiler', '-ldxgi', '-lkernel32', '-luser32', '-lgdi32', '-lole32', '-luuid', '-lavrt',
 ], { stdio: 'inherit', windowsHide: true });
 if (result.error) throw new Error(`Native compiler could not start: ${result.error.code || 'unknown'}`);
 if (result.status !== 0) throw new Error('Native screen capture compilation failed');
@@ -63,6 +64,8 @@ if (selfTest) {
 console.log(JSON.stringify({ output, selectedAcquireMode: acquireMode || 'poll', defaultCompletionPolicy: 'auto',
   helperSourceSha256: crypto.createHash('sha256').update(
     fs.readFileSync(path.join(__dirname, 'native-screen-capture-helper.cpp'))).digest('hex'),
+  audioOutputSourceSha256: crypto.createHash('sha256').update(
+    fs.readFileSync(path.join(__dirname, 'screen-audio-output.cpp'))).digest('hex'),
   bytes: fs.statSync(output).size,
   sha256: crypto.createHash('sha256').update(fs.readFileSync(output)).digest('hex'),
   handlesOutput, handlesBytes: fs.statSync(handlesOutput).size,

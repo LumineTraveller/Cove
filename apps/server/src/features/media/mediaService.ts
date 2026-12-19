@@ -146,8 +146,12 @@ export function createMediaService(deps: CreateMediaServiceDependencies) {
     for (const peer of peers.values()) {
       for (const consumer of peer.consumers.values()) {
         if (consumer.closed) continue;
-        if (consumer.producerId === producerId) directCount += 1;
-        else if (variants?.has(consumer.producerId)) mobileCount += 1;
+        if (consumer.producerId === producerId) {
+          // Another viewer or a mobile rendition can trigger a recount
+          // while the first direct consumer is still being negotiated.
+          // Only its own paused flag matters, never producerPaused.
+          if (sourceType !== 'screen' || !consumer.paused) directCount += 1;
+        } else if (variants?.has(consumer.producerId)) mobileCount += 1;
       }
     }
     const forceMuted =

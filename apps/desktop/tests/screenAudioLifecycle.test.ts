@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { ScreenPcmSink, ScreenPcmWriter } from '../src/features/media/application-audio/screenPcmWriter';
 import test, { type TestContext } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -72,6 +74,243 @@ function fixture(t: TestContext) {
     capture: (next: typeof capture) => { capture = next; }, publish: (next: typeof publish) => { publish = next; },
     suspend: (next: typeof suspend) => { suspend = next; } };
 }
+
+test('transferring to a later worker does not add its global time origin to Opus capture time', async t => {
+  const f = fixture(t);
+  const times: number[] = [];
+  f.replace('AudioData', class {
+    constructor(data: AudioDataInit) { times.push(data.timestamp); }
+    close() {}
+  });
+  const start = performance.now() * 1000;
+  const skew = 4234.25;
+  const fail = t.mock.fn();
+  const source = new ScreenPcmSink(new WritableStream(), 1, fail, {
+    origin: performance.timeOrigin - skew,
+    nextUs: start + skew * 1000 - 10000, lastInputUs: start + skew * 1000,
+    gain: 1, written: 48000, dropped: 15, underflows: 2,
+  });
+  t.after(() => source.close());
+  source.push(new Uint8Array(3840));
+  await settle();
+  assert.deepEqual(times, [Math.round(start - 10000), Math.round(start)]);
+  assert.equal(source.diagnostics.droppedFrames, 15);
+  assert.equal(source.diagnostics.underflows, 2);
+  assert.equal(source.established, true);
+  assert.equal(fail.mock.callCount(), 0);
+});
+
+function pendingScreenInput(t: TestContext, write: (samples: Int16Array) => void | Promise<void>) {
+  const f = fixture(t);
+  f.replace('AudioData', class {
+    samples: Int16Array;
+    constructor(init: AudioDataInit) {
+      this.samples = new Int16Array((init.data as Uint8Array).slice().buffer);
+    }
+    close() {}
+  });
+  f.replace('MediaStreamTrackGenerator', class extends EventTarget {
+    readyState = 'live';
+    writable = new WritableStream({ write: (block: { samples: Int16Array }) => write(block.samples) });
+    stop() { this.readyState = 'ended'; }
+  });
+  const port = { onmessage: null as any, close() {} };
+  f.replace('MessageChannel', class { port1 = port; port2 = {}; });
+  Object.assign(window, { origin: 'file://', location: { protocol: 'file:' }, postMessage() {} });
+  const hooks = { onmessage: null as any, postMessage: t.mock.fn(), terminate: t.mock.fn() };
+  const failed = t.mock.fn();
+  const writer = ScreenPcmWriter.open(1, failed)!;
+  t.after(() => writer.close());
+  const open = t.mock.fn(() => ({ ticket: 'test', close() {} }));
+  const current = { live: true };
+  const ready = () => {
+    writer.attach(hooks as unknown as Worker, open, () => current.live);
+    hooks.onmessage({ data: 'ready' });
+  };
+  return { writer, failed, open, hooks, port, current, ready };
+}
+
+test('quiet startup keeps the callback active until the first whole live packet is settled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 250;
+  t.mock.method(performance, 'now', () => now);
+  const heard: Int16Array[] = [];
+  const h = pendingScreenInput(t, samples => { heard.push(samples); });
+  h.writer.prime();
+  await settle();
+  h.ready();
+  assert.equal(h.open.mock.callCount(), 0);
+  now += 2_100;
+  t.mock.timers.tick(2_100);
+  await settle();
+  assert.equal(h.open.mock.callCount(), 0, 'a keep-alive cannot transfer the clock');
+  assert.equal(h.hooks.terminate.mock.callCount(), 0);
+  assert.equal(heard.some(a => a.some(Boolean)), false);
+  const samples = new Int16Array(960);
+  for (let i = 0; i < samples.length; ++i) samples[i] = i % 2 ? -i : i;
+  h.writer.push(new Uint8Array(samples.buffer, 0, 236));
+  await settle();
+  assert.equal(h.open.mock.callCount(), 0);
+  h.writer.push(new Uint8Array(samples.buffer, 236));
+  await settle();
+  assert.deepEqual(heard.filter(a => a.some(Boolean)), [samples]);
+  assert.equal(h.open.mock.callCount(), 1);
+  h.port.onmessage({ data: 'ready' });
+  assert.equal(h.hooks.postMessage.mock.callCount(), 1);
+  const sent = h.hooks.postMessage.mock.calls[0].arguments[0] as any;
+  assert.equal(sent.state.written, heard.length * 480);
+  assert.equal(sent.state.dropped, 0);
+  assert.equal(h.failed.mock.callCount(), 0);
+});
+
+for (const ending of ['continue', 'replaced', 'closed'] as const)
+  test(`a pending screen write honors its publication at handoff (${ending})`, async t => {
+    const held = deferred<void>();
+    const h = pendingScreenInput(t, () => held.promise);
+    h.writer.push(new Uint8Array(1920).fill(1));
+    await settle();
+    h.ready();
+    assert.equal(h.open.mock.callCount(), 0);
+    if (ending === 'replaced') h.current.live = false;
+    if (ending === 'closed') h.writer.close();
+    held.resolve();
+    await settle();
+    if (ending === 'continue') {
+      assert.equal(h.open.mock.callCount(), 1);
+      h.port.onmessage({ data: 'ready' });
+      assert.equal(h.hooks.postMessage.mock.callCount(), 1);
+    } else {
+      assert.equal(h.open.mock.callCount(), 0);
+      assert.equal(h.hooks.postMessage.mock.callCount(), 0);
+      assert.equal(h.hooks.terminate.mock.callCount(), 1);
+    }
+    assert.equal(h.failed.mock.callCount(), 0);
+  });
+
+test('the first callback after a closed input port keeps the same PCM track and sample order', async t => {
+  const f = fixture(t);
+  const writable = new WritableStream();
+  f.replace('MediaStreamTrackGenerator', class extends EventTarget {
+    readyState = 'live';
+    writable = writable;
+    stop() { this.readyState = 'ended'; }
+  });
+  f.replace('AudioData', class { close() {} });
+  const port = { onmessage: null as any, close() {} };
+  f.replace('MessageChannel', class { port1 = port; port2 = {}; });
+  Object.assign(window, { origin: 'file://', location: { protocol: 'file:' }, postMessage() {} });
+  const hooks = { onmessage: null as any, postMessage: t.mock.fn(), terminate: t.mock.fn() };
+  const failed = t.mock.fn();
+  const writer = ScreenPcmWriter.open(.75, failed)!;
+  t.after(() => writer.close());
+  writer.prime();
+  await settle();
+  writer.push(new Uint8Array(1920));
+  await settle();
+  const track = writer.track;
+  writer.attach(hooks as unknown as Worker, () => ({ ticket: 'test', close() {} }), () => true);
+  hooks.onmessage({ data: 'ready' });
+  port.onmessage({ data: 'ready' });
+  assert.equal(hooks.postMessage.mock.callCount(), 1);
+  writer.push(new Uint8Array(1920).fill(7));
+  writer.push(new Uint8Array(1920).fill(9));
+  writer.push(new Uint8Array(1920).fill(11));
+  assert.equal(failed.mock.callCount(), 0);
+  assert.equal(hooks.postMessage.mock.callCount(), 2);
+  assert.equal((hooks.postMessage.mock.calls[1].arguments[0] as any).pcm[0], 7);
+  hooks.onmessage({ data: 'received' });
+  const queued = (hooks.postMessage.mock.calls[2].arguments[0] as any).pcm;
+  assert.equal(queued.length, 3840);
+  assert.equal(queued[0], 9);
+  assert.equal(queued[1920], 11);
+  assert.equal(track, writer.track);
+  writer.setVolume(.5);
+  assert.equal((hooks.postMessage.mock.calls[3].arguments[0] as any).gain, .5);
+  writer.close();
+  assert.equal(hooks.terminate.mock.callCount(), 1);
+  assert.equal(track.readyState, 'ended');
+});
+
+test('screen PCM writer transfers only at a packet boundary and keeps both channels and the original clock', async t => {
+  const f = fixture(t);
+  const output: Array<{ timestamp: number; pcm: Int16Array }> = [];
+  f.replace('AudioData', class {
+    timestamp: number; pcm: Int16Array;
+    constructor(data: AudioDataInit) {
+      this.timestamp = data.timestamp;
+      this.pcm = new Int16Array((data.data as Uint8Array).slice().buffer);
+    }
+    close() {}
+  });
+  const stream = new WritableStream<any>({ write(block) { output.push(block); } });
+  const fail = t.mock.fn();
+  const sink = new ScreenPcmSink(stream, .5, fail);
+  t.after(() => sink.close());
+  const pcm = new Int16Array(960);
+  for (let i = 0; i < 960; i += 2) { pcm[i] = 500; pcm[i + 1] = -900; }
+  sink.prime();
+  assert.equal(sink.handoff(() => assert.fail()), false, 'in-flight write');
+  await settle();
+  sink.push(new Uint8Array(pcm.buffer, 0, 1000));
+  await settle();
+  assert.equal(sink.handoff(() => assert.fail()), false, 'half packet');
+  sink.push(new Uint8Array(pcm.buffer, 1000));
+  await settle();
+  assert.equal(sink.handoff(() => { throw Error('transfer unsupported'); }), false);
+  await settle();
+  assert.equal(fail.mock.callCount(), 0);
+  sink.push(new Uint8Array(pcm.buffer));
+  await settle();
+  let moved: ScreenPcmSink | undefined;
+  assert.ok(sink.handoff((stream, state) => {
+    moved = new ScreenPcmSink(stream, state.gain, fail, state);
+  }));
+  t.after(() => moved?.close());
+  moved!.push(new Uint8Array(pcm.buffer));
+  await settle();
+  assert.equal(fail.mock.callCount(), 0);
+  assert.equal(output.length, 4);
+  assert.equal(output[3].timestamp - output[2].timestamp, 10000);
+  assert.deepEqual(output[3].pcm, output[2].pcm);
+  assert.deepEqual(Array.from(output[3].pcm.slice(0, 2)), [250, -450]);
+});
+
+for (const replacingSocket of [true, false]) test(
+  `a worker handoff closes on ${replacingSocket ? 'session replacement' : 'producer close'} and survives transient signal loss`, async t => {
+    const f = fixture(t);
+    class Generator extends EventTarget {
+      readyState = 'live';
+      writable = new WritableStream();
+      stop() { this.readyState = 'ended'; }
+    }
+    f.replace('MediaStreamTrackGenerator', Generator);
+    f.replace('AudioData', class { close() {} });
+    const stop = t.mock.fn();
+    f.replace('Worker', class { terminate = stop; });
+    const observer = new EventEmitter();
+    const notices = new EventEmitter();
+    Object.assign(f.socket, { on: notices.on.bind(notices), off: notices.off.bind(notices) });
+    f.capture(async () => ({ ok: true, error: undefined, session: 41 }));
+    window.coveScreenAudio!.openInput = () => ({ ticket: 'fake', close() {} });
+    const active = { ...producer('first'), observer };
+    f.publish(async () => active);
+    await f.api.startScreenAudio();
+    Object.assign(f.socket, { id: undefined, connected: false });
+    notices.emit('connect');
+    assert.equal(stop.mock.callCount(), 0);
+    if (replacingSocket) {
+      Object.assign(f.socket, { id: 'second', connected: true });
+      notices.emit('connect');
+    } else {
+      active.closed = true;
+      observer.emit('close');
+    }
+    assert.equal(stop.mock.callCount(), 1);
+    assert.equal(f.produced[0].track.readyState, 'ended');
+    f.api.closeScreenAudio();
+    assert.equal(observer.listenerCount('close'), 0);
+    assert.equal(notices.listenerCount('connect'), 0);
+  });
 
 test('screen sound stays in the video RTP group with continuous stereo Opus', async t => {
   const f = fixture(t);

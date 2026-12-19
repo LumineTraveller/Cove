@@ -4,6 +4,7 @@ import React from 'react';
 import { EventEmitter } from 'node:events';
 import { renderToString } from 'react-dom/server';
 import { useScreenViewing } from '../src/features/media/screen/useScreenViewing';
+import { beginScreenVideoRepair, repairingScreenVideo } from '../src/features/media/transport/screenPlayout';
 import { useMediaTransports } from '../src/features/media/transport/useMediaTransports';
 import { awaitingScreenVideo, screenDownlink, supportScreenDownlink } from '../src/features/media/transport/screenDownlink';
 
@@ -161,6 +162,39 @@ for (const order of [['video', 'audio'], ['audio', 'video']]) {
     for (const output of f.deps.remoteAudioOutputs.current.values()) output.close();
   });
 }
+
+test('a video-only repair keeps the live sound stream until a successor takes ownership', async t => {
+  installStream(t);
+  const f = fixture();
+  const audio = { kind: 'audio', readyState: 'live' } as MediaStreamTrack;
+  const video = { kind: 'video', readyState: 'live' } as MediaStreamTrack;
+  const other = { kind: 'video', readyState: 'live' } as MediaStreamTrack;
+  const stream = new MediaStream([audio]);
+  f.deps.screenStreams.current.set('peer-1', stream);
+  const observer = new EventEmitter();
+  Object.assign(f.consumer, { kind: 'video', track: video, observer });
+  const pending = f.api.consumeProducer('producer-1', 'peer-1', 'video', { type: 'screen' });
+  await flush();
+  f.reply({});
+  assert.equal(await pending, true);
+  assert.equal(f.deps.screen.stream, stream);
+  assert.equal(beginScreenVideoRepair(stream, other), undefined);
+  const release = beginScreenVideoRepair(stream, video)!;
+  assert.equal(repairingScreenVideo(audio, video), true);
+  assert.equal(repairingScreenVideo(audio, other), false);
+  observer.emit('close');
+  assert.deepEqual(stream.getTracks(), [audio]);
+  assert.equal(f.deps.screen?.stream, stream);
+  stream.addTrack(other);
+  release(true);
+  assert.equal(repairingScreenVideo(audio, other), false, 'a pending clock never masks the next detach');
+  assert.equal(repairingScreenVideo(audio), true);
+  const finish = beginScreenVideoRepair(stream, other)!;
+  release();
+  assert.equal(repairingScreenVideo(audio, other), true, 'a stale repair cannot release its successor');
+  finish();
+  assert.equal(repairingScreenVideo(audio), false);
+});
 
 test('resume rejection removes the early attached screen and permits retry', async t => {
   installStream(t);
@@ -487,7 +521,10 @@ test(`screen frame protection handles ${state} without disturbing the paired aud
   const f = fixture();
   let reads = 0;
   let release!: () => void;
-  const audioStream = {};
+  installStream(t);
+  const audio = { kind: 'audio', readyState: 'live' } as MediaStreamTrack;
+  const audioStream = new MediaStream([f.consumer.track as MediaStreamTrack, audio]);
+  let held = false;
   const observer = new EventEmitter();
   Object.assign(f.consumer, {
     observer,
@@ -526,6 +563,7 @@ test(`screen frame protection handles ${state} without disturbing the paired aud
     if (mode === 'native') {
       assert.equal(current?.(), true);
       assert.equal(f.deps.screenStreams.current.get(peer), audioStream);
+      held = repairingScreenVideo(audio, f.consumer.track as MediaStreamTrack);
       assert.equal(f.consumer.closed, true);
       return state !== 'retry-failed';
     }
@@ -550,6 +588,8 @@ test(`screen frame protection handles ${state} without disturbing the paired aud
   for (let i = 0; i < 6; i++) { t.mock.timers.tick(1_000); await flush(); }
   if (state === 'stats-interrupted') assert.equal(reads, 7, 'two fresh intervals must follow the interruption');
   if (state === 'unsupported') assert.equal(reads, 5);
+  assert.equal(held, requests.includes('native'));
+  assert.equal(repairingScreenVideo(audio), false);
   assert.deepEqual(requests, state === 'stalled' || state === 'retry-failed' || state === 'late-stall' || state === 'stats-interrupted'
     ? ['video', 'audio', 'native'] : ['video', 'audio']);
   assert.equal(f.deps.watchingScreenPeerRef.current,

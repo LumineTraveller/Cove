@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { guardScreenVideo } from './screenInteractivePlayback';
-import { immediateScreens, type ReceiverMode } from '../transport/screenPlayout';
+import { beginScreenVideoRepair, immediateScreens, type ReceiverMode } from '../transport/screenPlayout';
 import { openScreenDownlink } from '../transport/screenDownlink';
 import { createScreenWatchRecovery, isStaleScreenPublication, type ScreenPublication, type ScreenPublicationClosed } from '@cove/client-core';
 import { Socket } from 'socket.io-client';
@@ -214,22 +214,31 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
       const owns = () => isCurrent() && !consumer.closed &&
         deps.consumerByProducer.current.get(videoProducerId) === id &&
         deps.consumers.current.get(id)?.consumer === consumer;
-      const replace = (mode: ReceiverMode) => {
+      const replace = async (mode: ReceiverMode) => {
         if (!owns()) return;
-        // Keep audio and the watch epoch. The replacement cannot recursively
-        // request zero-delay signalling or trigger this watcher again.
-        closeLocalConsumer(id, true, 'audio');
-        void receive(mode).then(success => {
+        const release = beginScreenVideoRepair(deps.screenStreams.current.get(socketId), consumer.track);
+        let success = false;
+        try {
+          // The replacement cannot recursively request zero-delay signalling.
+          closeLocalConsumer(id, true, 'audio');
+          success = await receive(mode);
+        } catch (error) {
+          console.warn('[screen] 恢复共享画面失败', error);
+        } finally {
+          release?.(success && isCurrent());
           if (!success && isCurrent() && !deps.consumerByProducer.current.has(videoProducerId))
             stopWatchingScreen();
-        });
+        }
       };
       if (direct) direct.restore = () => replace('buffered');
-      const stop = guardScreenVideo(receiver, owns, () => replace('native'));
+      const stop = guardScreenVideo(receiver, owns, () => replace('native'), reason => {
+        if (owns() && deps.socket.connected)
+          deps.socket.volatile.emit('ms:request-screen-keyframe', { consumerId: consumer.id, reason });
+      }, () => replace('buffered'));
       consumer.observer.once('close', stop);
     }
     return true;
-  }, [deps.consumeProducer, deps.consumers, deps.consumerByProducer, closeLocalConsumer, stopWatchingScreen]);
+  }, [deps.consumeProducer, deps.consumers, deps.consumerByProducer, deps.screenStreams, deps.socket, closeLocalConsumer, stopWatchingScreen]);
 
   recoveryActions.current = {
     replacing: peerId => {

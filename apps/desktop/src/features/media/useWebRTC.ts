@@ -681,6 +681,9 @@ export function useWebRTC(socket: Socket, roomId: string) {
     get audioCtxRef() {
       return audioCtxRef;
     },
+    get rawAudioRef() {
+      return rawAudioRef;
+    },
     get masterOutputVolumeRef() {
       return masterOutputVolumeRef;
     },

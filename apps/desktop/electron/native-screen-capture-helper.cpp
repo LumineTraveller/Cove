@@ -2904,8 +2904,18 @@ static void selfTest() {
   std::cout << "{\"type\":\"self-test\",\"passed\":true,\"cpuOnly\":true,\"selectedAcquireMode\":\""
     << selectedAcquireMode() << "\",\"checks\":" << checks << "}" << std::endl;
 }
+#ifdef COVE_SCREEN_AUDIO_OUTPUT
+int runScreenAudioOutput(const char* service);
+bool screenAudioOutputSelfTest();
+#endif
+
 int main(int argc, char** argv) {
   try {
+#ifdef COVE_SCREEN_AUDIO_OUTPUT
+    if (argc == 3 && std::string(argv[1]) == "--play-screen-audio") return runScreenAudioOutput(argv[2]);
+    if (argc == 2 && std::string(argv[1]) == "--self-test")
+      require(screenAudioOutputSelfTest(), "screen_audio_output_self_test_failed");
+#endif
     if (argc == 2 && std::string(argv[1]) == "--self-test") selfTest();
     else capture(options(argc, argv));
     return 0;

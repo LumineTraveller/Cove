@@ -27,6 +27,10 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     this.ready = false;
     this.selected = false;
     this.clockProbe = null;
+    // Device frame counters only. No extra PCM, timer or look-ahead.
+    this.outputHistory = new Float64Array(160);
+    this.historyCount = 0;
+    this.lastOverflow = -Infinity;
     this.resumeFade = false;
     this.failed = false;
     this.mix = 0;
@@ -38,6 +42,15 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     this.port.onmessage = ({ data }) => {
       if (data === 'select') { this.selected = !this.clockProbe; return; }
       if (data === 'stop') { this.stop(false); return; }
+      if (Number.isFinite(data?.webClock)) {
+        this.webClock = data.webClock;
+        if (!data.webClock) this.cover = null;
+        else if (!this.cover) {
+          this.cover = new Float32Array(960);
+          this.coverIndex = 0;
+        }
+        return;
+      }
       this.input = data.input;
       this.input.onmessage = event => this.receive(event.data);
     };
@@ -58,6 +71,7 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     if (pcm.stereo) {
       this.marker = pcm.stereo;
       this.receivedAt = pcm.receivedAt;
+      this.packetIndex = pcm.packet;
       pcm = pcm.stereo;
     }
     const frames = pcm.length / 2;
@@ -65,15 +79,28 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     this.packet = frames;
     this.queue.push(pcm);
     this.available += frames;
+    // A burst of late packets can fill a healthy device queue as quickly
+    // as a slow device. Check its actual rate across 1.6 s of 10 ms Opus
+    // before and after the burst. A format change invalidates the evidence.
+    let steady = false;
+    if (frames === 480) {
+      const index = this.historyCount++ % this.outputHistory.length;
+      steady = this.historyCount > this.outputHistory.length &&
+        Math.abs(currentFrame - this.outputHistory[index] - 76_800) <= 960;
+      this.outputHistory[index] = currentFrame;
+    } else this.historyCount = 0;
     if (this.clockProbe) {
       const probe = this.clockProbe;
       probe.input += frames;
-      if (probe.input >= 15_360) {
-        // Compare at least 320 ms of PCM with real output quanta. One
-        // callback's jitter is harmless, a stalled sink must stay native.
-        const rendered = currentFrame - probe.start;
-        if (Math.abs(rendered - probe.input) <= 960) this.clockProbe = null;
-        else { probe.input = 0; probe.start = currentFrame; }
+      const error = Math.abs(currentFrame - probe.start - probe.input);
+      // A verified device can rejoin after 240 ms of fresh, rate-matched
+      // PCM. Keep the full 320 ms test on startup, repeated overflows,
+      // changes of format, or any mismatch. Never shorten a failed test.
+      if (probe.steady && steady && probe.input === 11_520 && error <= 720) {
+        this.clockProbe = null;
+      } else if (probe.input >= 15_360) {
+        if (error <= 960) this.clockProbe = null;
+        else { probe.input = 0; probe.start = currentFrame; probe.steady = false; }
       }
     }
     // Audio already covered by the native input is due for removal on the
@@ -83,7 +110,9 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       // source rate even with perfect RTP. Keep decoding, but play native
       // until both clocks agree. Never replay the accumulated audio.
       this.ready = this.selected = false;
-      this.clockProbe = { input: 0, start: currentFrame };
+      this.clockProbe = { input: 0, start: currentFrame,
+        steady: steady && currentFrame - this.lastOverflow >= 96_000 };
+      this.lastOverflow = currentFrame;
       this.resumeFade = this.mix > 0;
       this.mix = this.dryFrames = this.cursor = 0;
       this.depth = this.measured = this.phase = this.rate = 0;
@@ -91,6 +120,7 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       this.queue.length = 0;
       this.available = 0;
       this.marker = null;
+      this.input?.postMessage?.(null);
       this.port.postMessage('recovering');
     } else if (!this.ready) {
       // Keep only a fresh pair of 10 ms packets while starting or probing.
@@ -155,7 +185,13 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     } else if (!this.failed && this.dryFrames) {
       // Rejoin live audio, without accumulating a delay on each late wakeup.
       // Only discard elapsed samples when the delayed burst has arrived.
-      let elapsed = Math.min(this.dryFrames, Math.max(0, this.available - 960));
+      // The native input has already supplied these samples. After 1.6 s
+      // of short Opus packets retain five 128-sample render quanta, enough
+      // for a four-quantum device wake and the next callback. Never advance
+      // by more than the elapsed native time. Cold and 20 ms streams keep
+      // their full reserve, as does the initial playout of every stream.
+      const reserve = this.packet === 480 && this.historyCount > this.outputHistory.length ? 640 : 960;
+      let elapsed = Math.min(this.dryFrames, Math.max(0, this.available - reserve));
       while (elapsed > 0) {
         const size = this.queue[0].length / 2;
         const skip = Math.min(size - this.cursor, elapsed);
@@ -183,9 +219,11 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       const length = head.length / 2;
       if (this.marker === head) {
         // Report the actual sample position, independent of UI message delay.
-        if (this.selected && this.cursor === 0)
+        if (this.selected && this.cursor === 0) {
           this.port.postMessage({ type: 'played', samples: length, receivedAt: this.receivedAt,
-            sampleTime: (currentFrame + i) / sampleRate });
+            sampleTime: (currentFrame + i) / sampleRate, packet: this.packetIndex });
+          this.input?.postMessage?.(this.receivedAt);
+        }
         this.marker = null;
       }
       if (this.selected) this.mix = Math.min(1, this.mix + 1 / 128);
@@ -205,6 +243,20 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     }
     this.cursor += slip;
     this.available -= slip;
+    // Keep a short copy of the already rendered browser output while
+    // the optional endpoint is audible. No look-ahead or extra playout
+    // queue. The browser can bridge a late packet at the same deadline.
+    if (this.cover && !this.failed) {
+      for (let i = 0; i < outL.length; ++i) {
+        this.cover[this.coverIndex] = outL[i];
+        this.cover[480 + this.coverIndex] = outR[i];
+        if (++this.coverIndex === 480) {
+          try { this.input.postMessage({ cover: this.cover, at: this.webClock + (currentFrame + i - 479) / 48 }); }
+          catch { this.cover = null; break; }
+          this.coverIndex = 0;
+        }
+      }
+    }
     this.lastL = outL[outL.length - 1];
     this.lastR = outR[outR.length - 1];
     return !this.failed;

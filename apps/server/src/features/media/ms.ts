@@ -103,10 +103,11 @@
  *                    SakuraFrp 远程访问填 frp 的公网 IP）
  *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
  */
-import * as mediasoup from 'mediasoup';
+
 import { readListenAddress } from '../../listenAddress';
 import type { types as T } from 'mediasoup';
 import { MOBILE_SCREEN_SOURCE } from './mobileScreenVariant';
+import { openScreenWorker } from './screenWorker';
 
 export const MS_IP = process.env.MEDIASOUP_IP ?? '127.0.0.1';
 export const MS_LISTEN_IP = readListenAddress(process.env.MEDIASOUP_LISTEN_IP, 'MEDIASOUP_LISTEN_IP');
@@ -181,7 +182,7 @@ export async function openMediaListener(owner: Pick<T.Worker, 'createWebRtcServe
 
 export async function initMediasoup() {
   if (worker && !worker.closed) return;
-  worker = await mediasoup.createWorker({
+  worker = await openScreenWorker({
     logLevel: 'warn',
     rtcMinPort: MS_PORT + 1,
     rtcMaxPort: MS_PORT + 200,

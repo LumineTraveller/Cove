@@ -63,9 +63,10 @@ function directScreenHarness(t: TestContext) {
     }
     close() { this.closed = true; }
   }
+  const aborted = t.mock.fn();
   class Generator extends EventTarget {
     stop = t.mock.fn();
-    writable = new WritableStream<Block>({ write(block) {
+    writable = new WritableStream<Block>({ abort: aborted, write(block) {
       if (rejectWrite) throw new Error('audio sink closed');
       blocks.push(block);
       return pendingWrite;
@@ -82,7 +83,7 @@ function directScreenHarness(t: TestContext) {
       else Reflect.deleteProperty(globalThis, key);
     }
   });
-  return { ...h, blocks, replacement, fail() { rejectWrite = true; },
+  return { ...h, blocks, replacement, aborted, fail() { rejectWrite = true; },
     block(write: Promise<void>) { pendingWrite = write; } };
 }
 
@@ -184,6 +185,56 @@ test('a delayed IPC burst does not move subsequent sample timestamps into the fu
   await settleAudio();
   assert.deepEqual(h.blocks.map(x => x.timestamp), [90, 100, 110, 120, 130, 140].map(x => x * 1000));
   assert.equal(h.pipeline.diagnostics.underflows, 0);
+});
+
+test('idle PCM follows its sample clock despite repeated timer rounding and never replays a suspension', async t => {
+  const h = directScreenHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  const advance = async (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await settleAudio();
+  };
+  await h.pipeline.resume();
+  t.after(() => h.pipeline.close());
+  h.pipeline.setVolume(1);
+  h.pipeline.prime();
+  await settleAudio();
+  await advance(50);
+  const first = h.blocks.length;
+  assert.equal(first, 2);
+  for (let i = 0; i < 1_000; ++i) {
+    const before = h.blocks.length;
+    await advance(3); // callbacks can only wake on multiples of three
+    assert.ok(h.blocks.length - before <= 1);
+  }
+  assert.ok(Math.abs(h.blocks.length - first - 300) <= 1, 'one 480-frame packet per 10 ms');
+  const fineEnd = h.blocks.length;
+  for (let i = 0; i < 250; ++i) {
+    const before = h.blocks.length;
+    await advance(16);
+    assert.ok(h.blocks.length - before <= 2, 'at most two silent periods on a coarse clock');
+  }
+  assert.ok(Math.abs(h.blocks.length - fineEnd - 400) <= 1);
+  assert.ok(h.blocks.slice(first).every(block => block.samples.every(x => !x)));
+  const last = h.blocks.length;
+  assert.ok(h.blocks.slice(first).every((item, i) =>
+    item.timestamp - h.blocks[first + i - 1].timestamp === 10000));
+  await advance(1_300);
+  assert.equal(h.blocks.length, last + 1);
+  await advance(9);
+  assert.equal(h.blocks.length, last + 1, 'no catch-up burst after suspension');
+  const resumed = pcm(.01);
+  new Int16Array(resumed.buffer).fill(135);
+  h.pipeline.pushPcm(resumed);
+  await settleAudio();
+  await advance(1);
+  assert.equal(h.blocks.length, last + 2);
+  assert.ok(h.blocks.at(-1)!.samples.every(value => value === 135));
+  assert.equal(h.pipeline.diagnostics.droppedFrames, 0);
+  assert.equal(h.replacement.mock.callCount(), 0);
 });
 
 test('WASAPI silence already covered by idle packets is not played twice, and resumed audio is preserved', async t => {
@@ -325,8 +376,10 @@ test('a failed writer stops its idle packets while the replacement is still nego
   t.mock.timers.tick(100);
   await settleAudio();
   assert.equal(h.blocks.length, 1);
+  assert.equal(h.aborted.mock.callCount(), 0, 'the old track is owned until replacement settles');
   finish();
   await settleAudio();
+  assert.equal(h.aborted.mock.callCount(), 1);
   assert.equal(h.pipeline.track, h.track);
 });
 

@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 
 import { setMicrophoneGain, syncMicrophoneMute } from '../microphone/microphoneProcessing';
 
-import { createRemoteAudioOutput, isMemberVoiceAudio } from './audioDevices';
+import { createRemoteAudioOutput, isMemberVoiceAudio, playbackOutputChanged } from './audioDevices';
 
 import { ApplicationAudioPipeline } from '../application-audio/applicationAudio';
 import {
@@ -277,7 +277,11 @@ export function useVolumeControls(deps: useVolumeControlsDependencies) {
     } catch {
       /* 保留本次会话设置。 */
     }
-    if (deps.masterOutputGain.current) deps.masterOutputGain.current.gain.value = normalized;
+    const master = deps.masterOutputGain.current;
+    if (master) {
+      master.gain.value = normalized;
+      playbackOutputChanged(master.context);
+    }
     deps.audioEls.current.forEach((element) => {
       element.volume = Math.min(1, normalized);
       element.muted = normalized === 0;

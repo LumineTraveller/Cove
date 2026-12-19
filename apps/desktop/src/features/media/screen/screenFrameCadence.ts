@@ -2,7 +2,9 @@ const HIGH_RATE_PERIOD = 1_000 / 120;
 const EARLY_TICK_MS = 1.6;
 const LATE_TICK_MS = 1.2;
 const PREFILL_FRAMES = 5;
-const SYNC_DEADBAND_MS = 12;
+// One Opus packet. Chasing smaller fluctuations spends the reserve
+// needed by a late video frame even on otherwise steady clocks.
+const SYNC_DEADBAND_MS = 10;
 // The audio worklet starts after 20 ms, in 10 ms Opus packets. Account
 // for half a packet of phase between the capture and device callbacks.
 const AUDIO_RESERVE_MS = 20 + 10 / 2;
@@ -21,6 +23,110 @@ export function screenAudioTargetMs(outputDelayMs?: number) {
   if (outputDelayMs === undefined || !Number.isFinite(outputDelayMs) || outputDelayMs <= 0) return;
   // Do not build an unbounded video backlog for a slow external audio device.
   return Math.min(outputDelayMs + AUDIO_RESERVE_MS, 100);
+}
+
+/** A single long packet train is not a switch from 120 to 60 fps. Preserve
+ * the active display clock for one affected window only when the remaining
+ * frames still have high-rate spacing and the display itself is healthy. */
+export class ScreenInputRate {
+  private last?: number;
+  private short = 0;
+  private largest = 0;
+  private extended = false;
+  private candidate?: ScreenRefreshRate;
+
+  // Require two consistent windows before leaving native presentation.
+  // A partial startup window at 120 FPS may otherwise look like 30/60 FPS.
+  regular(frames: number, elapsed: number, ticks: number, current?: ScreenRefreshRate) {
+    const fps = frames * 1000 / elapsed;
+    const display = ticks * 1000 / elapsed;
+    const rate = display >= (current === 60 ? 76 : 85) && fps >= (current === 60 ? 48 : 54) && fps <= 68
+      ? 60 : display >= 51 && fps >= (current === 30 ? 24 : 27) && fps <= 34 ? 30 : undefined;
+    const confirmed = current !== undefined || rate === this.candidate;
+    this.candidate = confirmed ? undefined : rate;
+    return confirmed ? rate : undefined;
+  }
+
+  observe(at: number) {
+    if (this.last !== undefined) {
+      const step = at - this.last;
+      if (step > 0 && step < 1.5 * HIGH_RATE_PERIOD) this.short++;
+      this.largest = Math.max(this.largest, step);
+    }
+    this.last = at;
+  }
+
+  highRate(received: number, elapsed: number, display: boolean, active: boolean) {
+    const fps = received * 1_000 / elapsed;
+    const sustained = fps >= (active ? 80 : 100);
+    this.extended = !sustained && active && display && !this.extended && this.largest >= 80 &&
+      this.largest < 500 && fps >= 45 && this.short >= received * .65;
+    this.short = 0;
+    this.largest = 0;
+    return display && (sustained || this.extended);
+  }
+}
+
+export type ScreenRefreshRate = 30 | 60;
+
+/** Regular 30/60 FPS sources can lose every fourth decoded picture when
+ * the native video clock rounds its deadlines to a faster display. Use an
+ * independent phase for the existing decoded frames. No duplicate decoder,
+ * generated pictures or changes to the capture and network clocks. */
+export class ScreenRefreshQueue<T extends { close(): void }> {
+  private readonly pending: { value: T; at: number }[] = [];
+  private next?: number;
+  private shown = -Infinity;
+  private lastArrival = -Infinity;
+
+  constructor(public rate: ScreenRefreshRate) {}
+
+  push(value: T, now: number) {
+    // A sustained rate change can fill the queue before the next observation
+    // window. Return ownership to the original, still-live video element.
+    if (this.pending.length >= 6) {
+      value.close();
+      this.reset();
+      return false;
+    }
+    if (now - this.lastArrival > 160 && this.next !== undefined) {
+      this.reset();
+      this.next = now;
+    }
+    this.lastArrival = now;
+    this.next ??= now + Math.min(34, 1000 / this.rate + 2);
+    this.pending.push({ value, at: now });
+    return true;
+  }
+
+  followAudio(goal: number, delta: number) {
+    // A five-sample median drives a target, never the next deadline itself.
+    if (!Number.isFinite(delta) || Math.abs(delta) <= 6 || Math.abs(delta) >= 160) return goal;
+    return Math.max(14, Math.min(75, goal + Math.min(4, Math.max(-4, delta * .45))));
+  }
+
+  take(tick: number, goal: number, refresh: number) {
+    if (!this.pending.length || this.next === undefined) return;
+    const period = 1000 / this.rate;
+    const elapsed = tick - this.shown;
+    // Normally use the nearest refresh. If a complete source period has
+    // nearly elapsed, avoid spending a fourth refresh on a three-tick frame.
+    const stretch = Number.isFinite(elapsed) && elapsed > period * .875 && elapsed + refresh > period * 1.18;
+    if (this.next - tick > refresh * (stretch ? .82 : .46)) return;
+    const { value, at } = this.pending.shift()!;
+    const wait = Math.max(6, Math.min(58, goal - (6 + 1.75 * refresh)));
+    const move = Math.min(.65, Math.max(-.65, (wait - (tick - at)) * .075));
+    this.shown = tick;
+    this.next = Math.max(this.next + period + move, tick + period * .68);
+    return value;
+  }
+
+  reset() {
+    for (const entry of this.pending) entry.value.close();
+    this.pending.length = 0;
+    this.next = undefined;
+    this.shown = this.lastArrival = -Infinity;
+  }
 }
 
 /** Pace real decoded frames against display ticks. The queue owns every pending frame. */
@@ -46,11 +152,16 @@ export class ScreenFrameCadence<T extends { close(): void }> {
   }
 
   push(frame: T, now: number, extra = 0) {
-    if (now - this.previousArrival > 100) this.reset();
+    const gap = now - this.previousArrival;
+    // When a large RTP frame arrives late, the display has already spent
+    // its reserve waiting for it. Do not charge another startup prefill.
+    // Actual suspension (>500 ms) still requires a fresh timeline.
+    const drained = gap > 100 && gap < 500 && this.deadline !== null && !this.pending.length;
+    if (gap > 100) this.reset();
     this.previousArrival = now;
     const reserve = this.prefill + extra;
     if (this.deadline === null) {
-      this.deadline = now + HIGH_RATE_PERIOD * reserve;
+      this.deadline = drained ? now : now + HIGH_RATE_PERIOD * reserve;
       this.windowStart = now;
     } else {
       // After a lost source frame the old cadence can run a frame ahead
@@ -61,16 +172,20 @@ export class ScreenFrameCadence<T extends { close(): void }> {
       // sound behind for seconds. Only shorten the measurement window for
       // a confirmed offset. Keep the same step and reserve protections.
       const correcting = sync && now - sync.at < 1_000 && Math.abs(sync.difference) >= 16;
+      // The compositor normally returns a new median in about 200 ms.
+      // Without another observation, don't chase the last few milliseconds.
+      const deadband = sync && now - sync.at < 450 ? SYNC_DEADBAND_MS : 12;
       if (++this.arrivals >= (correcting ? 12 : 48)) {
         const mean = this.occupancy / this.arrivals;
         const fullRate = this.arrivals * 1000 >= 116 * (now - this.windowStart);
-        // Correct by one half-frame per window at most. Protect the reserve
-        // during a burst and leave headroom for another two decoded frames.
+        // Keep enough real pictures for an isolated late packet train.
+        // A quiet period is not proof the next decoder burst will be small.
+        // Correct by at most half a frame per observation window.
         const extend = sync
-          ? sync.difference > SYNC_DEADBAND_MS && mean < 8 + extra && this.pending.length <= 8 + extra
+          ? sync.difference > deadband && mean < 8 + extra && this.pending.length <= 8 + extra
           : mean < PREFILL_FRAMES - 1.25 && this.pending.length < PREFILL_FRAMES;
         const shorten = sync
-          ? sync.difference < -SYNC_DEADBAND_MS && mean > 3.5 && this.pending.length >= 3
+          ? sync.difference < -deadband && mean > 3.7 && this.pending.length >= 3
           : mean >= PREFILL_FRAMES + 1 && this.pending.length > PREFILL_FRAMES;
         const adjustment = fullRate && extend ? HIGH_RATE_PERIOD / 2 : shorten ? -HIGH_RATE_PERIOD / 2 : 0;
         this.deadline += adjustment;
@@ -267,7 +382,10 @@ export function observeScreenVideoAge(
           }
         } else checking = false;
         if (stopped) return;
-        if (checking) sample();
+        // Measure one short group, then sleep between medians. Sampling
+        // every fifth of a second *within* a group spans almost a second
+        // and can mix the old and new output clocks across a handoff.
+        if (checking || (mode === 'paced' && ages.length > 0)) sample();
         else timer = setTimeout(sample, 160);
       });
     } catch { /* Keep the cadence under local control if metadata is unavailable. */ }
@@ -288,8 +406,48 @@ export class ScreenDelayRecovery {
   private stable = 0;
   private cooldownUntil = 0;
   private startedAt?: number;
+  private localAt = -Infinity;
+  private localHold = 0;
 
-  needsCorrection(ageMs: number, goalMs: number, now: number, ordinary = false) {
+  private softwareAt = -Infinity;
+  private softwareLate = 0;
+
+  // Starting a software replacement costs a second decoder and a key
+  // frame. Do it only for sustained local backlog, not 1–2 late frames
+  // or the time a complete picture spent crossing the network.
+  needsSoftwareCorrection(receiverMs: number | undefined, goalMs: number, now: number) {
+    if (now < this.cooldownUntil || receiverMs === undefined || !Number.isFinite(receiverMs) ||
+        !Number.isFinite(goalMs) || goalMs <= 0 || receiverMs < Math.max(120, goalMs + 60)) {
+      this.softwareLate = 0;
+      return false;
+    }
+    if (now <= this.softwareAt || now - this.softwareAt > 800) this.softwareLate = 0;
+    this.softwareAt = now;
+    if (++this.softwareLate < 3) return false;
+    this.softwareLate = 0;
+    this.startedAt = now;
+    return true;
+  }
+
+  observeQueue(heldMs: number, now: number) {
+    if (Number.isFinite(heldMs) && heldMs >= 0 && heldMs < 500) {
+      this.localHold = heldMs;
+      this.localAt = now;
+    }
+  }
+
+  needsCorrection(ageMs: number, goalMs: number, now: number, ordinary = false, receiverMs?: number) {
+    // Decoder replacement can recover only local delay. For a late picture
+    // ask whether its *local* residence exceeds the entire sound budget.
+    // For an early picture keep the full age, including the time in transit.
+    if (ordinary && receiverMs !== undefined && Number.isFinite(receiverMs) &&
+        receiverMs >= 0 && receiverMs <= ageMs && ageMs > goalMs)
+      ageMs = Math.max(goalMs, receiverMs);
+    // Restarting the decoder cannot remove time spent in our own pacing
+    // queue. Exclude its adjustable portion before requesting a keyframe.
+    // Keep two periods of protection and expire this estimate on stalls.
+    if (!ordinary && now >= this.localAt && now - this.localAt < 400)
+      ageMs -= Math.max(0, this.localHold - 2 * HIGH_RATE_PERIOD);
     // Some receivers do not honour an increased jitter target. Give native
     // playback three full medians to follow the clock before replacing it.
     if (ordinary && now >= this.cooldownUntil && ageMs <= goalMs - 26) this.early++;
@@ -312,6 +470,8 @@ export class ScreenDelayRecovery {
     // A transient fault after successful decoding must not pin the viewer
     // back to the late native stream. Cold failures retain the full backoff.
     this.stable = this.late = this.early = 0;
+    this.softwareLate = 0;
+    this.localAt = -Infinity;
     if (this.startedAt === undefined) return;
     const warm = now - this.startedAt >= 5_000;
     this.startedAt = undefined;
@@ -359,14 +519,19 @@ export class ScreenOutputClock {
       const limit = Math.min(200, Math.max(100, delayMs + 40));
       this.targets.push(Math.min(limit, age + stamp.samples / 48 + 4));
       if (this.targets.length > 5) this.targets.shift();
+      return stamp.receivedAt + age;
     } catch { /* Use the device estimate until its clock is ready. */ }
   }
 
-  target(context: AudioContext, delayMs?: number) {
-    if (delayMs === undefined || context.state !== 'running') return;
-    if (this.targets.length !== 5 || this.latency === undefined || this.sink !== clockSink(context) ||
-        Math.abs(this.latency - delayMs) > 8 || performance.now() - this.sampledAt > 1200)
-      return screenAudioTargetMs(delayMs);
+  measuredTarget(context: AudioContext, delayMs?: number) {
+    if (delayMs === undefined || context.state !== 'running' ||
+        this.targets.length !== 5 || this.latency === undefined || this.sink !== clockSink(context) ||
+        Math.abs(this.latency - delayMs) > 8 || performance.now() - this.sampledAt > 1200) return;
     return [...this.targets].sort((a, b) => a - b)[2];
+  }
+
+  target(context: AudioContext, delayMs?: number) {
+    if (context.state !== 'running') return;
+    return this.measuredTarget(context, delayMs) ?? screenAudioTargetMs(delayMs);
   }
 }

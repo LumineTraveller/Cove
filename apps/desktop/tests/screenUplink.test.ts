@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import type { Producer, Transport } from '../src/features/media/desktopMediaSupport';
-import { prepareScreenUplink, ScreenTransportUnavailable, screenUplink, supportScreenUplink, waitForScreenTransport } from '../src/features/media/transport/screenUplink';
+import type { Producer, RtpCapabilities, Transport } from '../src/features/media/desktopMediaSupport';
+import { prepareScreenUplink, screenUplinkDevices, ScreenTransportUnavailable, screenUplink, supportScreenUplink, waitForScreenTransport } from '../src/features/media/transport/screenUplink';
 import { immediateScreenAccepted, screenPlayoutOffer, supportsImmediateScreen } from '../src/features/media/transport/screenPlayout';
 
 function stub<T extends Producer | Transport>() {
@@ -16,6 +16,65 @@ function stub<T extends Producer | Transport>() {
   };
   return instance as unknown as T;
 }
+
+test('only the dedicated screen answer gives its Opus m-line the negotiated video ceiling', async () => {
+  const caps: RtpCapabilities = { codecs: [
+    { kind: 'audio', mimeType: 'audio/Opus', clockRate: 48_000, channels: 2,
+      parameters: { maxaveragebitrate: 128_000, useinbandfec: 1 } },
+    { kind: 'audio', mimeType: 'audio/PCMU', clockRate: 8000 },
+    { kind: 'video', mimeType: 'video/AV1', clockRate: 90_000 },
+  ] };
+  const original = structuredClone(caps);
+  const loaded: RtpCapabilities[] = [];
+  const build = () => ({ async load({ routerRtpCapabilities }: { routerRtpCapabilities: RtpCapabilities }) {
+    loaded.push(routerRtpCapabilities);
+  } });
+  const voice = build();
+  const select = screenUplinkDevices(voice, caps, build);
+  for (const value of [undefined, NaN, Infinity, 0, -1]) assert.equal(await select(value), voice);
+  assert.equal(loaded.length, 0);
+  const dedicated = await select(35_700_000);
+  assert.notEqual(dedicated, voice);
+  assert.equal(await select(35_700_000), dedicated);
+  assert.equal(loaded.length, 1);
+  assert.deepEqual(loaded[0].codecs![0].parameters,
+    { maxaveragebitrate: 128_000, useinbandfec: 1, 'x-google-max-bitrate': 35_700 });
+  assert.deepEqual(loaded[0].codecs!.slice(1), original.codecs!.slice(1));
+  assert.notEqual(await select(71_500_000), dedicated);
+  assert.equal(loaded[1].codecs![0].parameters?.['x-google-max-bitrate'], 71_500);
+  assert.deepEqual(caps, original, 'microphone, receiving and compatibility capabilities stay intact');
+  const fixed = screenUplinkDevices(voice, loaded[0], build);
+  assert.equal(await fixed(200_000_000), voice, 'a server-defined bound takes precedence');
+});
+
+test('unavailable or stalled optional screen capabilities retain the existing connection factory', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const caps: RtpCapabilities = { codecs: [{ kind: 'audio', mimeType: 'audio/opus', clockRate: 48_000 }] };
+  const base = { async load() {} };
+  const broken = screenUplinkDevices(base, caps, () => ({ async load() { throw Error('unsupported'); } }));
+  assert.equal(await broken(35_700_000), base);
+  const stuck = screenUplinkDevices(base, caps, () => ({ load: () => new Promise<void>(() => {}) }));
+  const pending = stuck(35_700_000);
+  t.mock.timers.tick(400);
+  assert.equal(await pending, base);
+});
+
+test('the dedicated uplink receives the negotiated ceiling before the audio track is attached', async () => {
+  const voice = stub<Transport>();
+  const screen = stub<Transport>();
+  const controller = new AbortController();
+  supportScreenUplink(voice, async (_current, _fail, max) => {
+    assert.equal(max, 35_700_000);
+    return screen;
+  });
+  const prep = await prepareScreenUplink(voice, controller.signal, () => true, () => assert.fail(), 35_700_000);
+  assert.ok(prep);
+  assert.equal(screenUplink(voice), voice);
+  prep.commit(stub<Producer>());
+  assert.equal(screenUplink(voice), screen);
+  controller.abort();
+  assert.equal(screenUplink(voice), voice);
+});
 
 test('playout is negotiated only for a matching original GPU screen, never another viewer', t => {
   const delay = { uri: 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay', id: 9 };

@@ -21,6 +21,7 @@ import { nativeScreenCaptureEnabled, supportsPackedScreenCapture } from './nativ
 import { NativeScreenCaptureController } from './native-screen-capture';
 import { validNativeScreenRequestId, type NativeScreenSourceSelection } from './native-screen-capture-protocol';
 import { registerScreenShareActivity } from './screen-share-activity';
+import { registerScreenAudioOutput } from './screen-audio-output';
 import { nativeScreenStartDiagnostic } from './native-screen-capture-diagnostics';
 import { createNativeScreenTimingLogger } from './native-screen-capture-timing';
 import { registerAccountPasswordIpc } from './account-password-ipc';
@@ -251,14 +252,23 @@ function createWindow() {
   });
   mainWindow = win;
   installNativeResizeState(win);
+  const releaseScreenInput = () => {
+    if (mainWindow === win) screenAudioCapture.stop();
+  };
   win.on("closed", () => {
+    releaseScreenInput();
     releaseRemoteKeyboard(win);
     nativeScreenCapture.reset();
     annotationOverlay.setCaptureSource(null);
     if (mainWindow === win) mainWindow = null;
   });
-  win.webContents.on('render-process-gone', () => { nativeScreenCapture.reset(); annotationOverlay.setCaptureSource(null); });
-  win.webContents.on('did-start-navigation', (_event, _url, _inPlace, isMainFrame) => {
+  win.webContents.on('render-process-gone', () => {
+    releaseScreenInput();
+    nativeScreenCapture.reset();
+    annotationOverlay.setCaptureSource(null);
+  });
+  win.webContents.on('did-start-navigation', (details, _url, _inPlace, isMainFrame) => {
+    if (details.isMainFrame && !details.isSameDocument) releaseScreenInput();
     if (isMainFrame) { nativeScreenCapture.reset(); annotationOverlay.setCaptureSource(null); }
   });
   const notifyWindowState = () => {
@@ -423,6 +433,13 @@ app.whenReady().then(() => {
       return handles.acquireAudioClock?.(rendererId);
     } : undefined);
   app.once('before-quit', releaseScreenShareActivity);
+  if (screenHardwareAv1Enabled) {
+    const closeOutput = registerScreenAudioOutput(ipcMain, event =>
+      event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame,
+      nativeScreenHelper, () => app.getAppMetrics()
+        .find(metric => metric.type === 'Utility' && metric.serviceName === 'audio.mojom.AudioService')?.pid);
+    app.once('before-quit', closeOutput);
+  }
   const integritySender = (event: Electron.IpcMainInvokeEvent) =>
     event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame;
   ipcMain.handle('cove:native-screen:select', (event) => {
@@ -757,15 +774,23 @@ app.whenReady().then(() => {
     applicationAudioCapture.stop();
     return true;
   });
+  ipcMain.on('cove:screen-audio:input', (event, session: unknown) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+        event.ports.length !== 1) {
+      event.ports.forEach(port => port.close());
+      return;
+    }
+    screenAudioCapture.attachScreenPort(event.sender, session, event.ports[0]);
+  });
   ipcMain.handle("cove:screen-audio:start", async (event) => {
-    if (event.sender !== mainWindow?.webContents)
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame)
       return { ok: false, error: "无效的系统音频请求。" };
     try {
       // The main process is the root of the renderer/GPU/audio process tree.
       // The native process-loopback API's exclude mode therefore removes all
       // audio rendered by Cove while retaining other desktop applications.
-      await screenAudioCapture.startExcludingProcess(event.sender, process.pid);
-      return { ok: true };
+      const session = await screenAudioCapture.startExcludingProcess(event.sender, process.pid);
+      return { ok: true, session };
     } catch (error) {
       console.error("[screen-audio] 启动失败", error);
       return {

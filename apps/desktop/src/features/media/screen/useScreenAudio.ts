@@ -92,17 +92,23 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
         await audioPipeline.resume();
         ensureCurrent();
         audioPipeline.prime();
+        // After publication, a recovered Socket.IO connection can briefly have
+        // no ID while the same live media session still carries both tracks.
+        const canDeliver = () => producer
+          ? ownsMedia() && deps.screenAudioProducer.current === producer && !producer.closed &&
+            (socketId === deps.socket.id || (deps.socket.id === undefined && deps.socket.connected === false))
+          : isCurrent();
         const removeListener = bridge.onChunk(chunk => {
-          // After publication, a recovered Socket.IO connection can briefly have
-          // no ID while the same live media session still carries both tracks.
-          const canDeliver = producer
-            ? ownsMedia() && deps.screenAudioProducer.current === producer && !producer.closed &&
-              (socketId === deps.socket.id || (deps.socket.id === undefined && deps.socket.connected === false))
-            : isCurrent();
-          if (canDeliver) audioPipeline.pushPcm(chunk);
+          if (canDeliver()) audioPipeline.pushPcm(chunk);
         });
         let removed = false;
-        unsubscribe = () => { if (!removed) { removed = true; removeListener(); } };
+        let stopWatching: (() => void) | undefined;
+        unsubscribe = () => {
+          if (removed) return;
+          removed = true;
+          stopWatching?.();
+          removeListener();
+        };
         deps.screenAudioUnsubscribe.current = unsubscribe;
         const capture = await bridge.start();
         ensureCurrent();
@@ -133,6 +139,27 @@ export function useScreenAudio(deps: useScreenAudioDependencies) {
         deps.screenAudioProducer.current = producer;
         if (deps.forceMutedRef.current || !deps.screenDemandActiveRef.current) producer.pause();
         deps.setScreenShareHasAudio(true);
+
+        // Changing the writer must not delay setup, restart Opus, or
+        // publish outside the original producer's authorization.
+        const { session } = capture;
+        const live = producer;
+        if (typeof session === 'number' && bridge.openInput && canDeliver() &&
+            audioPipeline.attachScreenWorker(
+              () => new Worker(new URL('../application-audio/screenPcmWorker.ts', import.meta.url),
+                { type: 'module', name: 'cove-screen-pcm' }),
+              () => bridge.openInput!(session), canDeliver,
+            )) {
+          const revoke = () => {
+            if (!canDeliver() && deps.screenAudioPipeline.current === audioPipeline) audioPipeline.close();
+          };
+          deps.socket.on('connect', revoke);
+          live.observer.on('close', revoke);
+          stopWatching = () => {
+            deps.socket.off('connect', revoke);
+            live.observer.off('close', revoke);
+          };
+        }
       } catch (error) {
         if (producer && deps.screenAudioProducer.current === producer) {
           deps.screenAudioProducer.current = null;

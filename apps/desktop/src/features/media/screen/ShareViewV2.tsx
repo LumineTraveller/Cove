@@ -58,6 +58,7 @@ export function ShareViewV2({
   const displayed = useScreenPresentation(remote, {
     floating,
     smooth: publication?.smoothPlayback === true && !publication.remoteControlActive && remoteControl.state !== 'active',
+    controlling: publication?.remoteControlActive === true || remoteControl.state === 'active',
     expectsAudio: Boolean(publication?.audioProducerId),
   });
   const displayedSelf = local && !remote;

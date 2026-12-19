@@ -1,4 +1,4 @@
-import type { Producer, Transport } from '../desktopMediaSupport';
+import type { Producer, RtpCapabilities, Transport } from '../desktopMediaSupport';
 
 export class ScreenTransportUnavailable extends Error {
   constructor() { super('屏幕共享通道未能连通'); }
@@ -29,7 +29,48 @@ export function waitForScreenTransport(transport: Transport) {
   });
 }
 
-type Factory = (isCurrent: () => boolean, fail: () => void) => Promise<Transport>;
+interface UplinkDevice {
+  load(options: { routerRtpCapabilities: RtpCapabilities }): Promise<void>;
+  canProduce?(kind: 'video' | 'audio'): boolean;
+}
+
+/** The last negotiated m-line updates the bandwidth estimator for the
+ * entire transport. Opus must carry the same upper bound as the video
+ * it accompanies. Its Opus codec settings stay unchanged. Build a
+ * separate answer for the primary screen ICE transport only. */
+export function screenUplinkDevices<D extends UplinkDevice>(
+  base: D, caps: RtpCapabilities, create: () => D,
+) {
+  let cached: { kbps: number; device: D } | undefined;
+  return async (maxBitrate?: number): Promise<D> => {
+    if (!maxBitrate || !Number.isSafeInteger(maxBitrate) || maxBitrate < 1000 || !caps.codecs?.length) return base;
+    const kbps = Math.floor(maxBitrate / 1000);
+    if (cached?.kbps === kbps) return cached.device;
+    let changed = false;
+    const codecs = caps.codecs.map(codec => {
+      if (codec.mimeType.toLowerCase() !== 'audio/opus' || codec.clockRate !== 48_000 ||
+          codec.parameters?.['x-google-max-bitrate'] !== undefined) return codec;
+      changed = true;
+      return { ...codec, parameters: { ...codec.parameters, 'x-google-max-bitrate': kbps } };
+    });
+    if (!changed) return base;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const candidate = create();
+      const ready = await Promise.race([
+        candidate.load({ routerRtpCapabilities: { ...caps, codecs } }).then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 400); }),
+      ]);
+      if (!ready || candidate.canProduce?.('video') === false || candidate.canProduce?.('audio') === false)
+        return base;
+      cached = { kbps, device: candidate };
+      return candidate;
+    } catch { return base; }
+    finally { clearTimeout(timer); }
+  };
+}
+
+type Factory = (isCurrent: () => boolean, fail: () => void, videoCeiling?: number) => Promise<Transport>;
 const providers = new WeakMap<Transport, Factory>();
 const active = new WeakMap<Transport, Transport>();
 
@@ -49,7 +90,7 @@ export function screenUplink(voice: Transport | null) {
 /** The owner of an uncommitted offer is the start operation. After commit
  * the video producer owns both its upload connection and the paired audio. */
 export function prepareScreenUplink(
-  voice: Transport, signal: AbortSignal, current: () => boolean, onFailure: () => void,
+  voice: Transport, signal: AbortSignal, current: () => boolean, onFailure: () => void, videoCeiling?: number,
 ) {
   const begin = providers.get(voice);
   if (!begin || voice.closed || signal.aborted || !current()) return;
@@ -73,7 +114,7 @@ export function prepareScreenUplink(
       if (!released && owner && valid() && !owner.closed && active.get(voice) === transport) onFailure();
     } finally { release(); }
   };
-  return begin(valid, fail).then(candidate => {
+  return begin(valid, fail, videoCeiling).then(candidate => {
     transport = candidate;
     if (released) { candidate.close(); return; }
     if (!valid() || candidate.closed) {

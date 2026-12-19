@@ -87,7 +87,15 @@ export interface RegisterMediaSocketHandlersDependencies {
   readonly closePeerConsumer: (socketId: string, consumerId: string) => void;
 }
 
+// One key frame can repair the stream for several viewers. Share the
+// cooldown across sockets and forget it together with the publisher.
+const screenRefreshAt = new WeakMap<import('mediasoup').types.Producer, number>();
+
 export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDependencies) {
+  // Only the first successful resume of a primary video subscription
+  // should wake the publisher. A closed or abandoned offer owns no demand.
+  const waitingForScreen = new WeakSet<import('mediasoup').types.Consumer>();
+  const firstLayerRise = new WeakMap<import('mediasoup').types.Consumer, number>();
   function sessionIsCurrent(peer: import('./ms').PeerInfo, roomId: string, generation: number) {
     return deps.socket.connected && peers.get(deps.socket.id) === peer &&
       peer.roomId === roomId && mediaGeneration(peer) === generation;
@@ -552,6 +560,20 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           return cb({ error: '语音会话已结束' });
         }
         peer.consumers.set(created.id, created);
+        const waitForScreen = isScreen && selected === parent;
+        if (waitForScreen) waitingForScreen.add(created);
+        if (waitForScreen && screenDecodeLimits === undefined && created.type === 'svc' &&
+            parent.rtpParameters.encodings?.[0]?.scalabilityMode === 'L1T2' && mediaCodec(parent) === 'av1') {
+          // The SFU can switch from the base layer to the tail of an enhancement
+          // frame. Its rewritten sequence numbers have no loss to NACK.
+          const joined = performance.now();
+          const onLayer = (layers?: { temporalLayer?: number }) => {
+            if (layers?.temporalLayer !== 1) return;
+            created.observer.off('layerschange', onLayer);
+            if (performance.now() - joined < 3_500) firstLayerRise.set(created, performance.now());
+          };
+          created.observer.on('layerschange', onLayer);
+        }
 
         if (isScreen) {
           if (screenDecodeLimits === undefined && selected === parent)
@@ -606,7 +628,9 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
             ? { immediateScreen: 1 } : {}),
           ...(screenPlayback ? { screenPlayback } : {}),
         });
-        deps.syncOnDemandProducer(selected.id);
+        // The first key frame is lost if a paused receiver wakes the sender
+        // while its ICE/DTLS connection or decoder is still being installed.
+        if (!waitForScreen) deps.syncOnDemandProducer(selected.id);
       } catch (e: unknown) {
         if (consumer) deps.closePeerConsumer(deps.socket.id, consumer.id);
         cb({ error: String(e) });
@@ -629,12 +653,54 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         if (!sessionIsCurrent(peer, roomId, generation) || consumer.closed ||
             peer.consumers.get(consumerId) !== consumer)
           return cb?.({ error: '语音会话已结束' });
+        if (waitingForScreen.delete(consumer)) deps.syncOnDemandProducer(consumer.producerId);
         cb?.();
       } catch (error) {
         cb?.({ error: String(error) });
       }
     },
   );
+
+  // A missing fragment may prevent the browser from assembling any more
+  // pictures while it keeps asking for the same packet. Verify the media
+  // feedback and ownership locally before requesting one new picture.
+  const repairHistory = new WeakMap<import('mediasoup').types.Consumer, { at: number; nacks: number }>();
+  deps.socket.on('ms:request-screen-keyframe', async (payload: { consumerId?: unknown; reason?: unknown } | null) => {
+    const id = payload?.consumerId;
+    if (typeof id !== 'string') return;
+    const peer = peers.get(deps.socket.id);
+    const consumer = peer?.consumers.get(id);
+    if (!peer?.roomId || !consumer || consumer.kind !== 'video' || consumer.closed ||
+        consumer.paused || consumer.producerPaused) return;
+    const owner = deps.findProducerOwner(consumer.producerId);
+    if (!owner || owner.peer.roomId !== peer.roomId || owner.producer.appData.type !== 'screen') return;
+    const producer = owner.producer;
+    const roomId = peer.roomId;
+    const generation = mediaGeneration(peer);
+    const now = performance.now();
+    const recent = () => performance.now() - (screenRefreshAt.get(producer) ?? -Infinity) < 3_000;
+    const prior = repairHistory.get(consumer);
+    const startup = payload?.reason === 'startup';
+    const recentRise = () => performance.now() - (firstLayerRise.get(consumer) ?? -Infinity) < 2_700 &&
+      consumer.currentLayers?.temporalLayer === 1;
+    if (recent() || (prior && now - prior.at < 3_000) || (startup && !recentRise())) return;
+    const request = { at: now, nacks: prior?.nacks ?? 0 };
+    repairHistory.set(consumer, request);
+    try {
+      const [sent] = await consumer.getStats();
+      if (!sent || !Number.isFinite(sent.nackCount)) return;
+      if (startup ? !(recentRise() && sent.nackCount >= 0 && sent.nackCount <= 3 && sent.packetCount >= 48 &&
+          sent.packetsLost === 0 && sent.score >= 8) : sent.nackCount < request.nacks + 2) return;
+      if (repairHistory.get(consumer) !== request || performance.now() - now > 500 ||
+          !sessionIsCurrent(peer, roomId, generation) || peer.consumers.get(id) !== consumer ||
+          consumer.closed || consumer.paused || consumer.producerPaused || recent() ||
+          producer.closed || producer.paused || owner.peer.roomId !== roomId ||
+          peers.get(owner.socketId) !== owner.peer || owner.peer.producers.get(producer.id) !== producer) return;
+      request.nacks = sent.nackCount;
+      screenRefreshAt.set(producer, performance.now());
+      await consumer.requestKeyFrame();
+    } catch { /* RTCP retransmission and the browser's own PLI are still active. */ }
+  });
 
   /** 8. 主动停止接收（“停止观看共享”） */
   deps.socket.on(

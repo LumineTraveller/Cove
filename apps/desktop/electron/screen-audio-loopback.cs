@@ -113,30 +113,108 @@ public static class ScreenAudioLoopback
         }
     }
 
-    private sealed class SamplePosition {
+    private static ulong CounterTime {
+        get {
+            return (ulong)(System.Diagnostics.Stopwatch.GetTimestamp() *
+                (10000000.0 / System.Diagnostics.Stopwatch.Frequency));
+        }
+    }
+
+    internal sealed class SamplePosition {
         private ulong? lastDevicePosition;
         private ulong lastPacketPosition;
         private ulong nextPosition;
+        private const int Evidence = 32;
+        private const int MaxIdle = MaxQueuedFrames / (SampleRate / 100);
+        private const ulong Period = 100000; // QPC uses 100 ns units.
+        public const int PacketFrames = SampleRate / 100;
+        private ulong lastCounter;
+        private ulong remainder;
+        private int regular;
+        private int sent;
+        private bool unreliable;
 
-        public ulong Advance(ulong devicePosition, uint frames, bool validTimestamp) {
+        public ulong Advance(ulong devicePosition, ulong counter, uint frames, bool validTimestamp, ulong now) {
             ulong position = nextPosition;
             if (validTimestamp) {
-                if (lastDevicePosition.HasValue && devicePosition >= lastDevicePosition.Value) {
-                    ulong elapsed = devicePosition - lastDevicePosition.Value;
-                    position = Math.Max(position, lastPacketPosition + elapsed);
-                }
+                if (lastDevicePosition.HasValue && devicePosition >= lastDevicePosition.Value)
+                    position = Math.Max(position, lastPacketPosition + (devicePosition - lastDevicePosition.Value));
                 lastDevicePosition = devicePosition;
-                lastPacketPosition = position;
             }
+
+            // Some application loopback devices always return zero. Only
+            // trust the high-resolution clock of consecutive 10 ms packets
+            // recorded on this clock, never the read thread's wake time.
+            bool timed = validTimestamp && devicePosition == 0 && counter > 0 &&
+                frames == PacketFrames && counter <= now && now - counter < 2 * Period;
+            if (timed && lastCounter > 0 && counter > lastCounter &&
+                counter - lastCounter >= Period - 2000 && counter - lastCounter <= (MaxIdle + 1UL) * Period) {
+                ulong delta = counter - lastCounter;
+                if (regular < Evidence) {
+                    regular = delta <= Period + 2000 ? regular + 1 : 0;
+                } else if (!unreliable) {
+                    // Account only for full missing periods. Ignore sub-2 ms
+                    // variation, keep the remainder across genuine gaps.
+                    if (delta > Period + 20000) remainder += delta - Period;
+                    int periods = (int)(remainder / Period);
+                    remainder %= Period;
+                    if (periods > sent && periods <= sent + 4)
+                        position += (ulong)(periods - sent) * PacketFrames;
+                    if (periods < sent) unreliable = true;
+                }
+            } else {
+                if (sent != 0) unreliable = true;
+                regular = 0;
+                remainder = 0;
+            }
+
+            sent = 0;
+            lastCounter = timed ? counter : 0;
+            if (validTimestamp) lastPacketPosition = position;
             nextPosition = position + frames;
             return position;
+        }
+
+        // Wait through the second complete packet and the device margin.
+        // Recheck the hardware queue after timeout, on the capture thread.
+        private ulong Deadline { get { return lastCounter + (ulong)(3 + sent) * Period + 35000; } }
+
+        public int WaitMs(ulong now) {
+            if (unreliable || regular < Evidence || sent >= MaxIdle) return Timeout.Infinite;
+            if (now >= Deadline) return 0;
+            return (int)Math.Min(50UL, (Deadline - now + 9999) / 10000);
+        }
+
+        public bool Idle(ulong now, out ulong start) {
+            start = nextPosition;
+            if (WaitMs(now) != 0) return false;
+            if (now - Deadline > Period * 2) {
+                regular = 0;
+                return false;
+            }
+            nextPosition += PacketFrames;
+            ++sent;
+            return true;
         }
     }
 
     private sealed class Packet {
-        public ulong Position;
-        public int Frames;
-        public byte[] Data;
+        public readonly int Frames;
+        public readonly byte[] Wire;
+
+        // One standard-output write per WASAPI packet. Construct the unchanged
+        // little-endian COVEPCM1 record in the same allocation as its samples.
+        public Packet(ulong position, int frames, IntPtr samples) {
+            Frames = frames;
+            int size = samples == IntPtr.Zero ? 0 : checked(frames * FrameBytes);
+            Wire = new byte[16 + size];
+            for (int i = 0; i < 8; ++i) Wire[i] = (byte)(position >> (8 * i));
+            for (int i = 0; i < 4; ++i) {
+                Wire[8 + i] = (byte)(frames >> (8 * i));
+                Wire[12 + i] = (byte)(size >> (8 * i));
+            }
+            if (size > 0) Marshal.Copy(samples, Wire, 16, size);
+        }
     }
 
     // The pipe can block behind Electron. Keep it on a separate thread so
@@ -174,10 +252,7 @@ public static class ScreenAudioLoopback
                             }
                         }
                         if (packet == null) { WaitHandle.WaitAny(handles); continue; }
-                        writer.Write(packet.Position);
-                        writer.Write(packet.Frames);
-                        writer.Write(packet.Data != null ? packet.Data.Length : 0);
-                        if (packet.Data != null) writer.Write(packet.Data);
+                        writer.Write(packet.Wire);
                     }
                 }
             } catch (IOException) {
@@ -230,7 +305,14 @@ public static class ScreenAudioLoopback
                     new Thread(output.Write) { IsBackground = true }.Start();
                     var handles = new WaitHandle[] { stopped, samplesReady };
                     var position = new SamplePosition();
-                    while (WaitHandle.WaitAny(handles) == 1) Drain(capture, output, position, stopped);
+                    while (WaitHandle.WaitAny(handles, position.WaitMs(CounterTime)) != 0) {
+                        // The event may have lost the race with our timeout.
+                        // Drain the actual packets first, on this same thread.
+                        Drain(capture, output, position, stopped);
+                        ulong start;
+                        if (position.Idle(CounterTime, out start))
+                            output.Enqueue(new Packet(start, SamplePosition.PacketFrames, IntPtr.Zero));
+                    }
                 } finally { client.Stop(); }
             } finally {
                 if (captureObject != null) Marshal.ReleaseComObject(captureObject);
@@ -252,14 +334,13 @@ public static class ScreenAudioLoopback
             if (frames == 0) return;
             Packet packet;
             try {
-                ulong start = position.Advance(devicePosition, frames, (flags & TimestampError) == 0);
+                ulong start = position.Advance(devicePosition, counterPosition, frames,
+                    (flags & TimestampError) == 0, CounterTime);
                 int keep = (int)Math.Min(frames, (uint)MaxQueuedFrames);
                 int skip = checked((int)frames - keep);
-                packet = new Packet { Position = start + (ulong)skip, Frames = keep };
-                if ((flags & Silent) == 0 && data != IntPtr.Zero) {
-                    packet.Data = new byte[keep * FrameBytes];
-                    Marshal.Copy(IntPtr.Add(data, checked(skip * FrameBytes)), packet.Data, 0, packet.Data.Length);
-                }
+                IntPtr samples = (flags & Silent) == 0 && data != IntPtr.Zero
+                    ? IntPtr.Add(data, checked(skip * FrameBytes)) : IntPtr.Zero;
+                packet = new Packet(start + (ulong)skip, keep, samples);
             } finally { Marshal.ThrowExceptionForHR(capture.ReleaseBuffer(frames)); }
             output.Enqueue(packet);
         }

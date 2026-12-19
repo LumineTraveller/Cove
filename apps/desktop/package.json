@@ -1,6 +1,6 @@
 {
   "name": "cove-client",
-  "version": "2.1.14",
+  "version": "2.1.15",
   "description": "Cove - 即时通讯客户端",
   "author": "Cove",
   "private": true,
@@ -18,7 +18,7 @@
     "test:installation-integrity-manifest": "node --test tests/installation-integrity-manifest.test.cjs tests/native-capture-packaging.test.cjs",
     "test:installation-integrity": "npm run electron:compile && tsx --test tests/installationIntegrity.test.ts && node --test tests/integrityIpc.test.cjs tests/integrityHandoff.test.cjs tests/installationIntegrityView.test.cjs tests/installation-integrity-manifest.test.cjs tests/native-capture-packaging.test.cjs",
     "test:connection": "tsx --test tests/connectionDeadline.test.ts tests/sessionRegistration.test.ts tests/voiceConnectionRecovery.test.ts",
-    "test:audio-devices": "tsx --test tests/audioMeterLevels.test.ts tests/audioMeterStore.test.ts tests/audioDevices.test.ts tests/remoteAudioPlayback.test.ts tests/applicationAudio.test.ts tests/applicationAudioProcessor.test.ts tests/applicationAudioCapture.test.ts tests/applicationAudioSources.test.ts tests/microphoneProcessing.test.ts tests/microphoneEcho.test.ts tests/screenAudioLifecycle.test.ts",
+    "test:audio-devices": "tsx --test tests/audioMeterLevels.test.ts tests/audioMeterStore.test.ts tests/audioDevices.test.ts tests/remoteAudioPlayback.test.ts tests/applicationAudio.test.ts tests/applicationAudioProcessor.test.ts tests/applicationAudioCapture.test.ts tests/screenAudioClock.test.cjs tests/applicationAudioSources.test.ts tests/microphoneProcessing.test.ts tests/microphoneEcho.test.ts tests/screenAudioLifecycle.test.ts tests/screenAudioOutput.test.ts",
     "test:audio-meter-levels": "tsx --test tests/audioMeterLevels.test.ts",
     "test:microphone-echo": "electron tests/microphoneEcho.electron.cjs",
     "test:microphone": "electron tests/microphoneProcessing.electron.cjs",
@@ -28,7 +28,7 @@
     "test:chat-images": "tsx --test tests/chatImages.test.ts",
     "test:chat-links": "tsx --test tests/chatLinks.test.ts",
     "test:media-diagnostics": "tsx --test tests/mediaDiagnostics.test.ts tests/frameIntervals.test.ts tests/framePresentation.test.ts tests/frameStabilityView.test.ts",
-    "test:screen-capture": "tsx --test tests/screenCapture.test.ts tests/screenCaptureFeatures.test.ts tests/screenPreferences.test.ts tests/screenPublishing.test.ts tests/screenVideoPresentation.test.ts tests/screenPictureInPicture.test.ts tests/screenPublicationLifecycle.test.ts tests/screenCodecCompatibility.test.ts tests/screenEncodingParameterUpdate.test.ts tests/av1SequenceHeader.test.ts",
+    "test:screen-capture": "tsx --test tests/screenCapture.test.ts tests/screenCaptureFeatures.test.ts tests/screenPreferences.test.ts tests/screenPublishing.test.ts tests/screenVideoPresentation.test.ts tests/screenPictureInPicture.test.ts tests/screenPublicationLifecycle.test.ts tests/screenCodecCompatibility.test.ts tests/screenEncodingParameterUpdate.test.ts tests/av1ScreenSenderWorker.test.ts tests/av1SequenceHeader.test.ts",
     "test:member-ordering": "tsx --test tests/memberOrdering.test.ts",
     "test:account-auth": "tsx --test tests/accountAuth.test.ts tests/serverIdentity.test.ts tests/serverSecurity.test.ts tests/accountPasswordStore.test.ts tests/accountPasswordMemory.test.ts tests/startupLogin.test.ts tests/serverAccessStore.test.ts tests/serverAccessMemory.test.ts",
     "test:remote-control": "tsx --test tests/remoteControl.test.ts tests/remoteInputQueue.test.ts tests/remoteInputController.test.ts tests/remoteControlSession.test.ts tests/remoteInputHelper.test.ts",
@@ -44,7 +44,7 @@
     "build:electron": "npm run build && npm run electron:compile && electron-builder",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test:media-transports": "tsx --test tests/mediaTransports.test.ts tests/audioPlayoutPolicy.test.ts tests/screenPlayback.test.ts tests/screenUplink.test.ts"
+    "test:media-transports": "tsx --test tests/mediaTransports.test.ts tests/audioPlayoutPolicy.test.ts tests/screenPlayback.test.ts tests/screenPresentationWorker.test.ts tests/screenReceiverWorker.test.ts tests/screenUplink.test.ts"
   },
   "dependencies": {
     "@jitsi/rnnoise-wasm": "0.2.1",

@@ -19,9 +19,69 @@ function screenActivity(channel: string) {
     ipcRenderer.send(channel, id, false);
   };
 }
+function screenAudioPort(key: 'screenOutput' | 'screenInput', channel: string, id: number, failed: () => void) {
+  let live = true;
+  // Transfer the port once. Decoding and packet delivery then bypass the
+  // renderer event loop entirely, even when a window is being resized.
+  const ticket = crypto.randomUUID();
+  // Preload uses Electron's Node-only typings. Keep the DOM boundary local.
+  type Port = NonNullable<Parameters<typeof ipcRenderer.postMessage>[2]>[number] & { close(): void };
+  type Transfer = { source: unknown; origin: string; data?: { screenOutput?: string; screenInput?: string }; ports: Port[] };
+  const page = globalThis as unknown as {
+    origin: string;
+    location: { protocol: string };
+    addEventListener(type: 'message', listener: (event: Transfer) => void): void;
+    removeEventListener(type: 'message', listener: (event: Transfer) => void): void;
+  };
+  const attach = (event: Transfer) => {
+    // Chromium serializes a self-post from a packaged file:// page as
+    // "null", even though window.origin is "file://". Only that same window
+    // may supply the one-use port; reject opaque origins on network pages.
+    const sameOrigin = page.location.protocol === 'file:'
+      ? event.origin === 'null' || event.origin === page.origin
+      : page.origin !== 'null' && event.origin === page.origin;
+    if (!live || event.source !== page || !sameOrigin ||
+        event.data?.[key] !== ticket || event.ports.length !== 1) return;
+    live = false;
+    page.removeEventListener('message', attach);
+    try { ipcRenderer.postMessage(channel, id, [event.ports[0]]); }
+    catch { event.ports[0].close(); failed(); }
+  };
+  page.addEventListener('message', attach);
+  return { ticket, close() { live = false; page.removeEventListener('message', attach); } };
+}
+function openScreenOutput(notify: (value: unknown) => void) {
+  const channel = 'cove:screen-audio:output';
+  if (screenActivitySequence >= Number.MAX_SAFE_INTEGER) throw new Error('Screen output limit reached');
+  const id = ++screenActivitySequence;
+  let live = true;
+  const listen = (_event: Electron.IpcRendererEvent, owner: number, state: unknown) => {
+    if (live && owner === id) notify(state);
+  };
+  const send = (action: string, value?: number, time?: number, sync?: { packet: number; playedAt: number }) => {
+    if (live) ipcRenderer.send(channel, id, action, value, time, sync);
+  };
+  const receiver = screenAudioPort('screenOutput', channel, id, () => notify(null));
+  ipcRenderer.on(channel, listen);
+  return {
+    ticket: receiver.ticket,
+    enable(gain: number, at: number, packet: number, playedAt: number) {
+      send('enable', gain, at, { packet, playedAt });
+    },
+    gain(gain: number) { send('gain', gain); },
+    retire(at: number) { send('retire', undefined, at); },
+    close() {
+      if (!live) return;
+      ipcRenderer.off(channel, listen);
+      receiver.close();
+      try { send('close'); } finally { live = false; }
+    },
+  };
+}
 contextBridge.exposeInMainWorld('coveScreenShareActivity', {
   acquire: () => screenActivity('cove:screen-share:activity'),
   acquireAudioClock: () => screenActivity('cove:screen-share:audio-clock'),
+  ...(process.argv.includes('--cove-native-screen-hardware-av1=1') ? { openScreenOutput } : {}),
 });
 
 // Keep this bridge in the sandboxed preload: it may require Electron builtins,
@@ -589,6 +649,9 @@ contextBridge.exposeInMainWorld("coveApplicationAudio", {
 // Screen sharing uses a native process-loopback capture in the main process.
 // Its exclude mode removes Cove's own rendered audio from the desktop mix.
 contextBridge.exposeInMainWorld("coveScreenAudio", {
+  ...(process.platform === 'win32' && process.versions.electron?.startsWith('44.') ? {
+    openInput: (session: number) => screenAudioPort('screenInput', 'cove:screen-audio:input', session, () => {}),
+  } : {}),
   start: () => ipcRenderer.invoke("cove:screen-audio:start"),
   stop: () => ipcRenderer.invoke("cove:screen-audio:stop"),
   onChunk: (listener: (chunk: Uint8Array) => void) => {

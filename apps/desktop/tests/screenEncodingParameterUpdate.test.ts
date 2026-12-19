@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createScreenEncodingPlan, withScreenEncodingPlan } from '../src/features/media/screen/screenCapture';
 import {
   cancelScreenRateRecovery, recoverScreenRate, updateScreenEncodingParametersIfNeeded,
+  requestScreenEncoderRefresh,
   type ScreenEncodingParameterUpdate,
 } from '../src/features/media/screen/screenEncodingParameterUpdate';
 
@@ -51,6 +52,54 @@ function completion(update: ScreenEncodingParameterUpdate): Promise<void> {
   if (update.status !== 'submitted') throw new Error('Expected a submitted update');
   return update.completion;
 }
+
+test('one-shot refresh preserves the single active encoding and yields to unsettled updates', async () => {
+  const current = matchingParameters();
+  const snapshot = structuredClone(current);
+  const pending = deferred();
+  const calls: unknown[] = [];
+  const sender = {
+    getParameters: () => current,
+    setParameters: (value: RTCRtpSendParameters, options?: RTCSetParameterOptions) => {
+      calls.push([value, options]);
+      return pending.promise;
+    },
+  };
+  await requestScreenEncoderRefresh(sender);
+  current.encodings.pop();
+  await requestScreenEncoderRefresh(sender);
+  assert.equal(calls.length, 0);
+  current.encodings = [snapshot.encodings[1]];
+  const before = structuredClone(current);
+  const first = requestScreenEncoderRefresh(sender);
+  await requestScreenEncoderRefresh(sender);
+  assert.deepEqual(calls, [[before, { encodingOptions: [{ keyFrame: true }] }]]);
+  const update = updateScreenEncodingParametersIfNeeded(sender, motionPlan);
+  assert.equal(calls.length, 2);
+  pending.resolve();
+  await Promise.all([first, completion(update)]);
+  assert.deepEqual(current, before);
+});
+
+test('a rejected refresh never blocks the current profile or subsequent requests', async () => {
+  const current = matchingParameters();
+  current.encodings.shift();
+  let calls = 0;
+  const sender = {
+    getParameters: () => current,
+    setParameters: async () => { if (++calls === 1) throw new Error('unavailable'); },
+  };
+  await requestScreenEncoderRefresh(sender);
+  await requestScreenEncoderRefresh(sender);
+  assert.equal(calls, 2);
+  const pending = deferred();
+  const profile = { ...sender, setParameters: () => { calls++; return pending.promise; } };
+  const update = updateScreenEncodingParametersIfNeeded(profile, motionPlan);
+  await requestScreenEncoderRefresh(profile);
+  assert.equal(calls, 3);
+  pending.resolve();
+  await completion(update);
+});
 
 test('matching sender parameters are skipped, with one read and no cached snapshot', async () => {
   let parameters = matchingParameters();

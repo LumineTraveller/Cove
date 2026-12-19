@@ -121,6 +121,35 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
+      - name: Build and test Windows screen forwarding worker
+        if: steps.versions.outputs.include_server == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'cove-native-capture/toolchain/c/bin'
+          $env:PATH = "$tools;$env:PATH"
+          $env:CC = 'gcc'
+          $env:CXX = 'g++'
+          $env:PYTHONPATH = Join-Path $env:RUNNER_TEMP 'cove-meson'
+          $requirements = Join-Path $env:RUNNER_TEMP 'cove-meson.txt'
+          'meson==1.9.1 --hash=sha256:f824ab770c041a202f532f69e114c971918ed2daff7ea56583d80642564598d0' | Set-Content -LiteralPath $requirements -Encoding ascii
+          python -m pip install --target $env:PYTHONPATH --require-hashes --only-binary=:all: --no-deps -r $requirements
+          if ($LASTEXITCODE -ne 0) { throw 'Installing pinned Meson failed' }
+          $test = Join-Path $env:RUNNER_TEMP 'screen-worker-frames.exe'
+          & g++.exe -std=c++20 -O2 -static -Wall -Wextra -Werror apps/server/tests/screenWorkerFrames.cpp -o $test
+          if ($LASTEXITCODE -ne 0) { throw 'Compiling AV1 forwarding tests failed' }
+          & $test
+          if ($LASTEXITCODE -ne 0) { throw 'AV1 forwarding tests failed' }
+          npm run build:screen-worker -w cove-server
+          if ($LASTEXITCODE -ne 0) { throw 'Building Windows forwarding worker failed' }
+          $worker = (Resolve-Path 'apps/server/dist/screen-worker/3.20.0/win32-x64/mediasoup-worker.exe').Path
+          & (Join-Path $tools 'strip.exe') $worker
+          if ($LASTEXITCODE -ne 0) { throw 'Stripping forwarding worker symbols failed' }
+          # Require this binary for the integration run. A fallback would hide a broken build.
+          $env:MEDIASOUP_WORKER_BIN = $worker
+          node --import tsx --test apps/server/tests/screenWorker.test.ts apps/server/tests/mediaNativeIntegration.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Testing the Windows forwarding worker failed' }
+
       - name: Prepare server Visual C++ runtime
         if: steps.versions.outputs.include_server == 'true'
         shell: pwsh
@@ -134,7 +163,19 @@ jobs:
 
       - name: Build Windows server release
         if: steps.versions.outputs.include_server == 'true'
-        run: npm run build:electron -w cove-server -- --publish never
+        shell: pwsh
+        run: |
+          npm run build:electron -w cove-server -- --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Building Windows server release failed' }
+          $unpacked = 'apps/server/dist-app/win-unpacked/resources/app.asar.unpacked'
+          $worker = 'dist/screen-worker/3.20.0/win32-x64/mediasoup-worker.exe'
+          $expected = (Get-FileHash -LiteralPath "apps/server/$worker" -Algorithm SHA256 -ErrorAction Stop).Hash
+          if ((Get-FileHash -LiteralPath "$unpacked/$worker" -Algorithm SHA256 -ErrorAction Stop).Hash -cne $expected) {
+            throw 'Packaged forwarding worker does not match the tested binary'
+          }
+          if (-not (Test-Path -LiteralPath "$unpacked/node_modules/mediasoup/worker/out/Release/mediasoup-worker.exe" -PathType Leaf)) {
+            throw 'Missing stock mediasoup worker'
+          }
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 

@@ -114,12 +114,27 @@ export async function applyAudioElementOutput(
   return true;
 }
 
+// Output changes must also reach the screen sink before the next decoded
+// packet, including when the track is paused or a new sink is still opening.
+type OutputListener = (switching: boolean) => void;
+const outputListeners = new WeakMap<BaseAudioContext, Set<OutputListener>>();
+export function watchPlaybackOutput(context: BaseAudioContext, notify: OutputListener) {
+  const watching = outputListeners.get(context) ?? new Set<OutputListener>();
+  watching.add(notify);
+  outputListeners.set(context, watching);
+  return () => { watching.delete(notify); };
+}
+export function playbackOutputChanged(context: BaseAudioContext, switching = false) {
+  outputListeners.get(context)?.forEach(listener => listener(switching));
+}
+
 export async function applyAudioContextOutput(
   context: AudioContext,
   deviceId: string,
 ): Promise<boolean> {
   const sinkContext = context as SinkAudioContext;
   if (typeof sinkContext.setSinkId !== 'function') return false;
+  if (resolvedSinkId(deviceId) !== '') playbackOutputChanged(context, true);
   await sinkContext.setSinkId(resolvedSinkId(deviceId));
   return true;
 }
@@ -135,6 +150,7 @@ export function createRemoteAudioOutput(
   volume: number,
   activationElement: HTMLAudioElement = new Audio(),
   destination: AudioNode = context.destination,
+  deviceOutput?: { allowed(): boolean; verify(): Promise<boolean>; canFollow(): boolean },
 ) {
   const source = context.createMediaStreamSource(stream);
   const gain = context.createGain();
@@ -157,17 +173,22 @@ export function createRemoteAudioOutput(
   return {
     source,
     gain,
+    destination,
+    deviceOutput,
+    get closed() { return closed; },
     // Keep volume, mute, metering and sink selection downstream of the single
     // live audio path. A stale playback session cannot detach its replacement.
-    insertProcessor(node: AudioNode) {
+    insertProcessor(node: AudioNode, gate?: GainNode) {
       if (closed || processor || node.context !== context) return null;
       try {
         source.connect(node);
-        node.connect(gain);
+        if (gate) node.connect(gate).connect(gain);
+        else node.connect(gain);
         source.disconnect(gain);
       } catch {
         try { source.disconnect(node); } catch { /* not connected */ }
         node.disconnect();
+        gate?.disconnect();
         return null;
       }
       processor = node;
@@ -176,11 +197,14 @@ export function createRemoteAudioOutput(
         processor = null;
         source.disconnect(node);
         node.disconnect();
+        gate?.disconnect();
         source.connect(gain);
       };
     },
     setVolume(value: number) {
-      if (!closed) gain.gain.value = Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
+      if (closed) return;
+      gain.gain.value = Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
+      playbackOutputChanged(context);
     },
     async resume() {
       if (!closed) await Promise.all([context.resume(), activationElement.play()]);
@@ -188,6 +212,7 @@ export function createRemoteAudioOutput(
     close() {
       if (closed) return;
       closed = true;
+      playbackOutputChanged(context);
       activationElement.pause();
       activationElement.srcObject = null;
       source.disconnect();

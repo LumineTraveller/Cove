@@ -60,7 +60,8 @@ interface CoveApplicationAudioApi {
 }
 
 interface CoveScreenAudioApi {
-  start(): Promise<{ ok: boolean; error?: string }>;
+  start(): Promise<{ ok: boolean; error?: string; session?: number }>;
+  openInput?(session: number): { ticket: string; close(): void };
   stop(): Promise<boolean>;
   onChunk(listener: (chunk: Uint8Array) => void): () => void;
 }
@@ -84,7 +85,17 @@ interface CoveRemoteControlApi {
 declare global {
   interface Window {
     coveNativeScreen?: NativeScreenBridge;
-    coveScreenShareActivity?: { acquire(): () => void; acquireAudioClock?(): () => void };
+    coveScreenShareActivity?: {
+      acquire(): () => void;
+      acquireAudioClock?(): () => void;
+      openScreenOutput?(notify: (report: { ready: boolean; age: number; gaps: number } | 'congestion' | null) => void): {
+        readonly ticket: string;
+        enable(gain: number, at: number, packet: number, playedAt: number): void;
+        gain(gain: number): void;
+        retire(at: number): void;
+        close(): void;
+      };
+    };
     coveServerAccess?: {
       get(server: string, email: string): Promise<{ available: boolean; ok: boolean; grant?: { accessToken: string; expiresAt: number } | null }>;
       set(server: string, email: string, grant: { accessToken: string; expiresAt: number }): Promise<{ available: boolean; ok: boolean }>;

@@ -76,6 +76,7 @@ interface StatsEntry {
   timestamp?: unknown;
   packetsLost?: unknown;
   packetsReceived?: unknown;
+  nackCount?: unknown;
   jitter?: unknown;
   concealedSamples?: unknown;
   concealmentEvents?: unknown;
@@ -117,6 +118,7 @@ interface PolicyMember {
   consumer: AudioPlayoutConsumer;
   kind: string;
   pacing?: boolean;
+  pacedBudget?: { samples: number; at: number; applied?: number };
   nativeSync?: { target: number; changedAt: number };
   control: PlayoutTargetControl | null;
   previous: AudioStatsSnapshot | null;
@@ -339,6 +341,7 @@ export class AudioPlayoutPolicy {
     const member = group?.members.get(videoId);
     if (!group?.synchronized || member?.kind !== 'video' || Boolean(member.pacing) === active) return;
     member.pacing = active;
+    member.pacedBudget = undefined;
     member.nativeSync = undefined;
     this.refreshScreenPlayback(groupId);
   }
@@ -351,8 +354,27 @@ export class AudioPlayoutPolicy {
     const member = group?.members.get(videoId);
     if (!group?.synchronized || !group.managed || member?.kind !== 'video') return;
     const previous = member.nativeSync;
-    if (videoAge === undefined || audioTarget === undefined || (member.pacing && audioTarget <= 100)) {
-      if (!previous) return;
+    const budget = member.pacedBudget;
+    const paired = [...group.members.values()].some(item => item.kind === 'audio');
+    if (videoAge === undefined || audioTarget === undefined) {
+      member.pacedBudget = undefined;
+      if (!previous && !budget?.applied) return;
+      member.nativeSync = undefined;
+    } else if (member.pacing && audioTarget <= 100) {
+      if (!paired || this.isControlled(group) || !this.getScreenPlayback?.(groupId)?.smoothPlayback ||
+          !Number.isFinite(videoAge) || !Number.isFinite(audioTarget) || audioTarget <= 0) return;
+      // A high-rate presentation already reserves four decoded periods and
+      // a display tick. When a fast output is consistently ahead, give the
+      // native receivers the unspent part only. Keep a full Opus packet and
+      // always honour any larger transport/loss recovery target.
+      const now = this.now();
+      const spare = audioTarget - 5 * 1000 / 120;
+      const target = Math.max(10, Math.min(PACED_SCREEN_TARGET_MS, Math.round(spare / 5) * 5));
+      const late = target < PACED_SCREEN_TARGET_MS && videoAge > audioTarget + 5;
+      const samples = late ? 1 + (budget && now - budget.at <= 1_200 ? budget.samples : 0) : 0;
+      const applied = audioTarget >= 68 ? undefined : budget?.applied ?? (samples >= 3 ? target : undefined);
+      member.pacedBudget = { at: now, samples: Math.min(3, samples), applied };
+      if (!previous && budget?.applied === applied) return;
       member.nativeSync = undefined;
     } else {
       if (!Number.isFinite(videoAge) || !Number.isFinite(audioTarget) ||
@@ -364,6 +386,7 @@ export class AudioPlayoutPolicy {
       // beyond a bounded window, or lower a larger loss-recovery target.
       const difference = audioTarget - videoAge - 4;
       if (Math.abs(difference) < 14 || (previous && now - previous.changedAt < 2_000)) return;
+      member.pacedBudget = undefined;
       const floor = member.pacing ? PACED_SCREEN_TARGET_MS : SMOOTH_SCREEN_TARGET_MS;
       const current = previous?.target ?? floor;
       const limit = audioTarget <= 100 ? 85 : Math.min(180, Math.round(audioTarget) - (member.pacing ? 45 : 10));
@@ -436,6 +459,64 @@ export class AudioPlayoutPolicy {
       this.disableGroup(group);
     this.syncTimer();
     return stop;
+  }
+
+  /** Ordinary smooth playback is clocked by WebRTC. Moving only audio
+   * forward there can provoke a decoder restart and a large key frame.
+   * A live pacing layer can retime the picture without another PLI. */
+  canFollowScreenOutput(groupId: string, audioId: string): boolean {
+    const group = this.groups.get(groupId);
+    if (this.disposed || this.mode !== 'adaptive' || !group?.synchronized || !group.managed ||
+        group.members.get(audioId)?.kind !== 'audio') return false;
+    const smooth = this.getScreenPlayback?.(groupId)?.smoothPlayback && !this.isControlled(group);
+    for (const member of group.members.values()) {
+      if (member.kind === 'video' && !member.consumer.closed && member.consumer.track?.readyState !== 'ended')
+        return !smooth || !!member.pacing;
+    }
+    return false;
+  }
+
+  /** One check at the end of the silent device probe. Bursts queued
+   * behind video can reach the audio sink before NetEQ reports a loss.
+   * Require evidence from both tracks on this same live subscription. */
+  async screenOutputAvailable(groupId: string, audioId: string) {
+    const group = this.groups.get(groupId);
+    if (!group || !this.canFollowScreenOutput(groupId, audioId)) return false;
+    const audio = group.members.get(audioId);
+    const video = [...group.members.values()].find(m => m.kind === 'video');
+    if (!audio || audio.kind !== 'audio' || !video || group.targetMs >= 40) return false;
+    try {
+      const [sound, picture] = await Promise.all([audio.consumer.getStats(), video.consumer.getStats()]);
+      if (!this.canFollowScreenOutput(groupId, audioId) || this.groups.get(groupId) !== group || group.targetMs >= 40 ||
+          [audio, video].some(m => m.stopped || m.consumer.closed || m.consumer.track?.readyState === 'ended' ||
+            group.members.get(m.consumer.id) !== m)) return false;
+      const samples = readAudioStats(sound);
+      if (!samples || samples.packetsReceived < 100 || samples.packetsLost > 0 ||
+          samples.totalSamplesReceived <= 0 || samples.jitterMs > 10) return false;
+      // NetEQ counters include initial pre-roll. A single stall before the
+      // first decoded frame must not veto a healthy endpoint indefinitely.
+      // Require two full clean windows and no new concealment since then.
+      const previous = audio.previous;
+      if (samples.concealedSamples > .01 * samples.totalSamplesReceived &&
+          (!previous || group.stableWindows < 2 || samples.timestamp < previous.timestamp ||
+            samples.timestamp - previous.timestamp > 1_250 ||
+            samples.packetsReceived < previous.packetsReceived ||
+            samples.totalSamplesReceived < previous.totalSamplesReceived ||
+            samples.concealmentEvents !== previous.concealmentEvents ||
+            samples.concealedSamples !== previous.concealedSamples)) return false;
+      const inbound = Array.from(picture.values?.() ?? []).filter(row =>
+        row.type === 'inbound-rtp' && (row.kind ?? row.mediaType) === 'video')
+        .sort((a, b) => (finiteNumber(b.packetsReceived) ?? 0) - (finiteNumber(a.packetsReceived) ?? 0))[0];
+      const received = finiteNumber(inbound?.packetsReceived);
+      const nacks = finiteNumber(inbound?.nackCount);
+      const jitter = finiteNumber(inbound?.jitter);
+      const lost = finiteNumber(inbound?.packetsLost);
+      // A few reordered packets are normal. A train of repair requests
+      // while the first audio packets arrive calls for the warm browser path.
+      return received !== null && received >= 30 && nacks !== null && nacks >= 0 &&
+        nacks <= Math.max(3, received / 250) && jitter !== null && jitter <= .015 &&
+        lost !== null && lost <= 1;
+    } catch { return false; }
   }
 
   async sampleNow(): Promise<void> {
@@ -523,6 +604,7 @@ export class AudioPlayoutPolicy {
       // Use WebRTC's own jitter adaptation and A/V synchronization during input feedback.
       for (const member of group.members.values()) {
         member.nativeSync = undefined;
+        member.pacedBudget = undefined;
         member.control?.clear();
       }
       return true;
@@ -545,11 +627,15 @@ export class AudioPlayoutPolicy {
     // The high-rate renderer already absorbs late frames. Do not stack the
     // full native smoothing delay on top. Both receivers still follow network
     // recovery, and ordinary displays and picture-in-picture keep their floor.
-    const paced = hasAudio && [...group.members.values()].some(member => member.pacing);
-    let nativeFloor = paced ? PACED_SCREEN_TARGET_MS : SMOOTH_SCREEN_TARGET_MS;
+    const paced = [...group.members.values()].find(member => member.pacing);
+    let nativeFloor = paced
+      ? (hasAudio ? paced.pacedBudget?.applied : undefined) ?? PACED_SCREEN_TARGET_MS
+      : SMOOTH_SCREEN_TARGET_MS;
     for (const member of group.members.values()) {
-      if (!smooth || !hasAudio) member.nativeSync = undefined;
-      else if (member.nativeSync) nativeFloor = Math.max(nativeFloor, member.nativeSync.target);
+      if (!smooth || !hasAudio) {
+        member.nativeSync = undefined;
+        member.pacedBudget = undefined;
+      } else if (member.nativeSync) nativeFloor = Math.max(nativeFloor, member.nativeSync.target);
     }
     const smoothTarget = smooth
       ? Math.max(nativeFloor,

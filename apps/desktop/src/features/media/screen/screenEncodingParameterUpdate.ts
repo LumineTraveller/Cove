@@ -130,6 +130,19 @@ function releaseUpdate(sender: ScreenEncodingSender): void {
   }
 }
 
+/** Request one key without changing the video profile. Never submit a
+ * pre-update snapshot over an unsettled bitrate or resolution change. */
+export async function requestScreenEncoderRefresh(sender: ScreenEncodingSender) {
+  if (inFlightUpdates.has(sender) || recovering.get(sender)?.pending !== undefined) return;
+  try {
+    const current = sender.getParameters();
+    if (current.encodings.length !== 1 || current.encodings[0].active === false) return;
+    inFlightUpdates.set(sender, 1);
+    try { await sender.setParameters(current, { encodingOptions: [{ keyFrame: true }] }); }
+    finally { releaseUpdate(sender); }
+  } catch { /* Ordinary RTCP feedback and the startup watchdog remain active. */ }
+}
+
 function controlledParametersMatch(
   current: RTCRtpSendParameters,
   planned: RTCRtpSendParameters,

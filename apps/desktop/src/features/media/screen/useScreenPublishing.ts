@@ -421,11 +421,13 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
         });
         // 发布实际选中的采集轨道，使采集设置和 Producer 使用同一轨道。
         startupStage = '初始化屏幕视频发送';
+        // Keep the screen transport bound in sync with high-rate AV1 hardware.
+        // A larger low-rate probe can swamp a 30 FPS stream or software key frame.
         const open = prepareScreenUplink(transport, controller.signal, isCurrent, () => {
           if (!videoCommitted || !isCurrent()) return;
           stopScreenShare();
           window.alert('屏幕共享连接已中断，请重新开始共享。');
-        });
+        }, initialPlan.fps >= 60 ? initialPlan.hardwareBitrateLimit : undefined);
         if (open) {
           try { uplink = await open; }
           catch {
@@ -457,7 +459,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
                 console.error('[screen share] AV1 sender failed', error);
                 stopScreenShare();
                 window.alert(error.message);
-              }) : null;
+              }, currentFps) : null;
               try {
                 await av1Sender?.ready;
                 ensureCurrent();

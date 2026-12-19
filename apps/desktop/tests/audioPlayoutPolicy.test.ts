@@ -16,6 +16,89 @@ type Stats = {
   totalSamplesReceived: number;
 };
 
+test('faster screen audio needs a live pair, clear audio and no burst of video repairs', async t => {
+  const f = policyFixture({ synchronized: true });
+  t.after(() => f.policy.dispose());
+  const allowed = () => f.policy.screenOutputAvailable('peer-1-screen', 'audio-1');
+  const video = f.videoConsumer!;
+  const stats = { type: 'inbound-rtp', kind: 'video', packetsReceived: 3500,
+    packetsLost: 0, nackCount: 5, jitter: .003 };
+  f.setStats({ packetsReceived: 320 });
+  assert.equal(await allowed(), false);
+  video.getStats = async () => new Map([['video', stats]]);
+  assert.equal(await allowed(), true);
+  assert.equal(await f.policy.screenOutputAvailable('peer-1-screen', 'old'), false);
+  stats.nackCount = 42;
+  assert.equal(await allowed(), false);
+  stats.nackCount = 0;
+  stats.jitter = .028;
+  assert.equal(await allowed(), false);
+  stats.jitter = .008;
+  f.setStats({ packetsLost: 3 });
+  assert.equal(await allowed(), false);
+  f.setStats({ packetsLost: 0, concealedSamples: 1_800 });
+  assert.equal(await allowed(), false);
+  f.setStats({ concealedSamples: 0 });
+  video.getStats = async () => { throw new Error('closed'); };
+  assert.equal(await allowed(), false);
+  video.getStats = async () => { video.closed = true; return new Map([['video', stats]]); };
+  assert.equal(await allowed(), false);
+});
+
+test('only a smooth layer that can follow the faster clock may move coupled playback forward', async t => {
+  const f = policyFixture({ synchronized: true });
+  t.after(() => f.policy.dispose());
+  const group = 'peer-1-screen';
+  const allowed = () => f.policy.screenOutputAvailable(group, 'audio-1');
+  const follow = () => f.policy.canFollowScreenOutput(group, 'audio-1');
+  f.videoConsumer!.getStats = async () => new Map([['picture', { type: 'inbound-rtp', kind: 'video',
+    packetsReceived: 1200, packetsLost: 0, jitter: .001, nackCount: 0 }]]);
+  f.setStats({ packetsReceived: 310 });
+  assert.equal(await allowed(), true);
+  f.setScreenPlayback(true);
+  assert.equal(follow(), false, 'a native 30/60 FPS viewer cannot move its decoder clock');
+  assert.equal(await allowed(), false);
+  f.policy.setFramePacing(group, 'video-1', true);
+  assert.equal(await allowed(), true);
+  const probing = allowed();
+  f.policy.setFramePacing(group, 'video-1', false);
+  assert.equal(await probing, false, 'picture in picture during the stats request');
+  f.setScreenPlayback(true, true);
+  assert.equal(follow(), true);
+  f.setScreenPlayback(true);
+  assert.equal(follow(), false);
+  f.policy.setRemoteControlGroup(group);
+  assert.equal(follow(), true);
+  f.policy.setRemoteControlGroup(null);
+  assert.equal(follow(), false);
+  f.setScreenPlayback(false);
+  assert.equal(follow(), true);
+  f.stop();
+  assert.equal(follow(), false);
+});
+
+test('a stalled initial preroll needs two current clean windows before it stops vetoing the faster device', async t => {
+  const f = policyFixture({ synchronized: true });
+  t.after(() => f.policy.dispose());
+  const allowed = () => f.policy.screenOutputAvailable('peer-1-screen', 'audio-1');
+  f.videoConsumer!.getStats = async () => new Map([['picture', { type: 'inbound-rtp', kind: 'video',
+    packetsReceived: 900, packetsLost: 0, jitter: .001, nackCount: 0 }]]);
+  for (let i = 1; i <= 3; ++i) {
+    f.setStats({ timestamp: i * 1000, packetsReceived: i * 100,
+      totalSamplesReceived: i * 48000, concealedSamples: 6732, concealmentEvents: 1 });
+    await f.policy.sampleNow();
+    assert.equal(await allowed(), i === 3);
+  }
+  f.setStats({ timestamp: 3200, packetsReceived: 320, totalSamplesReceived: 153600 });
+  assert.equal(await allowed(), true);
+  f.setStats({ timestamp: 4700 });
+  assert.equal(await allowed(), false, 'stale evidence');
+  f.setStats({ timestamp: 3300, concealedSamples: 6852 });
+  assert.equal(await allowed(), false, 'newly concealed sound');
+  f.setStats({ concealedSamples: 6732, packetsLost: 1 });
+  assert.equal(await allowed(), false, 'genuine transport loss');
+});
+
 const cleanStats = (overrides: Partial<Stats> = {}): Stats => ({
   timestamp: 1_000,
   packetsLost: 0,
@@ -440,6 +523,65 @@ test('native 30/60 FPS playback follows the device clock without moving either r
   assert.deepEqual(read(), [85, 85], 'limit extra buffering on slow devices');
   observe();
   assert.deepEqual(read(), [35, 35]);
+  f.policy.dispose();
+});
+
+test('video-only pacing reuses the local reserve until it is detached or control starts', () => {
+  const f = policyFixture({ synchronized: true });
+  f.stop();
+  const read = () => f.videoConsumer?.rtpReceiver?.jitterBufferTarget;
+  f.setScreenPlayback(true);
+  assert.equal(read(), 35);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', true);
+  assert.equal(read(), 20);
+  f.setScreenPlayback(true, true);
+  assert.equal(read(), null);
+  f.setScreenPlayback(true);
+  assert.equal(read(), 20);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', false);
+  assert.equal(read(), 35);
+  f.policy.dispose();
+});
+
+test('fast paired output shares the playout budget only after sustained late video and yields to transport recovery', async () => {
+  const f = policyFixture({ synchronized: true });
+  const read = () => [f.receiver.jitterBufferTarget, f.videoConsumer?.rtpReceiver?.jitterBufferTarget];
+  const observe = (ms: number, age = 66, target = 50) => {
+    f.setNow(ms);
+    f.policy.followNativeAudio('peer-1-screen', 'video-1', age, target);
+  };
+  f.setScreenPlayback(true);
+  f.policy.setFramePacing('peer-1-screen', 'video-1', true);
+  observe(1000);
+  observe(1200);
+  observe(1400, 52);
+  observe(1600);
+  observe(1800);
+  observe(3300);
+  assert.deepEqual(read(), [20, 20], 'a timely picture or a stale sample interrupts the run');
+  observe(3500);
+  observe(3700);
+  assert.deepEqual(read(), [10, 10]);
+  observe(3900, 48);
+  assert.deepEqual(read(), [10, 10], 'do not oscillate after reaching the new clock');
+  observe(4100, 51, 78);
+  assert.deepEqual(read(), [20, 20], 'a slower device restores normal pacing');
+  observe(4300);
+  observe(4500);
+  observe(4700);
+  f.setScreenPlayback(true, true);
+  assert.deepEqual(read(), [null, null]);
+  f.setScreenPlayback(true);
+  assert.deepEqual(read(), [20, 20]);
+  observe(4900);
+  observe(5100);
+  observe(5300);
+  assert.deepEqual(read(), [10, 10]);
+  await f.baseline();
+  await f.tick({ packetsReceived: 97, packetsLost: 3, totalSamplesReceived: 96_000 });
+  assert.deepEqual(read(), [80, 80]);
+  f.policy.followNativeAudio('peer-1-screen', 'video-1');
+  assert.deepEqual(read(), [80, 80]);
   f.policy.dispose();
 });
 

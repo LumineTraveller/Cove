@@ -1,6 +1,6 @@
 import type { Av1SenderWorkerMessage, Av1SenderWorkerOptions } from './av1ScreenSenderWorker';
 import type { Av1KeyFrameObservation, Av1SequenceConfiguration } from './av1SequenceHeader';
-import { cancelScreenRateRecovery, recoverScreenRate } from './screenEncodingParameterUpdate';
+import { cancelScreenRateRecovery, recoverScreenRate, requestScreenEncoderRefresh } from './screenEncodingParameterUpdate';
 
 type SenderWorker = { worker: Worker; transform: RTCRtpScriptTransform; release(): void };
 type SenderDiagnostics = {
@@ -34,13 +34,14 @@ export function getAv1ScreenSenderDiagnostics(sender: RTCRtpSender | null | unde
   return sender ? av1SenderDiagnostics.get(sender) ?? null : null;
 }
 
-export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Error) => void) {
+export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Error) => void, frameRate?: number) {
   const setupError = () => new Error('无法初始化 GPU 编码的 AV1 视频发送。');
   if (signal.aborted || typeof RTCRtpScriptTransform !== 'function') throw setupError();
 
   let active: SenderWorker | undefined;
   let sender: RTCRtpSender | undefined;
   let configuration: Av1SequenceConfiguration | undefined;
+  let previous: Av1SenderWorkerOptions['previous'];
   let failure: Error | undefined;
   let disposed = false;
   let encoderCheck: ReturnType<typeof setTimeout> | undefined;
@@ -105,10 +106,17 @@ export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Er
       type: 'module', name: 'cove-av1-screen-sender',
     });
     const options: Av1SenderWorkerOptions = { configuration, recovering };
+    // At 30 FPS the replacement can fit between two frames. In faster
+    // modes a gap is likely and we ask for a key immediately.
+    if (frameRate === 30) {
+      if (!recovering) options.trackWrites = true;
+      else if (previous) options.previous = previous;
+    }
     let transform: RTCRtpScriptTransform;
     try { transform = new RTCRtpScriptTransform(worker, options); }
     catch (error) { worker.terminate(); throw error; }
     let started = false;
+    let refreshed = false;
     const onFault = () => {
       const current = active;
       if (disposed || !current || current.worker !== worker) return;
@@ -132,11 +140,18 @@ export function createAv1ScreenSender(signal: AbortSignal, onFailure: (error: Er
       } else if (event.data === 'failed') onFault();
       else if (event.data === 'attached') diagnostics.attachments++;
       else if (event.data === 'inspection-error') diagnostics.inspectionErrors++;
-      else if (event.data === 'keyframe-with-sequence') {
+      else if (event.data === 'request-keyframe') {
+        if (sender && !refreshed) {
+          refreshed = true;
+          void requestScreenEncoderRefresh(sender);
+        }
+      } else if (event.data === 'keyframe-with-sequence') {
+        refreshed = true;
         keyFrameReady = true;
         clearTimeout(startupTimeout);
         resolveKeyFrame();
       } else if (event.data?.type === 'configuration') configuration = event.data.value;
+      else if (event.data?.type === 'forwarded') previous = event.data.value;
       else if (event.data?.type === 'resumed') {
         if (sender && keyFrameReady) recoverScreenRate(sender, event.data.gapMs);
       }

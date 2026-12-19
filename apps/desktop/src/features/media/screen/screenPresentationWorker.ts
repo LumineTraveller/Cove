@@ -1,12 +1,15 @@
-import { screenAudioTargetMs, screenDeviceReserve, ScreenFrameCadence, ScreenTimedFrames } from './screenFrameCadence';
+import {
+  screenAudioTargetMs, screenDeviceReserve, ScreenFrameCadence, ScreenInputRate, ScreenRefreshQueue, ScreenTimedFrames,
+} from './screenFrameCadence';
 
 interface PresentationInput {
-  input: ReadableStream<VideoFrame>;
+  input: ReadableStream<VideoFrame> | null;
   output: WritableStream<VideoFrame>;
   outputDelayMs?: number;
   directAudio?: boolean;
   deviceGoalMs?: number;
   transitMs?: number;
+  observeQueue?: boolean;
 }
 
 type FasterInput = { paced: MessagePort; goalMs: number };
@@ -14,32 +17,37 @@ type ReceivedFrame = { frame: VideoFrame; receivedAt?: number };
 type QueuedFrame = ReceivedFrame & { close(): void };
 const scope = globalThis as unknown as {
   onmessage: (event: MessageEvent<PresentationInput | FasterInput | { goalMs: number } | 'original' | 'stop' | number>) => void;
-  postMessage(message: 'ready' | 'timed' | 'native' | 'error' | 'closed' | 'resync-failed'): void;
+  postMessage(message: 'ready' | 'timed' | 'native' | 'error' | 'closed' | 'resync-failed' |
+    { heldMs: number; sampledAt: number }): void;
 };
 
 scope.onmessage = ({ data }) => {
   if (typeof data !== 'object' || !('input' in data)) return;
-  const reader = data.input.getReader();
+  const reader = data.input?.getReader();
   const writer = data.output.getWriter();
   const { outputDelayMs, directAudio } = data;
   let deviceGoalMs = data.deviceGoalMs;
-  const cadence = new ScreenFrameCadence<VideoFrame>(screenAudioTargetMs(outputDelayMs));
+  const cadence = new ScreenFrameCadence<VideoFrame>(deviceGoalMs ?? screenAudioTargetMs(outputDelayMs));
+  const admitted = data.observeQueue ? new WeakMap<VideoFrame, number>() : undefined;
+  const residence: number[] = [];
+  let reported = -Infinity;
   // A live switch from interactive to smooth keeps the same RTP consumer.
   // Its negotiated zero-delay extension still applies. At ordinary frame
   // rates pace the already decoded pictures without starting another decoder.
-  let local: ScreenTimedFrames<QueuedFrame> | undefined;
+  let local: ScreenTimedFrames<QueuedFrame> | ScreenRefreshQueue<QueuedFrame> | undefined;
   let localGoal = Math.max(15, (deviceGoalMs ?? screenAudioTargetMs(outputDelayMs) ?? 40) - (data.transitMs ?? 0));
   let disposed = false;
   let animation = 0;
   let alarm: ReturnType<typeof setTimeout> | undefined;
   let writing = 0;
-  let started = false;
+  let started: false | 'ready' | 'timed' = false;
   let active = false;
   let lastTick = performance.now();
   let previousTick = 0;
   let refreshMs = 1_000 / 60;
   let lastWrite = lastTick;
   let windowStart = lastTick;
+  const inputRate = new ScreenInputRate();
   let frames = 0;
   let ticks = 0;
 
@@ -55,7 +63,7 @@ scope.onmessage = ({ data }) => {
   } | undefined;
 
   function restore() {
-    const hide = recovery?.selected && !active && started && !disposed;
+    const hide = recovery?.selected && !active && !local && started && !disposed;
     recovery?.port.close();
     recovery?.queue.reset();
     recovery = undefined;
@@ -71,6 +79,10 @@ scope.onmessage = ({ data }) => {
       ? new ScreenFrameCadence<QueuedFrame>(goalMs)
       : new ScreenTimedFrames<QueuedFrame>(performance.timeOrigin);
     recovery = { port: paced, queue, goal: goalMs, selected: false, last: performance.now(), arrivals: 0 };
+    if (!reader && !animation) {
+      lastTick = lastWrite = performance.now();
+      animation = requestAnimationFrame(tick);
+    }
     paced.onmessage = ({ data: { frame, receivedAt } }: MessageEvent<ReceivedFrame>) => {
       if (!recovery || recovery.port !== paced || disposed) { frame.close(); return; }
       recovery.last = performance.now();
@@ -93,7 +105,7 @@ scope.onmessage = ({ data }) => {
     cancelAnimationFrame(animation);
     cadence.reset();
     local?.reset();
-    void Promise.allSettled([reader.cancel(), writer.abort()]).then(() => scope.postMessage('closed'));
+    void Promise.allSettled([reader?.cancel(), writer.abort()]).then(() => scope.postMessage('closed'));
   }
   function fail() {
     if (!disposed) scope.postMessage('error');
@@ -101,7 +113,8 @@ scope.onmessage = ({ data }) => {
   }
   scope.onmessage = ({ data }) => {
     if (typeof data === 'number') {
-      if (local && Number.isFinite(data) && Math.abs(data) > 6 && Math.abs(data) < 160)
+      if (local instanceof ScreenRefreshQueue) localGoal = local.followAudio(localGoal, data);
+      else if (local && Number.isFinite(data) && Math.abs(data) > 6 && Math.abs(data) < 160)
         localGoal = Math.max(15, Math.min(200, localGoal + Math.min(12, Math.max(-12, data))));
       else if (active) cadence.followAudio(data, performance.now());
     }
@@ -115,6 +128,19 @@ scope.onmessage = ({ data }) => {
   };
 
   async function present(frame: VideoFrame) {
+    const entered = admitted?.get(frame);
+    if (entered !== undefined && (active || local instanceof ScreenRefreshQueue) && !recovery) {
+      const now = performance.now();
+      if (now - reported >= 120) {
+        residence.push(now - entered);
+        if (residence.length === 5) {
+          const heldMs = residence.sort((a, b) => a - b)[2];
+          scope.postMessage({ heldMs, sampledAt: performance.timeOrigin + now });
+          residence.length = 0;
+          reported = now;
+        }
+      }
+    }
     writing++;
     try {
       // A new timestamp removes the old playout deadline. The frame shares its
@@ -123,9 +149,13 @@ scope.onmessage = ({ data }) => {
       try { await writer.write(current); }
       finally { current.close(); }
       lastWrite = performance.now();
-      if (!started && (active || local || recovery?.selected) && !disposed) {
-        started = true;
-        scope.postMessage(active || local ? 'ready' : 'timed');
+      // A timed layer may have started while the primary rate was still
+      // unknown. Resume its age feedback only after the first real write
+      // from the paced primary, keeping the same generated track.
+      if (!disposed && (!started || (started === 'timed' && !recovery?.selected)) &&
+          (active || local || recovery?.selected)) {
+        started = active || local ? 'ready' : 'timed';
+        scope.postMessage(started);
       }
     } catch {
       fail();
@@ -193,10 +223,11 @@ scope.onmessage = ({ data }) => {
       else if (original) void present(original);
     }
     arm();
-    animation = requestAnimationFrame(tick);
+    animation = reader || recovery ? requestAnimationFrame(tick) : 0;
   }
 
   async function read() {
+    if (!reader) return;
     while (!disposed) {
       const { done, value } = await reader.read();
       if (done) { fail(); return; }
@@ -209,6 +240,7 @@ scope.onmessage = ({ data }) => {
         return;
       }
       frames++;
+      inputRate.observe(now);
       // Only run the 120 FPS cadence for high-rate sources and displays.
       // Other rates keep native playback unless synchronization fails.
       const elapsed = now - windowStart;
@@ -217,8 +249,8 @@ scope.onmessage = ({ data }) => {
         // Count either stream, never sum the same pictures twice.
         const received = recovery?.selected ? Math.max(frames, recovery.arrivals) : frames;
         if (recovery) recovery.arrivals = 0;
-        const highRate = now - lastTick <= 100 &&
-          ticks * 1_000 / elapsed >= (active ? 100 : 110) && received * 1_000 / elapsed >= (active ? 80 : 100);
+        const highRate = inputRate.highRate(received, elapsed, now - lastTick <= 100 &&
+          ticks * 1_000 / elapsed >= (active ? 100 : 110), active);
         if (highRate !== active) {
           active = highRate;
           lastWrite = now;
@@ -228,8 +260,21 @@ scope.onmessage = ({ data }) => {
             scope.postMessage('native');
           }
         }
+        // Keep measuring the original behind a timed replacement. The
+        // replacement's arrivals cannot qualify a stalled original.
+        const eligible = admitted && !active && now - lastTick <= 100 &&
+          (!recovery || recovery.queue instanceof ScreenTimedFrames || local instanceof ScreenRefreshQueue);
+        const regular = inputRate.regular(frames, elapsed, eligible ? ticks : 0,
+          local instanceof ScreenRefreshQueue ? local.rate : undefined);
         if (directAudio && !active && !recovery && ticks && now - lastTick <= 100) {
           local ??= new ScreenTimedFrames<QueuedFrame>(performance.timeOrigin);
+        } else if (regular) {
+          if (local instanceof ScreenRefreshQueue) local.rate = regular;
+          else {
+            local?.reset();
+            localGoal = regular === 30 ? 45 : 34;
+            local = new ScreenRefreshQueue<QueuedFrame>(regular);
+          }
         } else if (local) {
           local.reset();
           local = undefined;
@@ -243,12 +288,23 @@ scope.onmessage = ({ data }) => {
       }
       if (active) {
         const extra = directAudio ? screenDeviceReserve(deviceGoalMs, value.codedWidth * value.codedHeight) : 0;
+        admitted?.set(value, now);
         cadence.push(value, now, extra);
       }
-      else if (local) local.push({ frame: value, close: () => value.close() }, now);
-      else value.close();
+      else if (local) {
+        admitted?.set(value, now);
+        if (local.push({ frame: value, close: () => value.close() }, now) === false) {
+          local = undefined;
+          if (!recovery?.selected) {
+            started = false;
+            scope.postMessage('native');
+          }
+        }
+      } else value.close();
     }
   }
-  animation = requestAnimationFrame(tick);
-  void read().catch(fail);
+  if (reader) {
+    animation = requestAnimationFrame(tick);
+    void read().catch(fail);
+  }
 };

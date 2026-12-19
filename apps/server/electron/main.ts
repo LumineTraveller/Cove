@@ -85,7 +85,7 @@ function readConfig() {
 // 打包后 mediasoup 的 JS 在 app.asar 内，会把 worker 路径算到归档里（无法执行）。
 // 必须显式指定解包后的 worker 二进制路径（带 .exe）。
 function setupMediasoupWorker() {
-  if (!app.isPackaged) return; // 开发模式 mediasoup 自己能找到
+  if (!app.isPackaged || process.env.MEDIASOUP_WORKER_BIN) return;
   const exe = process.platform === 'win32' ? 'mediasoup-worker.exe' : 'mediasoup-worker';
   const bin = path.join(
     process.resourcesPath, 'app.asar.unpacked',
