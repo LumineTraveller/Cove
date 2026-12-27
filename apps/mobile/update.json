@@ -3,13 +3,13 @@
   "platform": "android",
   "release": {
     "packageName": "com.cove.mobile",
-    "versionName": "0.9.0",
-    "versionCode": 22,
+    "versionName": "0.9.1",
+    "versionCode": 23,
     "minAndroidApi": 24,
-    "tag": "mobile-v0.9.0",
-    "filename": "Cove-Mobile-0.9.0.apk",
-    "size": 57839763,
-    "sha256": "992e15f444397ad9d1c6559140d724b18c4df26875e1d6a451a4f7b590d207d8",
-    "notes": "# Cove Mobile v0.9.0\n\nAndroid 版本号 22。\n\n- 手机和 Windows 电脑现在可以相互远控。控制手机前，需在手机上开启 Cove 远程协助无障碍服务，并接受本次请求。\n- 用手机控制电脑时，支持触摸、外接键盘和鼠标。用电脑控制手机时，支持输入中文。\n- 改进手机共享屏幕的采集、编码和横竖屏切换。硬件编码不流畅时，可在共享选项中尝试「优先使用软件编码」。\n- 共享时可显示触摸提示，方便观看者跟上操作。\n\n支持 ARM64 和 ARMv7，最低 Android 7.0。建议搭配 Windows 客户端 2.2.0 和服务端 2.2.0。"
+    "tag": "mobile-v0.9.1",
+    "filename": "Cove-Mobile-0.9.1.apk",
+    "size": 57840527,
+    "sha256": "44f264a350137367356cd36f14b266264038f5fbb481cd86ea36a1632a44bc22",
+    "notes": "# Cove Mobile v0.9.1\n\nAndroid 版本号 23。\n\n- 修复电脑远控手机时，轻点被误识别为长按的问题。使用 Computer Use 点击屏幕键盘时，也能正常抬手。\n- 改善连续点按的响应，修复拖动后停在原地再松手时触摸仍未结束的问题。\n\n支持 ARM64 和 ARMv7，最低 Android 7.0。建议搭配 Windows 客户端 2.2.1。"
   }
 }
