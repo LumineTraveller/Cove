@@ -125,16 +125,18 @@ test('handoff waits for old Cove to exit and never treats a stuck predecessor as
 test('native local mode binds the packaged Cove owner and a fixed target, with the OS launch replaced', {
   skip: process.platform !== 'win32', timeout: 20000,
 }, t => {
-  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-restart-test-'));
+  // Windows runners can expose TEMP as an 8.3 alias, while MainModule returns the long path.
+  const target = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'cove-restart-test-'));
   const resources = path.join(target, 'resources');
   fs.mkdirSync(resources);
   const owner = path.join(target, 'Cove.exe');
+  const other = path.join(target, 'Other.exe');
   const child = path.join(resources, 'remote-input-helper.exe');
   const manifest = path.join(resources, 'app.asar');
   const source = path.join(target, 'stub.cs');
   const driver = path.join(target, 'owner.cs');
   t.after(() => {
-    for (const file of [source, driver, manifest, child, owner]) fs.rmSync(file, { force: true });
+    for (const file of [source, driver, manifest, child, owner, other]) fs.rmSync(file, { force: true });
     fs.rmdirSync(resources);
     fs.rmdirSync(target);
   });
@@ -182,7 +184,10 @@ class Owner {
   assert.match(run(child, ['--cove-admin-status']), /^(standard|administrator)$/);
   assert.equal(run(owner, []), 'unavailable', 'missing app.asar');
   fs.writeFileSync(manifest, '');
-  assert.equal(run(child, ['--cove-admin-reopen', String(process.pid)]), 'unavailable', 'wrong owner');
+  // Use a live fixture parent so the check reaches the executable comparison
+  // even on hosts where a child cannot query the Node test runner.
+  fs.copyFileSync(owner, other);
+  assert.equal(run(other, []), 'unavailable', 'wrong owner');
   assert.equal(run(child, ['--cove-admin-reopen', String(process.pid), 'something.exe']), 'unavailable');
   assert.equal(run(owner, []), 'cancelled', 'user cancelled native launch');
 });
