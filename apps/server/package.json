@@ -60,7 +60,8 @@
       "!node_modules/better-sqlite3/deps{,/**/*}",
       "!node_modules/mediasoup/worker/{src,include,test,mocks,fbs,fuzzer}{,/**/*}",
       "!node_modules/mediasoup/worker/pip_invoke{,/**/*}",
-      "package.json"
+      "package.json",
+      "!node_modules/**/*.map"
     ],
     "asarUnpack": [
       "dist/remote-webtransport/**/*",
