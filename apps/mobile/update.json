@@ -3,13 +3,13 @@
   "platform": "android",
   "release": {
     "packageName": "com.cove.mobile",
-    "versionName": "0.8.8",
-    "versionCode": 21,
+    "versionName": "0.9.0",
+    "versionCode": 22,
     "minAndroidApi": 24,
-    "tag": "mobile-v0.8.8",
-    "filename": "Cove-Mobile-0.8.8.apk",
-    "size": 56891050,
-    "sha256": "12135cfdec691eaf34985834c45e324a521e2ad529ce6b6a61aede2ea3942ce8",
-    "notes": "# Cove Mobile v0.8.8\r\n\r\nAndroid 版本号 21。\r\n\r\n- 观看共享时优先使用设备支持的 AV1 硬件解码，全屏播放时暂停房间内的重复渲染。\r\n- 配合桌面端 2.1.13 和服务端 2.1.11，按手机解码能力选择共享码流。\r\n- 平滑观看跟随共享者设置，音画同步缓冲，远控期间自动切到低延迟播放。\r\n- 观看时可从「媒体诊断」查看并导出收帧、解码和出屏数据。\r\n\r\n支持 ARM64 和 ARMv7，最低 Android 7.0。"
+    "tag": "mobile-v0.9.0",
+    "filename": "Cove-Mobile-0.9.0.apk",
+    "size": 57839763,
+    "sha256": "992e15f444397ad9d1c6559140d724b18c4df26875e1d6a451a4f7b590d207d8",
+    "notes": "# Cove Mobile v0.9.0\n\nAndroid 版本号 22。\n\n- 手机和 Windows 电脑现在可以相互远控。控制手机前，需在手机上开启 Cove 远程协助无障碍服务，并接受本次请求。\n- 用手机控制电脑时，支持触摸、外接键盘和鼠标。用电脑控制手机时，支持输入中文。\n- 改进手机共享屏幕的采集、编码和横竖屏切换。硬件编码不流畅时，可在共享选项中尝试「优先使用软件编码」。\n- 共享时可显示触摸提示，方便观看者跟上操作。\n\n支持 ARM64 和 ARMv7，最低 Android 7.0。建议搭配 Windows 客户端 2.2.0 和服务端 2.2.0。"
   }
 }
