@@ -5,16 +5,39 @@ export interface RemoteTouchFrame {
   contacts: { id: number; x: number; y: number }[];
 }
 
+// Desktop-only. Relative coordinates on the network are signed 32-bit
+// running totals for this grant. Keeping the newest position is lossless
+// even when QUIC drops a move or the socket coalesces a drag.
+export interface RemoteMousePosition {
+  x: number;
+  y: number;
+  relative?: 1;
+}
+
+export const MAX_HELD_KEYS = 24;
+export const REMOTE_BUTTON_MASK = { left: 1, right: 2, middle: 4 } as const;
+export type RemoteHeldInput = { type: 'held'; keys: string[]; buttons: number };
+
 export type RemoteControlInput =
   | RemoteTouchFrame
   | { type: 'text'; text: string }
-  | { type: 'pointer'; x: number; y: number }
-  | { type: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
-  | { type: 'wheel'; deltaX: number; deltaY: number; x: number; y: number }
-  | { type: 'key'; code: string; down: boolean };
+  | ({ type: 'pointer' } & RemoteMousePosition)
+  | ({ type: 'button'; button: keyof typeof REMOTE_BUTTON_MASK; down: boolean } & RemoteMousePosition)
+  | ({ type: 'wheel'; deltaX: number; deltaY: number } & RemoteMousePosition)
+  | { type: 'key'; code: string; down: boolean; repeatPress?: 1 }
+  | RemoteHeldInput;
+
+export function needsDesktopInput(input: RemoteControlInput): input is
+    RemoteHeldInput | (RemoteControlInput & ({ repeatPress: 1 } | { relative: 1 })) {
+  return input.type === 'held' || (input.type === 'key' && input.repeatPress === 1) ||
+    ('relative' in input && input.relative === 1);
+}
 
 const finiteUnit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+
+const int32 = (value: unknown): value is number =>
+  typeof value === 'number' && (value | 0) === value;
 
 const SAFE_KEY_CODE =
   /^(?:Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Enter|Escape|Backspace|Tab|Space|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Backquote)$/;
@@ -45,16 +68,31 @@ export function sanitizeRemoteControlInput(value: unknown): RemoteControlInput |
     }
     return { type: 'touch', phase, contacts: clean };
   }
-  if (input.type === 'pointer' && finiteUnit(input.x) && finiteUnit(input.y))
-    return { type: 'pointer', x: input.x, y: input.y };
+  if (input.type === 'held') {
+    const { keys, buttons } = input;
+    if (!int32(buttons) || buttons < 0 || buttons > 7 || !Array.isArray(keys) ||
+        keys.length > MAX_HELD_KEYS || new Set(keys).size !== keys.length) return null;
+    for (const code of keys) if (typeof code !== 'string' || !SAFE_KEY_CODE.test(code)) return null;
+    return { type: 'held', keys: [...keys], buttons };
+  }
+  if (input.type === 'key') {
+    if (typeof input.code !== 'string' || !SAFE_KEY_CODE.test(input.code) ||
+        typeof input.down !== 'boolean' ||
+        (input.repeatPress !== undefined && (input.repeatPress !== 1 || !input.down))) return null;
+    return { type: 'key', code: input.code, down: input.down, ...(input.repeatPress === 1 && { repeatPress: 1 }) };
+  }
+  const { x, y } = input;
+  let point: RemoteMousePosition;
+  if (input.relative === 1 && int32(x) && int32(y)) point = { relative: 1, x, y };
+  else if (input.relative === undefined && finiteUnit(x) && finiteUnit(y)) point = { x, y };
+  else return null;
+  if (input.type === 'pointer') return { type: 'pointer', ...point };
   if (
     input.type === 'button' &&
     (input.button === 'left' || input.button === 'right' || input.button === 'middle') &&
-    typeof input.down === 'boolean' &&
-    finiteUnit(input.x) &&
-    finiteUnit(input.y)
+    typeof input.down === 'boolean'
   )
-    return { type: 'button', button: input.button, down: input.down, x: input.x, y: input.y };
+    return { type: 'button', button: input.button, down: input.down, ...point };
   if (
     input.type === 'wheel' &&
     typeof input.deltaX === 'number' &&
@@ -62,18 +100,9 @@ export function sanitizeRemoteControlInput(value: unknown): RemoteControlInput |
     Math.abs(input.deltaX) <= 1200 &&
     typeof input.deltaY === 'number' &&
     Number.isFinite(input.deltaY) &&
-    Math.abs(input.deltaY) <= 1200 &&
-    finiteUnit(input.x) &&
-    finiteUnit(input.y)
+    Math.abs(input.deltaY) <= 1200
   )
-    return { type: 'wheel', deltaX: input.deltaX, deltaY: input.deltaY, x: input.x, y: input.y };
-  if (
-    input.type === 'key' &&
-    typeof input.code === 'string' &&
-    SAFE_KEY_CODE.test(input.code) &&
-    typeof input.down === 'boolean'
-  )
-    return { type: 'key', code: input.code, down: input.down };
+    return { type: 'wheel', deltaX: input.deltaX, deltaY: input.deltaY, ...point };
   return null;
 }
 

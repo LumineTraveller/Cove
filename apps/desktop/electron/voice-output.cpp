@@ -9,6 +9,7 @@
 #include <audiopolicy.h>
 #include <avrt.h>
 #include "render-period-clock.hpp"
+#include "voice-playout.hpp"
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -28,24 +29,20 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr unsigned period = 480;
 constexpr unsigned maxVoices = 16;
-using Samples = std::array<float, period>;
 struct Header { uint32_t op, index; double value; };
 static_assert(sizeof(Header) == 16);
-struct Packet { Samples samples; double at; };
+struct Packet { std::array<float, 960> samples; int count; double at; };
 struct Slot {
-  std::array<Packet, 3> queue{};
-  unsigned read = 0, write = 0, sparePeriods = 0;
+  std::array<Packet, 6> queue{};
+  unsigned read = 0, write = 0;
   double activate = 0, received = 0;
-  float gain = 0, previous = 0;
-  bool gap = true;
-  void reset() {
-    read = write = sparePeriods = 0;
-    activate = received = 0;
-    gain = previous = 0;
-    gap = true;
-  }
+  float gain = 0;
+  bool flush = true;
 };
 std::array<Slot, maxVoices> voices;
+// Only the WASAPI thread accesses playout state. The pipe reader never
+// waits for a waveform search or edits a buffer while it is being played.
+std::array<MicrophonePlayout, maxVoices> streams;
 std::mutex lock;
 std::atomic<bool> stopped{false};
 HANDLE arrival = nullptr;
@@ -66,31 +63,39 @@ void receive() {
   Header cmd;
   while (readExact(&cmd, sizeof(cmd))) {
     if (cmd.index >= maxVoices || !std::isfinite(cmd.value)) break;
-    Packet next;
-    if (cmd.op == 4) {
-      if (!readExact(next.samples.data(), sizeof(Samples))) break;
-      // Packet age is relative. A renderer's time origin and the Windows
-      // device clock can differ by more than one packet on a busy machine.
+    Packet next{};
+    const bool pcm = cmd.op == 4 || cmd.op == 5;
+    if (pcm) {
+      next.count = cmd.op == 4 ? 480 : 960;
+      if (!readExact(next.samples.data(), next.count * sizeof(float))) break;
       next.at = wallMs() - std::clamp(cmd.value, 0., 30.);
-      for (float& s : next.samples)
+      for (int i = 0; i < next.count; ++i) {
+        float& s = next.samples[i];
         s = std::isfinite(s) ? std::clamp(s, -1.f, 1.f) : 0.f;
+      }
     }
-    std::lock_guard<std::mutex> guard(lock);
-    auto& v = voices[cmd.index];
-    if (cmd.op == 1) {
-      v.activate = cmd.value;
-      v.read = v.write;
-    } else if (cmd.op == 2 && cmd.value >= 0 && cmd.value <= 4) {
-      v.gain = float(cmd.value);
-      if (!v.gain) { v.previous = 0; v.read = v.write; v.gap = true; }
-    } else if (cmd.op == 3) v.reset();
-    else if (cmd.op == 4) {
-      v.received = next.at;
-      if (!v.activate || !v.gain) continue;
-      if (v.write - v.read >= v.queue.size()) ++v.read;
-      v.queue[v.write++ % v.queue.size()] = next;
-      SetEvent(arrival);
-    } else break;
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      auto& v = voices[cmd.index];
+      if (cmd.op == 1) {
+        v.activate = cmd.value;
+        v.read = v.write;
+        v.flush = true;
+      } else if (cmd.op == 2 && cmd.value >= 0 && cmd.value <= 4) {
+        v.gain = float(cmd.value);
+        if (!v.gain) { v.read = v.write; v.flush = true; }
+      } else if (cmd.op == 3) {
+        v.activate = v.received = v.gain = 0;
+        v.read = v.write;
+        v.flush = true;
+      } else if (pcm) {
+        v.received = next.at;
+        if (!v.activate || !v.gain) continue;
+        if (v.write - v.read >= v.queue.size()) ++v.read;
+        v.queue[v.write++ % v.queue.size()] = next;
+      } else break;
+    }
+    if (pcm) SetEvent(arrival);
   }
   stopped.store(true);
 }
@@ -100,52 +105,43 @@ void receive() {
 bool dueSoon(double now) {
   std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
   if (!guard) return false;
-  for (const auto& voice : voices) {
-    if (voice.activate && voice.gain && voice.read == voice.write &&
-        now - voice.received < 18) return true;
+  for (unsigned i = 0; i < maxVoices; ++i) {
+    const auto& v = voices[i];
+    if (v.activate && v.gain && v.read == v.write && streams[i].buffered() < int(period) &&
+        now - v.received < 18) return true;
   }
   return false;
 }
 
 void mix(float* stereo, double now, double first) {
-  std::fill(stereo, stereo + period * 2, 0.f);
-  std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
-  if (!guard) return;
-  for (auto& v : voices) {
-    if (!v.gain || !v.activate) continue;
-    if (first < v.activate) {
-      v.read = v.write;
-      continue;
+  std::array<float, maxVoices> levels{};
+  {
+    // A collision with the reader used to silence every member for 10 ms.
+    // Only exchange controls and bounded PCM here, never do DSP or I/O.
+    std::lock_guard<std::mutex> guard(lock);
+    for (unsigned i = 0; i < maxVoices; ++i) {
+      auto& v = voices[i];
+      if (v.flush) streams[i].reset();
+      if (!v.gain || !v.activate) { v.flush = false; v.read = v.write; continue; }
+      // Keep the latest complete packet for handoff. A 20 ms sender may
+      // have nothing new for the first 10 ms hardware callback.
+      if (v.flush && v.read != v.write) v.read = v.write - 1;
+      if (first < v.activate) continue;
+      v.flush = false;
+      levels[i] = v.gain;
+      while (v.read != v.write) {
+        const auto& packet = v.queue[v.read++ % v.queue.size()];
+        if (packet.at > now + 5 || now - packet.at > 50) continue;
+        streams[i].push(packet.samples.data(), packet.count, packet.at * 48.);
+      }
     }
-    // A single 10 ms slip can leave a permanent extra packet in front of
-    // every word. Catch up only if the newer packet has consistently beaten
-    // the deadline. Dropping every pair loses speech near a period boundary.
-    const unsigned depth = v.write - v.read;
-    const bool early = depth > 1 && now - v.queue[(v.write - 1) % v.queue.size()].at >= 1.5;
-    v.sparePeriods = early ? v.sparePeriods + 1 : 0;
-    const bool caughtUp = depth > 2 || v.sparePeriods >= 3 ||
-      (depth > 1 && now - v.queue[v.read % v.queue.size()].at > 20);
-    if (caughtUp) {
-      v.read = v.write - 1;
-      v.sparePeriods = 0;
-    }
-    if (v.write != v.read && now - v.queue[v.read % v.queue.size()].at > 24) ++v.read;
-    if (v.read == v.write) {
-      for (unsigned i = 0; i < 48; i++) stereo[2*i] += (v.previous *= .9f);
-      v.previous = 0;
-      v.gap = true;
-      continue;
-    }
-    const auto& packet = v.queue[v.read++ % v.queue.size()];
-    if (packet.at > now + 5) continue;
-    for (unsigned i = 0; i < period; ++i) {
-      float s = packet.samples[i] * v.gain;
-      if (v.gap && i < 48) s *= i / 48.f;
-      else if (caughtUp && i < 48) s += (v.previous - s) * (1.f - i / 48.f);
-      stereo[2*i] += s;
-      v.previous = s;
-    }
-    v.gap = false;
+  }
+  std::fill_n(stereo, period * 2, 0.f);
+  std::array<float, period> mono;
+  for (unsigned i = 0; i < maxVoices; ++i) {
+    if (!levels[i]) continue;
+    streams[i].render(mono.data(), period, now * 48.);
+    for (unsigned k = 0; k < period; ++k) stereo[2*k] += mono[k] * levels[i];
   }
   for (unsigned i = 0; i < period; ++i)
     stereo[2*i] = stereo[2*i+1] = std::clamp(stereo[2*i], -1.f, 1.f);

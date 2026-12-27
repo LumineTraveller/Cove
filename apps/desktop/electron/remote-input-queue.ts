@@ -1,4 +1,5 @@
 import type { Writable } from 'node:stream';
+import { REMOTE_BUTTON_MASK } from '@cove/client-core';
 import type { RemoteControlInput } from './remote-control';
 
 export const MAX_PENDING_INPUTS = 64;
@@ -20,6 +21,8 @@ export class RemoteInputQueue {
   private ignoreGesture = false;
   private readonly heldInputs = new Set<string>();
   private readonly ignoredInputs = new Set<string>();
+  private relativeX = 0;
+  private relativeY = 0;
   private blocked = false;
   private closed = false;
 
@@ -39,6 +42,24 @@ export class RemoteInputQueue {
 
   enqueue(input: RemoteControlInput): boolean {
     if (this.closed) return false;
+    if ('relative' in input && input.relative === 1) {
+      // Consume network totals here, including suppressed motion. No queued
+      // drag or movement made on a protected desktop may jump on resume.
+      const x = (input.x - this.relativeX) | 0;
+      const y = (input.y - this.relativeY) | 0;
+      this.relativeX = input.x;
+      this.relativeY = input.y;
+      input = { ...input, x, y };
+    }
+    if (input.type === 'held') {
+      const snapshot = input;
+      for (const set of [this.heldInputs, this.ignoredInputs]) {
+        for (const id of set) {
+          const bit = REMOTE_BUTTON_MASK[id as keyof typeof REMOTE_BUTTON_MASK];
+          if (!(bit ? snapshot.buttons & bit : snapshot.keys.includes(id))) set.delete(id);
+        }
+      }
+    }
     if (input.type === 'touch') {
       // A lost desktop invalidates the entire gesture. Wait for all fingers
       // to lift before accepting a new initial press.
@@ -54,6 +75,8 @@ export class RemoteInputQueue {
       if (!input.down) {
         this.heldInputs.delete(id);
         if (this.ignoredInputs.delete(id)) return true;
+      } else if (input.type === 'key' && input.repeatPress && !this.heldInputs.has(id)) {
+        return true;
       } else if (this.desktopPaused || this.ignoredInputs.has(id)) {
         this.ignoredInputs.add(id);
         return true;
@@ -63,7 +86,10 @@ export class RemoteInputQueue {
     }
     if (this.desktopPaused) return true;
     const last = this.pending[this.pending.length - 1];
-    if ((input.type === 'pointer' && last?.input.type === 'pointer') ||
+    if (input.type === 'pointer' && input.relative && last?.input.type === 'pointer' && last.input.relative) {
+      last.input = { ...input, x: last.input.x + input.x, y: last.input.y + input.y };
+      last.at = this.now();
+    } else if ((input.type === 'pointer' && last?.input.type === 'pointer' && last.input.relative === input.relative) ||
         (input.type === 'touch' && input.phase === 'move' &&
          last?.input.type === 'touch' && last.input.phase === 'move')) {
       last.input = input;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { REMOTE_BUTTON_MASK, type RemoteMousePosition } from '@cove/client-core';
 import { MonitorPlay } from '@phosphor-icons/react';
 import { bindScreenVideo, type ScreenVideoSizeListener, type ScreenVideoStatus } from './screenVideoPlayback';
 import { bindFramePresentation } from '../diagnostics/framePresentation';
@@ -7,8 +8,11 @@ import { observeScreenVideoAge } from './screenFrameCadence';
 import { confirmInteractiveDisplay } from './screenInteractivePlayback';
 import { LOCAL_SCREEN_EXIT_KEY } from '../../../../electron/remote-control-keys';
 import { bindPhoneEditor } from '../../remote-control/phoneEditor';
+import { useGameMouse } from '../../remote-control/useGameMouse';
 import {
   normalizedVideoPoint,
+  phoneInputSink,
+  remoteMouseButton,
   RemoteKeyboardSender,
   RemotePointerSender,
   type RemoteControlInput,
@@ -77,6 +81,7 @@ export function RemoteScreenVideo({
   stream,
   displayed,
   controlling,
+  relativeMouse = false,
   touchTarget = false,
   textInput = false,
   onInput,
@@ -86,6 +91,7 @@ export function RemoteScreenVideo({
   stream: MediaStream;
   displayed?: ScreenPresentation;
   controlling: boolean;
+  relativeMouse?: boolean;
   touchTarget?: boolean;
   textInput?: boolean;
   onInput: (input: RemoteControlInput) => void;
@@ -128,7 +134,8 @@ export function RemoteScreenVideo({
   }, [stream, layer, showingLayer, diagnosticsEnabled]);
   const ready = showingLayer || nativeReady;
   const canControl = controlling && ready;
-  const inputSender = useMemo(() => new RemotePointerSender(onInput), [onInput]);
+  const inputSender = useMemo(() =>
+    new RemotePointerSender(touchTarget ? phoneInputSink(onInput) : onInput), [onInput, touchTarget]);
   const keyboardSender = useMemo(() => new RemoteKeyboardSender(input => inputSender.send(input)), [inputSender]);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -138,12 +145,25 @@ export function RemoteScreenVideo({
     if (ime && editor) return bindPhoneEditor(editor, edit => inputSender.send(edit));
   }, [ime, inputSender, stream]);
   const rawMouseActive = useRef(false);
-  const pressedButtons = useRef(new Map<'left' | 'right' | 'middle', { x: number; y: number }>());
-  const lastPoint = useRef<{ x: number; y: number } | null>(null);
+  const pressedButtons = useRef(new Map<keyof typeof REMOTE_BUTTON_MASK, RemoteMousePosition>());
+  const releaseButtons = useCallback(() => {
+    inputSender.cancel();
+    pressedButtons.current.forEach((mapped, button) =>
+      inputSender.send({ type: 'button', button, down: false, ...mapped }),
+    );
+    pressedButtons.current.clear();
+  }, [inputSender]);
+  const releaseHeld = useCallback(() => {
+    releaseButtons();
+    keyboardSender.release();
+  }, [releaseButtons, keyboardSender]);
+  const game = canControl && !touchTarget && relativeMouse;
+  const { locked, ownsLock, unlock, canMove, hint } = useGameMouse(surfaceRef, game, releaseButtons, releaseHeld);
   const point = useCallback((event: { clientX: number; clientY: number }) => {
+    if (ownsLock()) return { relative: 1 as const, x: 0, y: 0 };
     const video = showingLayer ? layerRef.current : videoRef.current;
     if (!video) return null;
-    return normalizedVideoPoint(
+    const mapped = normalizedVideoPoint(
       event.clientX,
       event.clientY,
       video.getBoundingClientRect(),
@@ -151,10 +171,10 @@ export function RemoteScreenVideo({
       video.videoHeight,
       window.devicePixelRatio,
     );
-  }, [videoRef, showingLayer]);
-  const rememberPoint = useCallback((mapped: { x: number; y: number } | null) => {
+    return mapped && game ? { relative: 1 as const, x: 0, y: 0 } : mapped;
+  }, [videoRef, showingLayer, ownsLock, game]);
+  const rememberPoint = useCallback((mapped: RemoteMousePosition | null) => {
     if (!mapped) return null;
-    lastPoint.current = mapped;
     pressedButtons.current.forEach((_, button) => {
       pressedButtons.current.set(button, mapped);
     });
@@ -162,13 +182,13 @@ export function RemoteScreenVideo({
   }, []);
   useEffect(() => {
     const surface = surfaceRef.current;
-    if (!canControl || !surface || !window.isSecureContext || !('onpointerrawupdate' in window)) return;
+    if (!canControl || game || !surface || !window.isSecureContext || !('onpointerrawupdate' in window)) return;
     // Chromium aligns pointermove to rendering and discards intermediate mouse
     // samples before our throttle sees them. Use the latest actual raw sample;
     // the sender still caps traffic and preserves every button/key barrier.
     const onRawMouse = (raw: Event) => {
       const event = raw as PointerEvent;
-      if (event.pointerType !== 'mouse' || (touchTarget && !pressedButtons.current.has('left'))) return;
+      if (event.pointerType !== 'mouse' || ownsLock() || (touchTarget && !pressedButtons.current.has('left'))) return;
       const mapped = rememberPoint(point(event));
       if (mapped) inputSender.send({ type: 'pointer', ...mapped });
     };
@@ -179,32 +199,35 @@ export function RemoteScreenVideo({
       surface.removeEventListener('pointerrawupdate', onRawMouse);
       inputSender.cancel();
     };
-  }, [canControl, inputSender, point, rememberPoint, touchTarget]);
-  const releaseButtons = useCallback(() => {
-    inputSender.cancel();
-    pressedButtons.current.forEach((mapped, button) =>
-      inputSender.send({ type: 'button', button, down: false, ...mapped }),
-    );
-    pressedButtons.current.clear();
+  }, [canControl, inputSender, point, rememberPoint, touchTarget, ownsLock, game]);
+  const lift = useCallback((button: keyof typeof REMOTE_BUTTON_MASK, mapped: RemoteMousePosition | null) => {
+    const previous = pressedButtons.current.get(button);
+    if (!previous) return;
+    pressedButtons.current.delete(button);
+    inputSender.send({ type: 'button', button, down: false, ...(mapped ?? previous) });
   }, [inputSender]);
   const releaseFocus = useCallback(() => {
+    unlock();
     window.coveRemoteControl?.setKeyboardCapture?.(false);
-    releaseButtons();
-    keyboardSender.release();
-  }, [releaseButtons, keyboardSender]);
+    releaseHeld();
+  }, [unlock, releaseHeld]);
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!canControl || !surface) return;
     const bridge = window.coveRemoteControl;
     const target = ime ? editorRef.current : surface;
     const focused = () => !!target && document.hasFocus() && document.activeElement === target;
-    const syncFocus = () => { if (focused()) bridge?.setKeyboardCapture?.(!ime); };
+    const syncFocus = () => { if (focused()) bridge?.setKeyboardCapture?.(!ime, !touchTarget); };
     const onVisibility = () => { if (document.hidden) releaseFocus(); };
+    const releaseKey = (event: KeyboardEvent) => {
+      if (!ime && !event.isComposing)
+        keyboardSender.handle({ code: event.code, down: false, repeat: false });
+    };
     const onLocalExit = (event: KeyboardEvent) => {
       if ((event.code || event.key) === LOCAL_SCREEN_EXIT_KEY && focused()) target?.blur();
     };
     const unsubscribe = bridge?.onKeyboardInput?.(input => {
-      if (!ime && focused()) keyboardSender.handle(input);
+      if (!ime && (!input.down || focused())) keyboardSender.handle(input);
     });
     const shortcutUnsubscribe = bridge?.onSystemShortcut?.(shortcut => {
       if (!ime && focused()) keyboardSender.sendSystemShortcut(shortcut);
@@ -212,6 +235,7 @@ export function RemoteScreenVideo({
     window.addEventListener('focus', syncFocus);
     window.addEventListener('blur', releaseFocus);
     window.addEventListener('keydown', onLocalExit, true);
+    window.addEventListener('keyup', releaseKey, true);
     document.addEventListener('visibilitychange', onVisibility);
     syncFocus();
     return () => {
@@ -220,10 +244,20 @@ export function RemoteScreenVideo({
       window.removeEventListener('focus', syncFocus);
       window.removeEventListener('blur', releaseFocus);
       window.removeEventListener('keydown', onLocalExit, true);
+      window.removeEventListener('keyup', releaseKey, true);
       document.removeEventListener('visibilitychange', onVisibility);
       releaseFocus();
     };
-  }, [canControl, keyboardSender, releaseFocus, ime]);
+  }, [canControl, keyboardSender, releaseFocus, ime, touchTarget]);
+  useEffect(() => {
+    if (!canControl) return;
+    const up = (event: MouseEvent) => {
+      const button = remoteMouseButton(event.button);
+      if (button && pressedButtons.current.has(button)) lift(button, point(event));
+    };
+    window.addEventListener('mouseup', up, true);
+    return () => window.removeEventListener('mouseup', up, true);
+  }, [canControl, lift, point]);
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!canControl || !surface) return;
@@ -245,28 +279,34 @@ export function RemoteScreenVideo({
   return (
     <div
       ref={surfaceRef}
-      className={`remote-video-surface ${canControl ? 'controlling' : ''}`}
+      className={`remote-video-surface ${canControl ? 'controlling' : ''}${locked ? ' game-mouse-active' : ''}`}
       aria-busy={!ready}
       tabIndex={canControl && !ime ? 0 : -1}
       onPointerMove={(event) => {
         if (!canControl || (touchTarget && !pressedButtons.current.has('left'))) return;
+        if (event.pointerType === 'mouse') {
+          for (const button of pressedButtons.current.keys()) {
+            if (!(event.buttons & REMOTE_BUTTON_MASK[button])) lift(button, point(event));
+          }
+        }
+        if (game || ownsLock()) return;
         if (event.pointerType === 'mouse' && rawMouseActive.current) return;
         const p = rememberPoint(point(event));
         if (p) inputSender.send({ type: 'pointer', ...p });
       }}
+      onMouseMove={(event) => {
+        if (!game || !canMove() || (!ownsLock() && !point(event))) return;
+        const { movementX: x, movementY: y } = event.nativeEvent;
+        if (x || y) inputSender.send({ type: 'pointer', relative: 1, x, y });
+      }}
       onPointerDown={(event) => {
         if (!canControl) return;
-        const button =
-          event.button === 0
-            ? 'left'
-            : event.button === 1
-            ? 'middle'
-            : event.button === 2
-            ? 'right'
-            : null;
+        const button = remoteMouseButton(event.button);
         const p = rememberPoint(point(event));
         if (!button || !p) return;
-        event.preventDefault();
+        // Preserve mouse compatibility events: pointerdown/up describe only
+        // the first/last button, whereas mousedown/up cover the whole chord.
+        if (event.pointerType !== 'mouse') event.preventDefault();
         const editor = editorRef.current;
         if (ime && editor) {
           const rect = event.currentTarget.getBoundingClientRect();
@@ -274,27 +314,32 @@ export function RemoteScreenVideo({
           editor.style.top = Math.max(0, Math.min(event.clientY - rect.top + 8, rect.height - editor.offsetHeight)) + 'px';
           editor.focus({ preventScroll: true });
         } else event.currentTarget.focus();
-        event.currentTarget.setPointerCapture(event.pointerId);
+        if (!ownsLock() && event.currentTarget.hasPointerCapture(event.pointerId) === false) {
+          try { event.currentTarget.setPointerCapture(event.pointerId); }
+          catch { /* The pointer may already have been released. */ }
+        }
+        if (pressedButtons.current.has(button)) return;
+        pressedButtons.current.set(button, p);
+        inputSender.send({ type: 'button', button, down: true, ...p });
+      }}
+      onMouseDown={(event) => {
+        if (!canControl) return;
+        const button = remoteMouseButton(event.button);
+        if (!button) return;
+        const p = rememberPoint(point(event));
+        if (!p) return;
+        event.preventDefault();
+        if (pressedButtons.current.has(button)) return;
         pressedButtons.current.set(button, p);
         inputSender.send({ type: 'button', button, down: true, ...p });
       }}
       onPointerUp={(event) => {
         if (!canControl) return;
-        const button =
-          event.button === 0
-            ? 'left'
-            : event.button === 1
-            ? 'middle'
-            : event.button === 2
-            ? 'right'
-            : null;
+        const button = remoteMouseButton(event.button);
         const p = rememberPoint(point(event));
         if (!button) return;
-        const releasePoint = p ?? pressedButtons.current.get(button) ?? lastPoint.current;
-        if (!releasePoint) return;
         event.preventDefault();
-        pressedButtons.current.delete(button);
-        inputSender.send({ type: 'button', button, down: false, ...releasePoint });
+        lift(button, p);
       }}
       onPointerCancel={releaseButtons}
       onLostPointerCapture={releaseButtons}
@@ -308,7 +353,7 @@ export function RemoteScreenVideo({
         event.preventDefault();
         event.stopPropagation();
       }}
-      onFocus={() => { if (canControl) window.coveRemoteControl?.setKeyboardCapture?.(!ime); }}
+      onFocus={() => { if (canControl) window.coveRemoteControl?.setKeyboardCapture?.(!ime, !touchTarget); }}
       onBlur={releaseFocus}
       onContextMenu={(event) => canControl && event.preventDefault()}
     >
@@ -319,6 +364,7 @@ export function RemoteScreenVideo({
       {ime && <textarea ref={editorRef} className="phone-remote-editor"
         aria-label="向受控手机输入文字" autoComplete="off" autoCorrect="off"
         spellCheck={false} rows={1} wrap="off" />}
+      {hint && <div role="status" className="remote-mouse-notice">按 F11 释放鼠标</div>}
       {!ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
     </div>
   );

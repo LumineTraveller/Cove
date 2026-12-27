@@ -1,4 +1,4 @@
-import { nextTouchMask, sanitizeRemoteControlInput } from '@cove/client-core';
+import { needsDesktopInput, nextTouchMask, sanitizeRemoteControlInput } from '@cove/client-core';
 import {
   isRemoteKeyCode,
   isRemotePoint,
@@ -344,7 +344,7 @@ export class MobileRemoteControl {
       return true;
     }
     const input = sanitizeRemoteControlInput(data);
-    if (!input) return false;
+    if (!input || needsDesktopInput(input)) return false;
     if (repeat) {
       if (input.type !== 'key' || !input.down || !this.keys.has(input.code)) return false;
       this.flushMove(true);
@@ -353,7 +353,7 @@ export class MobileRemoteControl {
     return this.send(input);
   }
   send(input: RemoteControlInput): boolean {
-    if (input.type === 'text') return false;
+    if (input.type === 'text' || needsDesktopInput(input)) return false;
     if (
       !this.inputEnabled ||
       !this.canConnect() ||

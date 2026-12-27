@@ -29,6 +29,19 @@ function fixture(t: test.TestContext, delayActivation = false) {
   return { tx, rx, received, data, signals, ack };
 }
 
+test('relative coordinates survive datagram loss and state reports stay ordered on the reliable stream', t => {
+  const {tx,rx,data,received} = fixture(t);
+  const first={type:'pointer',relative:1,x:25,y:-10} as const;
+  const drag={type:'button',button:'left',relative:1,x:26,y:-12,down:true} as const;
+  const final={...first,x:78,y:-36};
+  const held={type:'held' as const,keys:['KeyW'],buttons:1};
+  for (const event of [first,drag,{...first,x:44},final,held]) assert.ok(tx.send(event));
+  assert.deepEqual(data.map(d=>d[1]),[true,false,true,true,false,false]);
+  // Lose both the first and last moves and deliver an old datagram late.
+  for (const i of [1,4,5,2]) rx.receive(...data[i]);
+  assert.deepEqual(received,[drag,final,held]);
+});
+
 test('a late pointer cannot undo a click and a future drag cannot overtake a button', t => {
   const { tx, rx, data, received } = fixture(t);
   [move(0.1), press(true), move(0.4), move(0.8), press(false)].forEach(i => tx.send(i));

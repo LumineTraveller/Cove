@@ -5,9 +5,15 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.PointF
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.util.ArrayDeque
 import kotlin.math.abs
+
+// Android rounds accessibility gesture coordinates to display pixels.
+internal fun sameTouchPixel(ax: Float, ay: Float, bx: Float, by: Float): Boolean =
+  Math.round(ax) == Math.round(bx) && Math.round(ay) == Math.round(by)
 
 /** Serialize strokes: dispatchGesture cancels any outstanding gesture. Only
  * motion may be coalesced; final releases keep their own coordinates. */
@@ -17,8 +23,12 @@ internal class RemoteGestures(
   private val allowed: () -> Boolean,
 ) {
   private enum class Kind { DOWN, MOVE, UP, SCROLL }
-  private data class Step(val kind: Kind, val point: PointF, val end: PointF? = null)
+  private data class Step(
+    val kind: Kind, val point: PointF, val end: PointF? = null,
+    val time: Long = SystemClock.uptimeMillis(),
+  )
   private val queue = ArrayDeque<Step>()
+  private val main = Handler(Looper.getMainLooper())
   private var finger = false
   private var running = false
   private var version = 0
@@ -45,6 +55,11 @@ internal class RemoteGestures(
       return
     }
     if (queue.peekLast()?.kind == Kind.MOVE) queue.removeLast()
+    // An empty continueStroke produces no MotionEvent. Android reports the
+    // continuation as cancelled and the queued UP would never reach the app.
+    // Compare after coalescing, including a DOWN waiting behind an older tap.
+    val from = queue.peekLast()?.point ?: last
+    if (from != null && sameTouchPixel(from.x, from.y, point.x, point.y)) return
     enqueue(Step(Kind.MOVE, point))
   }
 
@@ -98,6 +113,18 @@ internal class RemoteGestures(
       return
     }
     if (Build.VERSION.SDK_INT < 26) return
+    // A complete short tap may already be waiting behind a previous gesture.
+    // Let Android finish it in a single stroke, without waiting for another
+    // callback to lift the finger. An in-progress press starts immediately.
+    val up = queue.peekFirst()
+    if (step.kind == Kind.DOWN && up?.kind == Kind.UP &&
+        up.time - step.time in 0..120L && sameTouchPixel(point.x, point.y, up.point.x, up.point.y)) {
+      queue.removeFirst()
+      val duration = (up.time - step.time).coerceAtLeast(24)
+      if (dispatch(GestureDescription.StrokeDescription(path(point, point), 0, duration)))
+        marker(point, duration)
+      return
+    }
     val next = if (step.kind == Kind.DOWN) {
       GestureDescription.StrokeDescription(path(point, point), 0, 16, true)
     } else {
@@ -116,8 +143,11 @@ internal class RemoteGestures(
     val callback = object : AccessibilityService.GestureResultCallback() {
       override fun onCompleted(gesture: GestureDescription) {
         if (id != version) return
-        running = false
-        next()
+        // Never delay the continuation or lift of the current finger. Give
+        // the preceding UP a UI turn to finish before starting a new press.
+        if (stroke == null && Build.VERSION.SDK_INT >= 26) {
+          main.post { advance(id) }
+        } else advance(id)
       }
       override fun onCancelled(gesture: GestureDescription) {
         if (id == version) reset(false)
@@ -128,6 +158,12 @@ internal class RemoteGestures(
     }.getOrDefault(false)
     if (!ok) reset(false)
     return ok
+  }
+
+  private fun advance(id: Int) {
+    if (id != version) return
+    running = false
+    next()
   }
 
   fun reset(finish: Boolean = true) {

@@ -1,4 +1,4 @@
-import { sanitizeRemoteControlInput, type RemoteControlInput } from '@cove/client-core';
+import { needsDesktopInput, sanitizeRemoteControlInput, type RemoteControlInput } from '@cove/client-core';
 import type { Socket } from 'socket.io-client';
 
 export interface ReceiverScope {
@@ -164,7 +164,7 @@ export class MobileRemoteReceiver {
         event?.sessionId !== this.active.sessionId) return;
     const input = sanitizeRemoteControlInput(event.input);
     if (input?.type === 'text' && (!this.target.textInput || this.active.textInput !== 1)) return;
-    if (!input || input.type === 'touch' || (input.type === 'pointer' && !this.dragging)) return;
+    if (!input || needsDesktopInput(input) || input.type === 'touch' || (input.type === 'pointer' && !this.dragging)) return;
     if (input.type === 'button' && input.button === 'left') this.dragging = input.down;
     this.target.native.input(this.active.sessionId, input);
   };

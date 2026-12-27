@@ -1,8 +1,9 @@
 import {
-  isRemoteKeyCode, LOCAL_SCREEN_EXIT_KEY, REMOTE_SYSTEM_SHORTCUTS, type RemoteKeyboardEvent, type RemoteShortcutEvent,
+  isRemoteKeyCode, LOCAL_SCREEN_EXIT_KEY, REMOTE_SYSTEM_SHORTCUTS, WINDOWS_KEY_EDGES,
+  type RemoteKeyboardEvent, type RemoteShortcutEvent,
 } from '../../../electron/remote-control-keys';
 
-import type { RemoteControlInput } from '@cove/client-core';
+import type { RemoteControlInput, RemoteMousePosition } from '@cove/client-core';
 export type { RemoteControlInput } from '@cove/client-core';
 
 // 16ms capped native cursor updates near 60Hz even on 120/144Hz controllers.
@@ -13,19 +14,25 @@ export const REMOTE_POINTER_INTERVAL_MS = 8;
 export class RemoteKeyboardSender {
   private readonly held = new Set<string>();
   private altTabActive = false;
+  private altRelease?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly send: (input: Extract<RemoteControlInput, { type: 'key' }>) => void) {}
 
   handle({ code, down, repeat }: RemoteKeyboardEvent): boolean {
     if (code === LOCAL_SCREEN_EXIT_KEY) return false;
     if (!isRemoteKeyCode(code)) return true;
-    if (this.altTabActive && (code === 'AltLeft' || code === 'AltRight')) return true;
+    if (this.altTabActive && (code === 'AltLeft' || code === 'AltRight')) {
+      // Prefer the native chord completion, but never keep renewing Alt
+      // indefinitely after Electron has observed its release.
+      clearTimeout(this.altRelease);
+      if (!down) this.altRelease = setTimeout(() => this.sendSystemShortcut('AltTabReleased'), 80);
+      return true;
+    }
     if (down) {
-      // Ignore typematic messages for a key already held when the surface got focus.
-      if (!repeat || this.held.has(code)) {
-        this.held.add(code);
-        this.send({ type: 'key', code, down: true });
-      }
+      // Ignore duplicate starts and typematic events that outlived their press.
+      if (repeat !== this.held.has(code)) return true;
+      this.held.add(code);
+      this.send({ type: 'key', code, down: true });
     } else if (this.held.delete(code)) {
       this.send({ type: 'key', code, down: false });
     }
@@ -33,7 +40,13 @@ export class RemoteKeyboardSender {
   }
 
   sendSystemShortcut(shortcut: RemoteShortcutEvent) {
+    if (shortcut === 'WinLeftDown' || shortcut === 'WinLeftUp' ||
+        shortcut === 'WinRightDown' || shortcut === 'WinRightUp') {
+      this.handle({ ...WINDOWS_KEY_EDGES[shortcut], repeat: false });
+      return;
+    }
     if (shortcut === 'AltTabReleased') {
+      clearTimeout(this.altRelease);
       if (!this.altTabActive) return;
       this.altTabActive = false;
       for (const code of ['AltLeft', 'AltRight']) {
@@ -60,10 +73,26 @@ export class RemoteKeyboardSender {
   }
 
   release() {
+    clearTimeout(this.altRelease);
     this.altTabActive = false;
     for (const code of this.held) this.send({ type: 'key', code, down: false });
     this.held.clear();
   }
+}
+
+/** Apply after coalescing. A stationary mouse sample during a tap must not
+ * turn into a separate Android gesture continuation, even on older phones. */
+export function phoneInputSink(send: (input: RemoteControlInput) => void) {
+  let contact: RemoteMousePosition | undefined;
+  return (input: RemoteControlInput) => {
+    if (input.type === 'button' && input.button === 'left') {
+      contact = input.down ? input : undefined;
+    } else if (input.type === 'pointer') {
+      if (!contact || (input.x === contact.x && input.y === contact.y)) return;
+      contact = input;
+    }
+    send(input);
+  };
 }
 
 /** Leading/trailing pointer throttle; every non-pointer is an ordering barrier. */
@@ -83,13 +112,17 @@ export class RemotePointerSender {
       this.emit(input);
       return;
     }
+    if (this.pending && this.pending.relative !== input.relative) this.flush();
+    if (input.relative && this.pending) {
+      input = { ...input, x: input.x + this.pending.x, y: input.y + this.pending.y };
+    }
     this.pending = input;
     const remaining = REMOTE_POINTER_INTERVAL_MS - (this.now() - this.lastSent);
     if (remaining <= 0) this.flush();
     else if (this.timer === null) this.timer = setTimeout(() => this.flush(), remaining);
   }
 
-  private flush() {
+  flush() {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     const input = this.pending;

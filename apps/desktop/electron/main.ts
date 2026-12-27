@@ -198,6 +198,10 @@ const systemAudioCapture = new ApplicationAudioCaptureController(
 const remoteInputController = new RemoteInputController((reason) => {
   setRemoteStopShortcut(false);
   mainWindow?.webContents.send("cove:remote-control:emergency-stop", reason);
+}, (sessionId, relative) => {
+  const owner = mainWindow;
+  if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
+    owner.webContents.send('cove:remote-control:mouse-mode', sessionId, relative);
 });
 let remoteActivationGeneration = 0;
 const remoteStopShortcut = "Control+Alt+Shift+X";
@@ -338,12 +342,13 @@ function createWindow() {
   win.webContents.on("before-input-event", (event, input) => {
     if (win.isFocused() && remoteKeyboardWindows.has(win) && input.code !== LOCAL_SCREEN_EXIT_KEY) {
       event.preventDefault();
-      // Win-key chords are routed by the native filter. The local shell still
-      // receives its own modifier state and any system-reserved combinations.
+      // Win edges and shell shortcuts come from the focused native filter.
+      // Forward ordinary chord keys once, through Electron.
       if (process.platform === 'win32' &&
           (input.code === 'MetaLeft' || input.code === 'MetaRight' ||
-           (input.meta && input.type === 'keyDown'))) return;
+           (input.meta && input.type === 'keyDown' && !remoteShortcuts.forwardingWindows))) return;
       const remoteInput: RemoteKeyboardEvent = { code: input.code, down: input.type === "keyDown", repeat: input.isAutoRepeat };
+      remoteShortcuts.observe(remoteInput);
       win.webContents.send("cove:remote-control:keyboard-input", remoteInput);
       return;
     }
@@ -379,6 +384,11 @@ function createWindow() {
   // 否则点"加入语音"会静默无反应（getUserMedia 永远不 resolve）。
   session.defaultSession.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
+      if (permission === 'pointerLock') {
+        callback(webContents === win.webContents && details.isMainFrame && win.isFocused() &&
+          remoteKeyboardWindows.has(win));
+        return;
+      }
       // Fullscreen API 也会经过权限回调；只允许 Cove 主窗口的顶层页面。
       if (permission === "fullscreen") {
         callback(webContents === win.webContents && details.isMainFrame);
@@ -396,6 +406,9 @@ function createWindow() {
   // 同步检查（某些 Chromium 路径走这个而非上面的异步 handler）
   session.defaultSession.setPermissionCheckHandler(
     (webContents, permission, _origin, details) => {
+      if (permission === 'pointerLock')
+        return webContents === win.webContents && details.isMainFrame && win.isFocused() &&
+          remoteKeyboardWindows.has(win);
       if (permission === "fullscreen")
         return webContents === win.webContents && details.isMainFrame;
       return [
@@ -686,6 +699,10 @@ app.whenReady().then(async () => {
   const trustedRemoteFrame = (event: Electron.IpcMainInvokeEvent) =>
     !!mainWindow && !mainWindow.isDestroyed() && !event.sender.isDestroyed() && integritySender(event) &&
     (isDev || isCoveDocument(event.senderFrame?.url ?? '', path.join(__dirname, '../dist/index.html')));
+  // An ordered IPC round trip after the video gains focus.
+  // Chromium's permission request otherwise races the keyboard-capture IPC.
+  ipcMain.handle('cove:remote-control:game-mouse-ready', event =>
+    trustedRemoteFrame(event) && !!mainWindow && mainWindow.isFocused() && remoteKeyboardWindows.has(mainWindow));
   ipcMain.handle('cove:remote-control:windows-access', (event, ...args: unknown[]) =>
     trustedRemoteFrame(event) && !args.length ? remoteAdministration.access() : 'unsupported');
   ipcMain.handle('cove:remote-control:reopen-as-administrator', (event, ...args: unknown[]) => {
@@ -694,22 +711,26 @@ app.whenReady().then(async () => {
       return { ok: false, reason: '请在本机的 Cove 窗口中操作。' };
     return remoteAdministration.reopen(() => owner === mainWindow && trustedRemoteFrame(event));
   });
-  ipcMain.on("cove:remote-control:keyboard-capture", (event, active: unknown) => {
+  ipcMain.on("cove:remote-control:keyboard-capture", (event, active: unknown, desktop?: unknown) => {
     const win = mainWindow;
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
         typeof active !== "boolean") return;
     if (!active || !win.isFocused()) { releaseRemoteKeyboard(win); return; }
     remoteKeyboardWindows.add(win);
-    remoteShortcuts.start(win.getNativeWindowHandle(), shortcut => {
+    remoteShortcuts.start(win.getNativeWindowHandle(), desktop === true, shortcut => {
       if (win.isDestroyed() || !win.isFocused() || !remoteKeyboardWindows.has(win)) return;
       win.webContents.send("cove:remote-control:system-shortcut", shortcut);
+    }, code => {
+      if (win.isDestroyed() || !win.isFocused() || !remoteKeyboardWindows.has(win)) return;
+      win.webContents.send("cove:remote-control:keyboard-input", { code, down: false, repeat: false });
     });
   });
   ipcMain.handle(
     "cove:remote-control:set-active",
-    async (event, sessionId: unknown): Promise<RemoteControlActivation> => {
+    async (event, sessionId: unknown, desktopInput?: unknown): Promise<RemoteControlActivation> => {
       if (
         !trustedRemoteFrame(event) ||
+        (desktopInput !== undefined && desktopInput !== 1) ||
         (sessionId !== null && typeof sessionId !== "string")
       )
         return { ok: false, reason: "远程控制请求无效。" };
@@ -726,7 +747,7 @@ app.whenReady().then(async () => {
         console.error(`[remote-control] ${reason}`);
         return { ok: false, reason };
       }
-      const enabled = await remoteInputController.setActive(sessionId);
+      const enabled = await remoteInputController.setActive(sessionId, desktopInput);
       if (generation !== remoteActivationGeneration)
         return { ok: false, reason: "远程控制状态已被新的请求取代。" };
       if (!enabled) {

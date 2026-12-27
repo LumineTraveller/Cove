@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { RemoteInputQueue } from './remote-input-queue';
-import { isRemoteKeyCode } from './remote-control-keys';
+import { needsDesktopInput, sanitizeRemoteControlInput } from '@cove/client-core';
 import { HIGHER_INTEGRITY_NOTICE } from './remote-control-activation';
 import type { RemoteControlInput } from '@cove/client-core';
 
@@ -11,51 +11,31 @@ export type { RemoteControlActivation } from './remote-control-activation';
 
 export type { RemoteControlInput };
 
-const finiteUnit = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-
 export function isRemoteControlInput(value: unknown): value is RemoteControlInput {
-  if (!value || typeof value !== 'object') return false;
-  const input = value as Record<string, unknown>;
-  if (input.type === 'touch') {
-    const { contacts, phase } = input;
-    if (!Array.isArray(contacts) || contacts.length > 10 ||
-        typeof phase !== 'string' || !['start', 'move', 'end', 'cancel'].includes(phase) ||
-        (phase === 'cancel' && contacts.length !== 0) ||
-        (!contacts.length && (phase === 'start' || phase === 'move'))) return false;
-    let seen = 0;
-    for (const point of contacts) {
-      if (!point || !Number.isInteger(point.id) || point.id < 0 || point.id > 31 ||
-          (seen & (1 << point.id)) || !finiteUnit(point.x) || !finiteUnit(point.y)) return false;
-      seen |= 1 << point.id;
-    }
-    return true;
-  }
-  if (input.type === 'pointer') return finiteUnit(input.x) && finiteUnit(input.y);
-  if (input.type === 'button') return (input.button === 'left' || input.button === 'right' || input.button === 'middle')
-    && typeof input.down === 'boolean' && finiteUnit(input.x) && finiteUnit(input.y);
-  if (input.type === 'wheel') return typeof input.deltaX === 'number' && Number.isFinite(input.deltaX) && Math.abs(input.deltaX) <= 1200
-    && typeof input.deltaY === 'number' && Number.isFinite(input.deltaY) && Math.abs(input.deltaY) <= 1200
-    && finiteUnit(input.x) && finiteUnit(input.y);
-  return input.type === 'key' && isRemoteKeyCode(input.code) && typeof input.down === 'boolean';
+  const clean = sanitizeRemoteControlInput(value);
+  return !!clean && clean.type !== 'text';
 }
 
 export class RemoteInputController {
   private helper: ChildProcessWithoutNullStreams | null = null;
   private sessionId: string | null = null;
   private queue: RemoteInputQueue | null = null;
+  private desktopInput = false;
   private readiness: Promise<boolean> | null = null;
   private resolveReadiness: ((ready: boolean) => void) | null = null;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped: Promise<void> = Promise.resolve();
 
-  constructor(private readonly onFailure: (reason: string) => void = () => {}) {}
+  constructor(
+    private readonly onFailure: (reason: string) => void = () => {},
+    private readonly onMouseMode: (sessionId: string, relative: boolean) => void = () => {},
+  ) {}
 
   get supported(): boolean { return process.platform === 'win32'; }
   get active(): boolean { return this.helper !== null; }
   waitForStop(): Promise<void> { return this.stopped; }
 
-  setActive(sessionId: string | null): Promise<boolean> {
+  setActive(sessionId: string | null, desktopInput?: 1): Promise<boolean> {
     if (!this.supported) return Promise.resolve(false);
     if (!sessionId) { this.stop(); return Promise.resolve(true); }
     if (!/^[a-zA-Z0-9-]{8,80}$/.test(sessionId)) return Promise.resolve(false);
@@ -67,7 +47,9 @@ export class RemoteInputController {
       : path.join(app.getAppPath(), 'build', 'remote-input-helper.exe');
     if (!fs.existsSync(executable)) return Promise.resolve(false);
     try {
-      const helper = spawn(executable, [String(process.pid)], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      this.desktopInput = desktopInput === 1;
+      const args = this.desktopInput ? [String(process.pid), '--sync-held'] : [String(process.pid)];
+      const helper = spawn(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       this.helper = helper;
       this.sessionId = sessionId;
       const readiness = new Promise<boolean>(resolve => { this.resolveReadiness = resolve; });
@@ -91,6 +73,7 @@ export class RemoteInputController {
           try {
             const message = JSON.parse(line) as {
               ready?: boolean; seq?: number; error?: boolean; reason?: string; desktopPaused?: boolean;
+              relativeMouse?: boolean;
             };
             if (message.error) {
               this.fail(helper, message.reason === 'higher_integrity_window'
@@ -99,6 +82,8 @@ export class RemoteInputController {
               return;
             }
             if (typeof message.desktopPaused === 'boolean') this.queue?.setDesktopPaused(message.desktopPaused);
+            if (this.desktopInput && typeof message.relativeMouse === 'boolean')
+              this.onMouseMode(sessionId, message.relativeMouse);
             if (message.ready && this.resolveReadiness) {
               // The old helper's ReleaseAll must finish before a new helper
               // injects a press, otherwise that old release can undo the press.
@@ -126,19 +111,16 @@ export class RemoteInputController {
   }
 
   send(sessionId: string, input: RemoteControlInput): boolean {
-    if (!this.supported || sessionId !== this.sessionId || !isRemoteControlInput(input)) return false;
-    if (input.type === 'touch') {
-      return this.queue?.enqueue({
-        type: 'touch', phase: input.phase,
-        contacts: input.contacts.map(({ id, x, y }) => ({ id, x, y })),
-      }) ?? false;
-    }
-    // true means accepted by the bounded local queue, not Windows injection success.
-    return this.queue?.enqueue(input) ?? false;
+    if (!this.supported || sessionId !== this.sessionId) return false;
+    const clean = sanitizeRemoteControlInput(input);
+    if (!clean || clean.type === 'text' || (!this.desktopInput && needsDesktopInput(clean))) return false;
+    // Never pass extra renderer fields (including pipe control fields) to the helper.
+    return this.queue?.enqueue(clean) ?? false;
   }
 
   stop() {
     this.sessionId = null;
+    this.desktopInput = false;
     this.resolveReadiness?.(false);
     this.resolveReadiness = null;
     this.readiness = null;

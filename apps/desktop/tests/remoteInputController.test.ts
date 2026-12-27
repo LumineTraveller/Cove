@@ -6,7 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { RemoteInputQueue } from '../electron/remote-input-queue';
-import { isRemoteKeyCode } from '../electron/remote-control-keys';
+import * as remoteInput from '@cove/client-core';
 import { HIGHER_INTEGRITY_NOTICE } from '../electron/remote-control-activation';
 import type { RemoteInputController } from '../electron/remote-control';
 
@@ -39,7 +39,7 @@ function harness(t: TestContext) {
     children.push(proc);
     return proc;
   }
-  const module = { exports: {} as { RemoteInputController: new (onFailure: (reason: string) => void) => RemoteInputController } };
+  const module = { exports: {} as { RemoteInputController: typeof RemoteInputController } };
   vm.runInNewContext(compiled, {
     exports: module.exports,
     require: (name: string) => {
@@ -48,20 +48,57 @@ function harness(t: TestContext) {
       if (name === 'fs') return { existsSync: () => true };
       if (name === 'path') return path;
       if (name === './remote-input-queue') return { RemoteInputQueue };
-      if (name === './remote-control-keys') return { isRemoteKeyCode };
+      if (name === '@cove/client-core') return remoteInput;
       if (name === './remote-control-activation') return { HIGHER_INTEGRITY_NOTICE };
       throw new Error(`Unexpected dependency: ${name}`);
     },
     process: { platform: 'win32', pid: 123 }, Buffer,
     setTimeout, clearTimeout,
   });
-  const controller = new module.exports.RemoteInputController(reason => failures.push(reason));
+  const modes: [string, boolean][] = [];
+  const controller = new module.exports.RemoteInputController(reason => failures.push(reason),
+    (id, relative) => modes.push([id, relative]));
   t.after(() => { controller.stop(); children.forEach(proc => proc.close()); });
-  return { controller, children, failures };
+  return { controller, children, failures, modes };
 }
 
 const key = { type: 'key' as const, code: 'KeyA', down: true };
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+
+test('only the current desktop helper can change the mouse mode', async t => {
+  const { children, controller, modes } = harness(t);
+  const mode = (index: number, value: unknown) =>
+    children[index].stdout.emit('data', Buffer.from(JSON.stringify({ relativeMouse: value }) + '\n'));
+  const first = controller.setActive('session-one');
+  children[0].ready(); await first;
+  mode(0, true);
+  controller.stop(); children[0].close();
+  const second = controller.setActive('session-two', 1);
+  children[1].ready(); await second;
+  mode(0, true); mode(1, 'true'); mode(1, true); mode(1, false);
+  controller.stop(); mode(1, true);
+  assert.deepEqual(modes, [['session-two', true], ['session-two', false]]);
+});
+
+test('desktop input requires negotiation and only normalized fields reach the Windows pipe', async t => {
+  const h = harness(t);
+  const move = {type:'pointer',relative:1,x:-46,y:15} as const;
+  const first = h.controller.setActive('session-one');
+  h.children[0].ready(); await first;
+  assert.equal(h.controller.send('session-one',move),false);
+  h.controller.stop();
+  h.children[0].close();
+  const next = h.controller.setActive('session-two',1);
+  const proc = h.children[1];
+  proc.ready(); await next;
+  assert.equal(h.controller.send('session-two',{...move,x:NaN}),false);
+  assert.equal(h.controller.send('session-two',{...move,x:4.5}),false);
+  assert.equal(h.controller.send('session-two',{...move,seq:999,button:'right'} as any),true);
+  proc.ack(1);
+  assert.equal(h.controller.send('session-two',{type:'held',keys:['KeyA','KeyA'],buttons:0}),false);
+  assert.equal(h.controller.send('session-two',{type:'held',keys:['KeyA'],buttons:1}),true);
+  assert.deepEqual(proc.writes,[{...move,seq:1},{type:'held',keys:['KeyA'],buttons:1,seq:2}]);
+});
 
 test('a protected desktop pauses the session and discards old inputs before resuming on the same helper', async t => {
   const h = harness(t);

@@ -68,14 +68,17 @@ export function registerVoiceOutput(
         if (owner.isDestroyed() || owner.isAudioMuted()) return close();
         const frame = data?.pcm;
         const at = data?.at;
-        if (!(frame instanceof Float32Array) || frame.length !== 480 ||
+        if (!(frame instanceof Float32Array) || (frame.length !== 480 && frame.length !== 960) ||
             typeof at !== 'number' || !Number.isFinite(at)) return drop(entry);
         const transit = performance.timeOrigin + performance.now() - at;
         if (Math.abs(transit) > 500) return drop(entry);
         entry.offset = Math.min(entry.offset, transit);
         const age = transit - entry.offset;
         if (age > 25) return;
-        write(header(4, slot, age, Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)));
+        // A 20 ms Opus frame is one arrival. Do not split it into a pair
+        // of apparently back-to-back 10 ms packets for the jitter estimator.
+        write(header(frame.length === 480 ? 4 : 5, slot, age,
+          Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)));
       });
       port.start();
     }

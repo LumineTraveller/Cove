@@ -9,16 +9,23 @@ internal enum ShortcutModifiers { None = 0, Alt = 1, Shift = 2, Control = 4, Win
 
 internal enum SystemShortcut {
     None, AltTab, AltShiftTab, AltTabReleased, AltEscape, AltF4,
-    WinDesktop, WinExplorer, WinTaskView, WinMinimize, TaskManager
+    WinDesktop, WinExplorer, WinTaskView, WinMinimize, TaskManager,
+    WinLeftDown, WinLeftUp, WinRightDown, WinRightUp
 }
 
-/// Only the action keys of the listed shortcuts are removed from Windows' input stream.
-/// The modifier keys and Windows' secure attention sequences remain with the OS.
+/// Only the listed shortcuts and the desktop viewer's own Win presses are
+/// captured. An already-held Win key still belongs to the local shell.
 internal sealed class RemoteShortcutFilter {
     private readonly Dictionary<uint, SystemShortcut> held = new Dictionary<uint, SystemShortcut>();
     private static readonly uint[] ModifierKeys = { 0xA4, 0xA5, 0xA0, 0xA1, 0xA2, 0xA3, 0x5B, 0x5C };
     private int heldModifiers;
     private bool altTabActive;
+    private readonly bool forwardWindows;
+    private int capturedWindows;
+
+    public RemoteShortcutFilter(bool forwardWindows = false) {
+        this.forwardWindows = forwardWindows;
+    }
 
     private static bool IsActionKey(uint key) {
         return key == 0x09 || key == 0x1B || key == 0x73 || key == 0x44 || key == 0x45 || key == 0x4D;
@@ -63,8 +70,25 @@ internal sealed class RemoteShortcutFilter {
         int modifierIndex = Array.IndexOf(ModifierKeys, key);
         if (modifierIndex >= 0) {
             int bit = 1 << modifierIndex;
+            bool wasHeld = (heldModifiers & bit) != 0;
             if (up) heldModifiers &= ~bit;
             else heldModifiers |= bit;
+            if (forwardWindows && modifierIndex >= 6) {
+                bool left = modifierIndex == 6;
+                bool owned = (capturedWindows & bit) != 0;
+                if (up) {
+                    capturedWindows &= ~bit;
+                    if (!owned || !foreground) return false;
+                    send(left ? SystemShortcut.WinLeftUp : SystemShortcut.WinRightUp);
+                    return true;
+                }
+                if (!foreground) return false;
+                if (owned) return true;
+                if (wasHeld || !send(left ? SystemShortcut.WinLeftDown : SystemShortcut.WinRightDown))
+                    return false;
+                capturedWindows |= bit;
+                return true;
+            }
             if (altTabActive && up && modifierIndex < 2 && (heldModifiers & 0x03) == 0) {
                 altTabActive = false;
                 if (foreground) send(SystemShortcut.AltTabReleased);
@@ -78,6 +102,8 @@ internal sealed class RemoteShortcutFilter {
         }
         if (!foreground) return false;
         var modifiers = Modifiers();
+        if (forwardWindows && (modifiers & ShortcutModifiers.Win) != 0 && capturedWindows == 0)
+            return false;
         var shortcut = Match(key, modifiers);
         SystemShortcut initial;
         if (held.TryGetValue(key, out initial)) {
@@ -88,7 +114,7 @@ internal sealed class RemoteShortcutFilter {
         if (shortcut == SystemShortcut.None || !send(shortcut)) return false;
         held.Add(key, shortcut);
         if (shortcut == SystemShortcut.AltTab || shortcut == SystemShortcut.AltShiftTab) altTabActive = true;
-        markWindows = modifiers == ShortcutModifiers.Win;
+        markWindows = !forwardWindows && modifiers == ShortcutModifiers.Win;
         return true;
     }
 }
@@ -184,20 +210,22 @@ internal static class RemoteShortcutHelper {
     public static int Main(string[] args) {
         uint owner, actualOwner;
         long handle;
-        if (args.Length != 2 || !UInt32.TryParse(args[0], out owner) ||
+        bool desktop = args.Length == 3 && args[2] == "--desktop";
+        if ((!desktop && args.Length != 2) || !UInt32.TryParse(args[0], out owner) ||
             !Int64.TryParse(args[1], out handle) || handle <= 0) return 2;
         var window = new IntPtr(handle);
         if (GetWindowThreadProcessId(window, out actualOwner) == 0 || owner != actualOwner) return 2;
 
-        var filter = new RemoteShortcutFilter();
+        var filter = new RemoteShortcutFilter(desktop);
         var delivery = new BlockingCollection<SystemShortcut>(32);
         Message pending;
         PeekMessage(out pending, IntPtr.Zero, 0, 0, 0);
         uint thread = GetCurrentThreadId();
         Func<SystemShortcut, bool> send = shortcut => {
             if (delivery.TryAdd(shortcut)) return true;
-            // Retiring the helper also releases its Alt state in the client.
-            if (shortcut == SystemShortcut.AltTabReleased)
+            // The client releases outstanding modifiers if the helper exits.
+            if (shortcut == SystemShortcut.AltTabReleased ||
+                shortcut == SystemShortcut.WinLeftUp || shortcut == SystemShortcut.WinRightUp)
                 PostThreadMessage(thread, WM_QUIT, UIntPtr.Zero, IntPtr.Zero);
             return false;
         };
@@ -227,7 +255,25 @@ internal static class RemoteShortcutHelper {
         try {
             Console.WriteLine("ready");
             var reader = new Thread(() => {
-                try { Console.Read(); }
+                try {
+                    // Only the owning Electron window can ask about its own
+                    // held keys. Return a bit mask, never key codes or text.
+                    string query;
+                    while ((query = Console.ReadLine()) != null) {
+                        if (query.Length > 96) return;
+                        var keys = query.Split(' ');
+                        if (keys.Length > 24) return;
+                        int mask = 0;
+                        for (int i = 0; i < keys.Length; ++i) {
+                            if (GetForegroundWindow() != window) { mask = -1; break; }
+                            int vk;
+                            if (!Int32.TryParse(keys[i], out vk) ||
+                                !((vk >= 8 && vk <= 165) || (vk >= 186 && vk <= 192) || (vk >= 219 && vk <= 222))) return;
+                            if ((GetAsyncKeyState(vk) & 0x8000) != 0) mask |= 1 << i;
+                        }
+                        Console.WriteLine("held " + mask);
+                    }
+                } catch (System.IO.IOException) { }
                 finally { PostThreadMessage(thread, WM_QUIT, UIntPtr.Zero, IntPtr.Zero); }
             }) { IsBackground = true };
             var writer = new Thread(() => {

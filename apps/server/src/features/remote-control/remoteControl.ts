@@ -1,11 +1,12 @@
 import { randomUUID } from 'crypto';
-import { nextTouchMask, type RemoteControlInput } from '@cove/client-core';
+import { needsDesktopInput, nextTouchMask, REMOTE_BUTTON_MASK, type RemoteControlInput } from '@cove/client-core';
 export { sanitizeRemoteControlInput, type RemoteControlInput } from '@cove/client-core';
 
 export const REMOTE_CONTROL_REQUEST_TTL_MS = 30_000;
 const MAX_INPUTS_PER_SECOND = 240;
 
 export interface RemoteControlRequest {
+  desktopInput?: 1;
   requestId: string;
   roomId: string;
   controllerSocketId: string;
@@ -14,6 +15,7 @@ export interface RemoteControlRequest {
 }
 
 export interface RemoteControlSession {
+  desktopInput?: 1;
   nativeTouch?: 1;
   textInput?: 1;
   sessionId: string;
@@ -143,6 +145,7 @@ export class RemoteControlRegistry {
   ): RemoteControlSession | null {
     const session = this.sessions.get(sessionId);
     if (!session || session.controllerSocketId !== controllerSocketId) return null;
+    if (input && needsDesktopInput(input) && session.desktopInput !== 1) return null;
     if (input?.type === 'text' && session.textInput !== 1) return null;
     let nextContacts: number | null = null;
     if (input?.type === 'touch') {
@@ -166,6 +169,8 @@ export class RemoteControlRegistry {
       // key/button-up reliable without letting arbitrary release spam bypass limits.
       return this.pressedInputs.get(sessionId)?.delete(edge) ? session : null;
     }
+    if (edge && input?.type === 'key' && input.repeatPress && !this.pressedInputs.get(sessionId)?.has(edge))
+      return null;
     const window = this.inputWindows.get(sessionId);
     if (!window || now - window.startedAt >= 1000) {
       this.inputWindows.set(sessionId, { startedAt: now, count: 1 });
@@ -174,6 +179,17 @@ export class RemoteControlRegistry {
       window.count += 1;
     }
     if (nextContacts !== null) this.touches.set(session, nextContacts);
+    if (input?.type === 'held') {
+      // Snapshots can drop stale ownership, never authorize another press.
+      const pressed = this.pressedInputs.get(sessionId);
+      if (pressed) {
+        for (const id of pressed) {
+          const held = id.startsWith('key:') ? input.keys.includes(id.slice(4))
+            : input.buttons & REMOTE_BUTTON_MASK[id.slice(7) as keyof typeof REMOTE_BUTTON_MASK];
+          if (!held) pressed.delete(id);
+        }
+      }
+    }
     if (edge) {
       let pressed = this.pressedInputs.get(sessionId);
       if (!pressed) this.pressedInputs.set(sessionId, (pressed = new Set()));

@@ -111,7 +111,7 @@ test('one capture block is published immediately with its timestamp, no look-ahe
   assert.ok(sent[1].data.every(s => Math.abs(s - .88) < 1e-6));
 });
 
-test('the voice worklet plays one source, discards old bursts, and restores WebRTC on failure', () => {
+function voicePlayer() {
   let processor: any;
   runInNewContext(script('voice/voicePlayout.js'), {
     AudioWorkletProcessor: class { port = {}; },
@@ -119,19 +119,133 @@ test('the voice worklet plays one source, discards old bursts, and restores WebR
     Float32Array,
   });
   const port: any = {};
-  processor.port.onmessage({data: {port}});
-  function play() {
-    const result = new Float32Array(128);
-    processor.process([[new Float32Array(128).fill(-.25)]], [[result]]);
-    return result;
+  processor.port.onmessage({ data: { port } });
+  return {
+    push(data: Float32Array | 'reset' | 'native') { port.onmessage({ data }); },
+    play(count = 128) {
+      const result = new Float32Array(count);
+      processor.process([[new Float32Array(count).fill(-.25)]], [[result]]);
+      return result;
+    },
+    processor,
+  };
+}
+
+test('one audible microphone, immediate first block, no stale speech after reset or WebRTC handoff', () => {
+  const { play, push } = voicePlayer();
+  assert.ok(play().every(s => s === -.25));
+  for (const level of [.125, .25, .75]) push(new Float32Array(480).fill(level));
+  for (const level of [.125, .25, .75]) assert.equal(play(480)[479], level);
+  push('reset');
+  assert.ok(play().every(s => s === -.25));
+  push(new Float32Array(960));
+  assert.ok(play()[127] === 0);
+  push('native');
+  push(new Float32Array(480).fill(1));
+  assert.ok(play().every(s => s === -.25));
+});
+
+test('20 ms pairs keep both frames and a stalled callback cannot accumulate seconds of speech', () => {
+  const { play, push, processor } = voicePlayer();
+  push(new Float32Array(960).fill(.25));
+  push(new Float32Array(960).fill(.5));
+  assert.equal(play(960)[959], .25);
+  assert.equal(play(960)[959], .5);
+  for (let i = 0; i < 200; ++i) push(new Float32Array(960).fill(i >= 198 ? .125 : .75));
+  assert.ok(processor.write - processor.read <= 3 * 960);
+  for (let i = 0; i < 3; ++i) play(960);
+  assert.ok(play().every(s => s < .2), 'no old queued speech survives the cap');
+});
+
+test('a shortage is concealed once, decays to silence and cannot feed its own history', () => {
+  for (const count of [480, 960]) {
+    const { play, push } = voicePlayer();
+    const voice = Float32Array.from({length: count}, (_, i) => .5 * Math.sin(i * Math.PI / 80));
+    push(voice);
+    play(count);
+    const bridge = play(480);
+    assert.ok(bridge.some(s => Math.abs(s) > .2));
+    assert.ok(bridge.every(s => Number.isFinite(s) && Math.abs(s) <= .501));
+    play(960);
+    assert.ok(play().every(s => s === 0));
+    push(new Float32Array(count));
+    play(count);
+    assert.ok(play().every(s => s === 0), 'do not repeat a previous talk spurt');
+    for (let i = 0; i < 42; ++i) play();
+    assert.ok(play().every(s => s === -.25));
   }
-  assert.ok(play().every(s => s === -.25));
-  for (const level of [.1, .3, .75]) port.onmessage({data:new Float32Array(480).fill(level)});
-  assert.equal(play()[127], .75);
-  for (let i=0; i<5; ++i) play();
-  assert.ok(play().every(s => s === 0), 'missing microphone packets must not echo buffered speech');
-  port.onmessage({data:'native'});
-  assert.ok(play().every(s => s === -.25));
+});
+
+test('jitter reserve decays on a steady stream and waveform joins stay bounded across packet sizes', () => {
+  const { play, push, processor } = voicePlayer();
+  let written = 0, peak = 0, peakStep = 0, last = 0;
+  const feed = (n: number) => {
+    push(Float32Array.from({length:n}, () => .4 * Math.sin(written++ * Math.PI / 96)));
+  };
+  for (let i = 0; i < 1200; i++) {
+    const size = i < 300 ? 480 : 960;
+    if (i === 50) { /* packet comes together with the following one */ }
+    else if (i === 51) { feed(480); feed(480); }
+    else if (size === 480 || i % 2 === 0) feed(size);
+    const block = play(480);
+    for (const s of block) {
+      assert.ok(Number.isFinite(s) && Math.abs(s) <= .401);
+      peakStep = Math.max(peakStep, Math.abs(last - s));
+      last = s;
+    }
+    peak = Math.max(peak, processor.reserve);
+  }
+  assert.ok(peak > 0 && peak <= 768);
+  assert.equal(processor.reserve, 0);
+  assert.ok(processor.write - processor.read <= 192, 'clean connection returns to a short queue');
+  assert.ok(peakStep < .06, 'do not splice two unaligned waveform segments');
+});
+
+test('the voice decoder keeps mixed 10/20 ms Opus on one device, fragmentation and stalls stay bounded', () => {
+  let transform: any;
+  let decoder: any;
+  let resets = 0, closed = 0;
+  const control: string[] = [], sizes: number[] = [], original: number[] = [];
+  const worker: any = { postMessage: (v: string) => control.push(v) };
+  runInNewContext(script('voice/voiceDecoder.js'), {
+    self: worker, Float32Array, performance,
+    AudioDecoder: class {
+      decodeQueueSize = 0;
+      constructor(readonly hooks: any) { decoder = this; }
+      configure() {}
+      reset() { resets++; this.decodeQueueSize = 0; }
+      decode() {}
+    },
+    EncodedAudioChunk: class {},
+    TransformStream: class { constructor(api: any) { transform = api.transform; } },
+  });
+  worker.onrtctransform({transformer:{
+    readable: { pipeThrough() { return {async pipeTo() {}}; } }, writable: {},
+  }});
+  worker.onmessage({data:{port:{postMessage() {},close() {}}}});
+  const emit = (numberOfFrames: number) => decoder.hooks.output({
+    numberOfFrames, sampleRate:48000, copyTo() {}, close() { closed++; },
+  });
+  for (let i=0;i<6;i++) emit(960);
+  assert.deepEqual(control, ['device-ready']);
+  worker.onmessage({data:{device:{postMessage(v:any) { sizes.push(v.pcm.length); },close() {}}}});
+  emit(960); emit(480);
+  assert.deepEqual(sizes,[960,480]);
+  const send = (timestamp: number) => transform({timestamp, data:new ArrayBuffer(2)}, {
+    enqueue(v: any) { original.push(v.timestamp); },
+  });
+  decoder.decodeQueueSize = 4;
+  send(0xffffff00); send(224);
+  assert.equal(resets,0);
+  emit(960);
+  send(704);
+  assert.equal(resets,1);
+  assert.deepEqual(control,['device-ready'], 'a burst does not reopen a healthy sink');
+  send(98000);
+  assert.equal(resets,2);
+  assert.deepEqual(control,['device-ready','device-stop']);
+  assert.deepEqual(original,[0xffffff00,224,704,98000]);
+  assert.equal(closed,9);
 });
 
 test('Opus replacement requires the same live capture timestamp and a non-silent packet', async () => {

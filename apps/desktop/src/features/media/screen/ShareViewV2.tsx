@@ -37,6 +37,7 @@ export function ShareViewV2({
   remoteControl: {
     inputTransport?: 'QUIC' | 'Socket.IO';
     phone?: boolean;
+    relativeMouse?: boolean;
     textInput?: boolean;
     state: 'available' | 'pending' | 'active' | 'unsupported';
     sharerActive?: boolean;
@@ -117,6 +118,7 @@ export function ShareViewV2({
               diagnosticsEnabled={rtc.statsEnabled}
               controlling={remoteControl.state === 'active' && !annotations.localActive && !floating}
               touchTarget={remoteControl.phone}
+              relativeMouse={remoteControl.relativeMouse}
               textInput={remoteControl.textInput}
               onInput={onInput}
               onSize={onRemoteVideoSize}

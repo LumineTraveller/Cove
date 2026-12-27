@@ -1,7 +1,124 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizedVideoPoint, remoteMouseButton, RemoteKeyboardSender, RemotePointerSender, type RemoteControlInput } from '../src/features/remote-control/remoteControl';
+import { normalizedVideoPoint, phoneInputSink, remoteMouseButton, RemoteKeyboardSender, RemotePointerSender, type RemoteControlInput } from '../src/features/remote-control/remoteControl';
 import { sanitizeRemoteControlInput } from '../../server/src/features/remote-control/remoteControl';
+import { RemoteKeyReleaseCheck } from '../electron/remote-control-keys';
+import { DesktopInputSender, HELD_SYNC_INTERVAL_MS } from '../src/features/remote-control/desktopInput';
+
+test('phone taps omit stationary raw updates and preserve both edges on repeated clicks', () => {
+  const wire: RemoteControlInput[] = [];
+  const sender = new RemotePointerSender(phoneInputSink(input => wire.push(input)), () => 0);
+  const at = { x: .37126717555898153, y: .473455339277307 };
+  const press = { type: 'button', button: 'left', down: true, ...at } as const;
+  const lift = { ...press, down: false };
+  const idle = { type: 'pointer', ...at } as const;
+  for (let i = 0; i < 2; ++i) {
+    sender.send(press);
+    sender.send(idle);
+    sender.send(idle);
+    sender.send(lift);
+    sender.send(idle);
+  }
+  sender.flush();
+  assert.deepEqual(wire, [press, lift, press, lift]);
+});
+
+test('phone drag coalescing compares with the last transmitted point and never discards release', () => {
+  const wire: RemoteControlInput[] = [];
+  const sender = new RemotePointerSender(phoneInputSink(input => wire.push(input)), () => 0);
+  const down = { type: 'button', button: 'left', down: true, x: .3, y: .4 } as const;
+  const move = { type: 'pointer', x: .31, y: .4 } as const;
+  const lift = { ...down, down: false, x: .31 };
+  sender.send(down);
+  sender.send(move);
+  sender.send({ ...move, x: .32 });
+  sender.send(move);
+  sender.send(lift);
+  const back = { ...down, button: 'right' as const };
+  sender.send(back);
+  sender.send({ ...back, down: false });
+  assert.deepEqual(wire, [down, move, lift, back, { ...back, down: false }]);
+});
+
+test('only a confirmed held key can be lifted by the foreground check, stale checks cannot lift a re-press', () => {
+  const check = new RemoteKeyReleaseCheck();
+  const sender = new RemoteKeyboardSender(edge => edges.push(edge));
+  const edges: RemoteControlInput[] = [];
+  const send = (code: string, down: boolean, repeat = false) => {
+    check.observe({ code, down, repeat });
+    sender.handle({ code, down, repeat });
+  };
+  const ack = (mask: number) => check.complete(mask, code => send(code, false));
+  check.observe({ code: 'F11', down: true, repeat: false });
+  assert.equal(check.request(), undefined);
+  send('KeyW', true);
+  send('KeyW', true);
+  send('ShiftLeft', true);
+  assert.equal(check.request(), '87 160');
+  ack(3);
+  check.request(); ack(2);
+  check.request(); ack(3);
+  check.request(); ack(2);
+  check.request();
+  send('KeyW', false);
+  send('KeyW', true);
+  ack(2);
+  check.request(); ack(-1);
+  assert.equal(edges.length, 4);
+  check.request(); ack(3);
+  check.request(); ack(1);
+  check.request(); ack(1);
+  send('KeyW', true, true);
+  send('KeyW', false);
+  assert.equal(edges.length, 5);
+  assert.deepEqual(edges.at(-1), { type: 'key', code: 'KeyW', down: false });
+  check.clear();
+  assert.equal(check.request(), undefined);
+  for (const code of ['NumpadEnter', 'NumpadAdd', 'Slash', 'Quote'])
+    check.observe({ code, down: true, repeat: false });
+  assert.equal(check.request(), '13 107 191 222');
+});
+
+test('relative movement adds every sample while throttle, wheel and button barriers preserve distance', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent: RemoteControlInput[] = [];
+  const wire = new DesktopInputSender(input => sent.push(input));
+  const mouse = new RemotePointerSender(i => wire.send(i), () => 0);
+  for (let i=0; i<40; ++i) mouse.send({ type: 'pointer', relative: 1, x: -5, y: 3 });
+  mouse.send({ type: 'button', relative: 1, x: 0, y: 0, button: 'left', down: true });
+  for (let i=0; i<10; ++i) mouse.send({ type: 'pointer', relative: 1, x: 10, y: -5 });
+  mouse.send({ type: 'wheel', relative: 1, x: 0, y: 0, deltaX: 0, deltaY: 120 });
+  mouse.send({ type: 'button', relative: 1, x: 0, y: 0, button: 'left', down: false });
+  assert.deepEqual(sent.map(e => 'x' in e && [e.type, e.x, e.y]), [
+    ['pointer', -5, 3], ['pointer', -200, 120], ['button', -200, 120],
+    ['pointer', -100, 70], ['wheel', -100, 70], ['button', -100, 70],
+  ]);
+  wire.close();
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 6);
+});
+
+test('stationary long presses renew, repeats do not postpone sync and a final empty snapshot follows release', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent: RemoteControlInput[] = [];
+  const wire = new DesktopInputSender(input => sent.push(input));
+  const w = { type: 'key', code: 'KeyW', down: true } as const;
+  const b = { type: 'button', button: 'right', down: true, x: .5, y: .5 } as const;
+  wire.send(w); wire.send(b);
+  for (let i=0; i<10; ++i) t.mock.timers.tick(HELD_SYNC_INTERVAL_MS);
+  assert.equal(sent.length, 12);
+  assert.deepEqual(sent.at(-1), {type:'held',keys:['KeyW'],buttons:2});
+  wire.send(w);
+  assert.deepEqual(sent.at(-1), {...w,repeatPress:1});
+  wire.send({...b,down:false});
+  t.mock.timers.tick(HELD_SYNC_INTERVAL_MS);
+  assert.deepEqual(sent.at(-1), {type:'held',keys:['KeyW'],buttons:0});
+  wire.send({...w,down:false});
+  t.mock.timers.tick(2000);
+  assert.deepEqual(sent.at(-1), {type:'held',keys:[],buttons:0});
+  assert.equal(sent.length, 17);
+  wire.close();
+});
 
 test('remote key repeat and chord edges are ordered, with F11 reserved for the local viewer', () => {
   const sent: RemoteControlInput[] = [];
@@ -27,6 +144,35 @@ test('remote key repeat and chord edges are ordered, with F11 reserved for the l
     { type: 'key', code: 'Escape', down: true },
     { type: 'key', code: 'Escape', down: false },
     { type: 'key', code: 'ControlRight', down: false },
+  ]);
+});
+
+test('a physical Alt up ends Alt+Tab even if native chord completion goes missing', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent: RemoteControlInput[] = [];
+  const keyboard = new RemoteKeyboardSender(input => sent.push(input));
+  keyboard.sendSystemShortcut('AltTab');
+  keyboard.handle({ code: 'AltLeft', down: false, repeat: false });
+  t.mock.timers.tick(85);
+  assert.deepEqual(sent.at(-1), { type: 'key', code: 'AltLeft', down: false });
+  keyboard.sendSystemShortcut('AltTabReleased');
+  assert.equal(sent.length, 4);
+});
+
+test('both physical Win keys follow the authorized viewer, with one press per key and no re-press on blur', () => {
+  const sent: [string, boolean][] = [];
+  const keyboard = new RemoteKeyboardSender(input => sent.push([input.code, input.down]));
+  keyboard.sendSystemShortcut('WinLeftDown');
+  keyboard.sendSystemShortcut('WinLeftDown');
+  keyboard.sendSystemShortcut('WinLeftUp');
+  keyboard.sendSystemShortcut('WinRightDown');
+  keyboard.sendSystemShortcut('WinDesktop');
+  keyboard.sendSystemShortcut('WinExplorer');
+  keyboard.release();
+  keyboard.sendSystemShortcut('WinRightUp');
+  assert.deepEqual(sent, [
+    ['MetaLeft', true], ['MetaLeft', false], ['MetaRight', true],
+    ['KeyD', true], ['KeyD', false], ['KeyE', true], ['KeyE', false], ['MetaRight', false],
   ]);
 });
 

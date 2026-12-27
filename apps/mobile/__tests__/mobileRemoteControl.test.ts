@@ -117,12 +117,15 @@ test('a native surface sends bounded ordered touch frames only to its negotiated
 test('external keys only repeat held codes and release on surface loss', () => {
   const f = fixture();
   f.activate();
-  const down = { type: 'key', code: 'KeyD', down: true };
+  // Android ControllerInput includes a boolean even on the initial key down.
+  const down = { type: 'key', code: 'KeyD', down: true, repeat: false };
+  expect(f.control.fromSurface('session', { type: 'held', keys: [], buttons: 0 })).toBe(false);
+  expect(f.control.fromSurface('session', { type: 'pointer', x: 1, y: 0, relative: 1 })).toBe(false);
   expect(f.control.fromSurface('old-session', down)).toBe(false);
   expect(f.control.fromSurface('session', down, true)).toBe(false);
   expect(f.control.fromSurface('session', { ...down, code: 'MetaLeft' })).toBe(true);
   expect(f.control.fromSurface('session', down)).toBe(true);
-  expect(f.control.fromSurface('session', down, true)).toBe(true);
+  expect(f.control.fromSurface('session', { ...down, repeat: true }, true)).toBe(true);
   f.control.fromSurface('session', null);
   expect(f.inputs().map(i => [i.code, i.down])).toEqual([
     ['MetaLeft', true], ['KeyD', true], ['KeyD', true], ['KeyD', false], ['MetaLeft', false],

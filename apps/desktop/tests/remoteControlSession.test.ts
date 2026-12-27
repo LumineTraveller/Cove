@@ -32,6 +32,8 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
   const sessions: (RemoteControlSession | null)[] = [];
   const playbackPeers: (string | null)[] = [];
   const notices: string[] = [];
+  const mouseModes: boolean[] = [];
+  let nativeMode: ((id: string, relative: boolean) => void) | undefined;
   let enable: (id: string) => Promise<boolean> = async () => true;
   let accept: () => Promise<boolean> = async () => true;
   let activationFailure = '本机远程输入组件不可用，控制已终止';
@@ -46,6 +48,7 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
   };
   const lifecycle = new RemoteControlLifecycle({ roomId: 'room', socket,
     bridge: {
+      onMouseMode: listener => { nativeMode = listener; return () => { nativeMode = undefined; }; },
       setActive: id => {
         active.push(id);
         if (!id) return Promise.resolve({ ok: true });
@@ -55,9 +58,11 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
       onEmergencyStop: listener => { emergency = listener; return () => { emergency = null; }; },
     },
     onSession: state => sessions.push(state), onNotice: reason => notices.push(reason),
+    onMouseMode: relative => mouseModes.push(relative),
     onPlaybackPeer: peer => playbackPeers.push(peer),
   });
   return { events, socket, sent, active, injected, sessions, notices, playbackPeers, lifecycle,
+    mouseModes, nativeMode: (id: string, relative: boolean) => nativeMode?.(id, relative),
     setOnEmit: (fn: typeof onEmit) => { onEmit = fn; },
     setEnable: (fn: typeof enable) => { enable = fn; },
     setActivationFailure: (reason: string) => { activationFailure = reason; },
@@ -71,6 +76,49 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
     },
   };
 }
+
+test('mouse mode flows from the approved host only, including asynchronous startup and teardown', async () => {
+  const key = 'remote-control:mouse-mode';
+  const h = harness();
+  const ready = deferred<boolean>();
+  h.setEnable(() => ready.promise);
+  assert.ok(h.lifecycle.expectStart('sharer', approved));
+  h.events.emit('remote-control:started', { ...session('sharer'), desktopInput: 1 });
+  h.nativeMode('old-session', true);
+  h.nativeMode('session-one', true);
+  assert.deepEqual(h.sent, []);
+  ready.resolve(true);
+  await flush();
+  h.nativeMode('session-one', true);
+  h.events.emit(key, { sessionId: 'session-one', relative: true });
+  h.nativeMode('session-one', false);
+  assert.deepEqual(h.mouseModes, []);
+  assert.deepEqual(h.sent.map(row => [row.event, row.args[0].relative]), [[key, true], [key, false]]);
+  h.disconnect();
+  h.nativeMode('session-one', true);
+  assert.equal(h.sent.length, 2);
+  h.lifecycle.dispose();
+
+  const c = harness();
+  await c.start('controller');
+  c.events.emit(key, { sessionId: 'session-one', relative: true });
+  assert.deepEqual(c.mouseModes, []);
+  c.lifecycle.stop(false);
+  assert.ok(c.lifecycle.expectStart('controller'));
+  c.events.emit('remote-control:started', { ...session('controller', 'second'), desktopInput: 1 });
+  c.events.emit(key, { sessionId: 'session-one', relative: true });
+  c.events.emit(key, { sessionId: 'second', relative: 1 });
+  c.nativeMode('second', true);
+  assert.deepEqual(c.sent, []);
+  assert.deepEqual(c.mouseModes, []);
+  c.events.emit(key, { sessionId: 'second', relative: true });
+  c.events.emit(key, { sessionId: 'second', relative: true });
+  c.disconnect();
+  c.events.emit(key, { sessionId: 'second', relative: true });
+  assert.deepEqual(c.mouseModes, [true, false]);
+  c.lifecycle.dispose();
+  assert.equal(c.events.listenerCount(key), 0);
+});
 
 test('the requested screen releases extra buffering while waiting for consent and restores on cancellation or stop', async () => {
   const h = harness();
@@ -91,6 +139,36 @@ test('the requested screen releases extra buffering while waiting for consent an
   assert.deepEqual(h.playbackPeers, [target, null, target]);
   h.disconnect();
   assert.deepEqual(h.playbackPeers, [target, null, target, null]);
+  h.lifecycle.dispose();
+});
+
+test('only negotiated desktop grants accept relative movement and state, and the next grant starts fresh', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h = harness();
+  const move = {type:'pointer',relative:1,x:7,y:-3} as const;
+  const held = {type:'held',keys:[],buttons:0} as const;
+  await h.start('controller');
+  h.lifecycle.send(move);
+  assert.deepEqual(h.sent,[]);
+  h.lifecycle.stop(false);
+  await h.start('sharer');
+  h.events.emit('remote-control:input',{sessionId:'session-one',input:move});
+  h.events.emit('remote-control:input',{sessionId:'session-one',input:held});
+  assert.deepEqual(h.injected,[]);
+  h.lifecycle.stop(false);
+  for(const id of ['session-two','session-three']){
+    assert.ok(h.lifecycle.expectStart('controller'));
+    h.events.emit('remote-control:started',{...session('controller',id),desktopInput:1});
+    h.lifecycle.send(move);h.lifecycle.send(move);h.lifecycle.send(input);
+    assert.deepEqual(h.sent.at(-3)?.args[0].input,move);
+    assert.deepEqual(h.sent.at(-2)?.args[0].input,{...move,x:14,y:-6});
+    t.mock.timers.tick(150);
+    assert.deepEqual(h.sent.at(-1)?.args[0].input,{...held,keys:['KeyA']});
+    h.lifecycle.stop(false);
+    const count=h.sent.length;
+    t.mock.timers.tick(2000);
+    assert.equal(h.sent.length,count);
+  }
   h.lifecycle.dispose();
 });
 

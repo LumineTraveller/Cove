@@ -160,6 +160,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
   const [remoteRequestCooldownSeconds, setRemoteRequestCooldownSeconds] = useState(0);
   const [remoteSession, setRemoteSession] = useState<RemoteControlSession | null>(null);
   const [remoteInputTransport, setRemoteInputTransport] = useState<'QUIC' | 'Socket.IO'>('Socket.IO');
+  const [remoteRelativeMouse, setRemoteRelativeMouse] = useState(false);
   const [remoteNotice, setRemoteNotice] = useState('');
   const [memberMenu, setMemberMenu] = useState<{
     socketId: string;
@@ -639,6 +640,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       bridge,
       serverURL: socketServerURL,
       onInputTransport: setRemoteInputTransport,
+      onMouseMode: setRemoteRelativeMouse,
       onPlaybackPeer: rtc.setScreenRemoteControl,
       onSession: (session) => {
         setRemoteSession(session);
@@ -845,7 +847,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       .timeout(5000)
       .emit(
         'remote-control:request',
-        { roomId, sharerSocketId: target },
+        { roomId, sharerSocketId: target, desktopInput: 1 },
         (error: Error | null, response?: { ok?: boolean; requestId?: string; error?: string }) => {
           if (remoteLifecycleRef.current !== lifecycle) return;
           if (error || !response?.ok) {
@@ -869,6 +871,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
         requestId: pendingRemote.requestId,
         accepted: true,
         nativeTouch: 1,
+        desktopInput: 1,
       });
       setPendingRemote(null);
       return;
@@ -1002,6 +1005,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
     rtc,
     remoteSession,
     remoteInputTransport,
+    remoteRelativeMouse,
     pendingRemoteRequest,
     roomMembers,
     profileRemarks,

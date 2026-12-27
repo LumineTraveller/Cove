@@ -634,8 +634,15 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
     ipcRenderer.invoke("cove:remote-control:windows-access"),
   reopenAsAdministrator: (): Promise<CoveReopenResult> =>
     ipcRenderer.invoke("cove:remote-control:reopen-as-administrator"),
-  setKeyboardCapture: (active: boolean): void =>
-    ipcRenderer.send("cove:remote-control:keyboard-capture", active),
+  setKeyboardCapture: (active: boolean, desktop = false): void =>
+    ipcRenderer.send("cove:remote-control:keyboard-capture", active, desktop),
+  gameMouseReady: (): Promise<boolean> =>
+    ipcRenderer.invoke('cove:remote-control:game-mouse-ready'),
+  onMouseMode: (listener: (sessionId: string, relative: boolean) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, id: string, relative: boolean) => listener(id, relative);
+    ipcRenderer.on('cove:remote-control:mouse-mode', handler);
+    return () => ipcRenderer.off('cove:remote-control:mouse-mode', handler);
+  },
   onKeyboardInput: (listener: (input: RemoteKeyboardEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, input: RemoteKeyboardEvent) => listener(input);
     ipcRenderer.on("cove:remote-control:keyboard-input", handler);
@@ -646,8 +653,8 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
     ipcRenderer.on("cove:remote-control:system-shortcut", handler);
     return () => ipcRenderer.off("cove:remote-control:system-shortcut", handler);
   },
-  setActive: (sessionId: string | null): Promise<RemoteControlActivation> =>
-    ipcRenderer.invoke("cove:remote-control:set-active", sessionId),
+  setActive: (sessionId: string | null, desktopInput?: 1): Promise<RemoteControlActivation> =>
+    ipcRenderer.invoke("cove:remote-control:set-active", sessionId, desktopInput),
   sendInput: (sessionId: string, input: RemoteControlInput): Promise<boolean> =>
     ipcRenderer.invoke("cove:remote-control:input", sessionId, input),
   onEmergencyStop: (listener: (reason?: string) => void) => {

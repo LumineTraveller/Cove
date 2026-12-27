@@ -10,11 +10,47 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
+// Windows has no single "the foreground game is using relative input" flag.
+// Require consecutive observations from the same window. A hidden pointer on
+// its own (typing, video playback, touch) must not lock the viewer's mouse.
+internal sealed class RemoteMouseMode {
+    private IntPtr owner;
+    private bool candidate;
+    private bool stationaryHide;
+    private int lastX, lastY;
+    public bool Relative { get; private set; }
+
+    public void NoteAbsoluteMove(double x, double y) {
+        // A game may recenter the pointer before our next observation.
+        if (Math.Abs(x - .5) > .01 || Math.Abs(y - .5) > .01) stationaryHide = false;
+    }
+
+    public bool Observe(IntPtr window, bool hidden, bool confined, bool centered, bool fullscreen, int x, int y) {
+        bool sameWindow = owner == window;
+        owner = window;
+        if (!hidden) stationaryHide = true;
+        else if (!sameWindow || Math.Abs(lastX - x) > 4 || Math.Abs(lastY - y) > 4)
+            stationaryHide = false;
+        lastX = x;
+        lastY = y;
+        bool eligible = window != IntPtr.Zero && hidden;
+        // In borderless fullscreen the clip rectangle may equal the entire
+        // virtual desktop. A centered pointer is needed to enter, but raw
+        // motion can then take the hidden pointer away from the center.
+        // Merely timing out at the center of a fullscreen movie isn't evidence.
+        bool next = eligible && (confined || (fullscreen && ((centered && !stationaryHide) || (sameWindow && Relative))));
+        Relative = next && candidate && sameWindow;
+        candidate = next;
+        return Relative;
+    }
+}
+
 internal static class RemoteInputHelper
 {
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
     private const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const uint MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -28,6 +64,7 @@ internal static class RemoteInputHelper
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_SCANCODE = 0x0008;
     private const int DesktopPollMs = 80;
+    private const int HeldTimeoutMs = 800;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT { public uint type; public InputUnion U; }
@@ -59,6 +96,10 @@ internal static class RemoteInputHelper
         public double x { get; set; }
         public double y { get; set; }
         public string button { get; set; }
+        public int relative { get; set; }
+        public int repeatPress { get; set; }
+        public string[] keys { get; set; }
+        public int buttons { get; set; }
         public bool down { get; set; }
         public double deltaX { get; set; }
         public double deltaY { get; set; }
@@ -127,6 +168,28 @@ internal static class RemoteInputHelper
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int x; public int y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CURSORINFO { public int size; public uint flags; public IntPtr cursor; public POINT point; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO {
+        public int size; public uint flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public RECT caretRect;
+    }
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorInfo(ref CURSORINFO info);
+    [DllImport("user32.dll")]
+    private static extern bool GetClipCursor(out RECT clip);
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr window, out RECT bounds);
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr window, ref POINT point);
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")]
@@ -171,6 +234,60 @@ internal static class RemoteInputHelper
     private static uint CoveProcessId;
     private static IntPtr PendingMinimize = IntPtr.Zero;
     private static string OwnDesktop;
+    private static readonly RemoteMouseMode CursorMode = new RemoteMouseMode();
+    private static bool MonitorMouseMode;
+
+    private static void ObserveMouseMode(IntPtr window, bool hidden = false,
+        bool confined = false, bool centered = false, bool fullscreen = false, int x = 0, int y = 0) {
+        bool wasRelative = CursorMode.Relative;
+        if (CursorMode.Observe(window, hidden, confined, centered, fullscreen, x, y) == wasRelative) return;
+        PendingMinimize = IntPtr.Zero;
+        Console.WriteLine(CursorMode.Relative ? "{\"relativeMouse\":true}" : "{\"relativeMouse\":false}");
+        Console.Out.Flush();
+    }
+
+    private static void CheckMouseMode() {
+        var info = new CURSORINFO { size = Marshal.SizeOf(typeof(CURSORINFO)) };
+        // CURSOR_SUPPRESSED means pen/touch input, not a game hiding its cursor.
+        if (!GetCursorInfo(ref info) || (info.flags & 2) != 0) {
+            ObserveMouseMode(IntPtr.Zero);
+            return;
+        }
+        var window = GetForegroundWindow();
+        if ((info.flags & 1) != 0 && info.cursor != IntPtr.Zero) {
+            ObserveMouseMode(window, x: info.point.x, y: info.point.y);
+            return;
+        }
+        uint pid;
+        uint thread = GetWindowThreadProcessId(window, out pid);
+        var ui = new GUITHREADINFO { size = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+        RECT clip, area;
+        var origin = new POINT();
+        if (window == IntPtr.Zero || thread == 0 || pid == CoveProcessId || window == GetShellWindow() ||
+            IsIconic(window) || !GetGUIThreadInfo(thread, ref ui) ||
+            (ui.flags & 0x1E) != 0 || ui.caret != IntPtr.Zero ||
+            !GetClientRect(window, out area) || !ClientToScreen(window, ref origin) ||
+            area.right < 64 || area.bottom < 64 || !GetClipCursor(out clip)) {
+            ObserveMouseMode(IntPtr.Zero);
+            return;
+        }
+        int right = origin.x + area.right, bottom = origin.y + area.bottom;
+        var p = info.point;
+        bool inside = p.x >= origin.x && p.y >= origin.y && p.x < right && p.y < bottom;
+        bool limited = clip.left > GetSystemMetrics(76) || clip.top > GetSystemMetrics(77) ||
+            clip.right < GetSystemMetrics(76) + GetSystemMetrics(78) ||
+            clip.bottom < GetSystemMetrics(77) + GetSystemMetrics(79);
+        bool confined = limited && clip.left >= origin.x - 2 && clip.top >= origin.y - 2 &&
+            clip.right <= right + 2 && clip.bottom <= bottom + 2;
+        bool centered = Math.Abs(p.x - (origin.x + area.right / 2)) <= 4 &&
+            Math.Abs(p.y - (origin.y + area.bottom / 2)) <= 4;
+        // Cove shares the primary display. A game on a different monitor
+        // must never grab the mouse over the shared desktop.
+        bool fullscreen = origin.x <= 2 && origin.y <= 2 &&
+            right >= GetSystemMetrics(0) - 2 && bottom >= GetSystemMetrics(1) - 2;
+        bool primary = p.x >= 0 && p.y >= 0 && p.x < GetSystemMetrics(0) && p.y < GetSystemMetrics(1);
+        ObserveMouseMode(window, inside && primary, confined, centered, fullscreen, p.x, p.y);
+    }
 
     private static string DesktopName(IntPtr desktop) {
         if (desktop == IntPtr.Zero) return null;
@@ -293,11 +410,32 @@ internal static class RemoteInputHelper
         var input = new INPUT {
             type = INPUT_MOUSE,
             U = new InputUnion { mi = new MOUSEINPUT {
-                dx = ClampAbsolute(x), dy = ClampAbsolute(y), mouseData = data,
+                dx = (flags & MOUSEEVENTF_ABSOLUTE) != 0 ? ClampAbsolute(x) : 0,
+                dy = (flags & MOUSEEVENTF_ABSOLUTE) != 0 ? ClampAbsolute(y) : 0, mouseData = data,
                 dwFlags = flags, time = 0, dwExtraInfo = UIntPtr.Zero,
             } },
         };
         Inject(input, x, y);
+    }
+
+    private static void MoveMouse(Message message) {
+        if (MonitorMouseMode && CursorMode.Relative != (message.relative == 1)) return;
+        if (message.relative != 1) {
+            if (MonitorMouseMode) CursorMode.NoteAbsoluteMove(message.x, message.y);
+            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
+            return;
+        }
+        // A locked game's cursor can stay in the centre forever. Feed signed
+        // movement directly; moving to an absolute location here breaks raw look.
+        if (message.x == 0 && message.y == 0) return;
+        if (Math.Abs(message.x) > 32767 || Math.Abs(message.y) > 32767) return;
+        Inject(new INPUT {
+            type = INPUT_MOUSE,
+            U = new InputUnion { mi = new MOUSEINPUT {
+                dx = (int)message.x, dy = (int)message.y,
+                dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+            } },
+        });
     }
 
     private static ushort KeyScanCode(string code) {
@@ -476,6 +614,13 @@ internal static class RemoteInputHelper
             Touch(message);
             return;
         }
+        if (message.type == "held") {
+            var keep = new HashSet<ushort>();
+            if (message.keys != null)
+                foreach (var code in message.keys) keep.Add(KeyScanCode(code));
+            ReleaseMissing(keep, message.buttons);
+            return;
+        }
         var isMouse = message.type == "pointer" || message.type == "button" || message.type == "wheel";
         if (isMouse && LocalMouseActive()) {
             Suppressed = true;
@@ -484,10 +629,15 @@ internal static class RemoteInputHelper
             if (PressedButtons.Count > 0) ReleaseMouseButtons();
             return;
         }
+        // In-flight positions belong to the old mode until the viewer has
+        // received our mode change. Always let an already held button lift.
+        if (isMouse && MonitorMouseMode && CursorMode.Relative != (message.relative == 1) &&
+            (message.type != "button" || message.down)) return;
         if (message.type == "pointer") {
-            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
+            MoveMouse(message);
         } else if (message.type == "button") {
-            if (message.button == "left") {
+            if (message.relative == 1 || CursorMode.Relative) PendingMinimize = IntPtr.Zero;
+            else if (message.button == "left") {
                 if (message.down && !PressedButtons.Contains("left")) {
                     var target = CoveMinimizeButton(message.x, message.y);
                     if (target != IntPtr.Zero) {
@@ -505,32 +655,34 @@ internal static class RemoteInputHelper
                     return;
                 }
             }
-            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
+            MoveMouse(message);
             uint flag = 0;
             if (message.button == "left") flag = message.down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
             if (message.button == "right") flag = message.down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
             if (message.button == "middle") flag = message.down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
             if (flag != 0) {
-                if (message.down) {
+                if (message.down && !PressedButtons.Contains(message.button)) {
                     SendMouse(flag, 0, message.x, message.y);
                     PressedButtons.Add(message.button);
-                } else if (PressedButtons.Contains(message.button)) {
+                } else if (!message.down && PressedButtons.Contains(message.button)) {
                     SendMouse(flag, 0, message.x, message.y);
                     PressedButtons.Remove(message.button);
                 }
             }
         } else if (message.type == "wheel") {
-            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
+            MoveMouse(message);
             if (Math.Abs(message.deltaY) >= 1) SendMouse(MOUSEEVENTF_WHEEL, unchecked((uint)(int)-message.deltaY), message.x, message.y);
             if (Math.Abs(message.deltaX) >= 1) SendMouse(MOUSEEVENTF_HWHEEL, unchecked((uint)(int)message.deltaX), message.x, message.y);
         } else if (message.type == "key") {
+            if (message.repeatPress == 1 && !PressedKeys.Contains(KeyScanCode(message.code))) return;
             SendKey(message.code, message.down);
         }
     }
 
-    private static void ReleaseMouseButtons() {
+    private static void ReleaseMouseButtons(int keep = 0) {
         Exception failure = null;
         foreach (var button in new List<string>(PressedButtons)) {
+            if ((keep & (button == "left" ? 1 : button == "right" ? 2 : 4)) != 0) continue;
             uint flag = button == "left" ? MOUSEEVENTF_LEFTUP : button == "right" ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_MIDDLEUP;
             try { SendMouse(flag, 0, 0, 0); PressedButtons.Remove(button); }
             catch (Exception error) { if (failure == null) failure = error; }
@@ -538,27 +690,40 @@ internal static class RemoteInputHelper
         if (failure != null) throw failure;
     }
 
-    private static void ReleaseAll() {
-        PendingMinimize = IntPtr.Zero;
+    private static bool HasHeldInput() {
+        return PressedKeys.Count != 0 || PressedButtons.Count != 0 || PendingMinimize != IntPtr.Zero;
+    }
+
+    // A state report may only release presses owned by this helper.
+    private static void ReleaseMissing(HashSet<ushort> keep, int buttons) {
+        if ((buttons & 1) == 0) PendingMinimize = IntPtr.Zero;
         Exception failure = null;
-        try { CancelTouches(); }
-        catch (Exception error) { failure = error; }
         foreach (var key in new List<ushort>(PressedKeys)) {
+            if (keep != null && keep.Contains(key)) continue;
             try { InjectKey(key, false); PressedKeys.Remove(key); }
             catch (Exception error) { if (failure == null) failure = error; }
         }
-        try { ReleaseMouseButtons(); }
+        try { ReleaseMouseButtons(buttons); }
         catch (Exception error) { if (failure == null) failure = error; }
         if (failure != null) throw failure;
     }
 
+    private static void ReleaseAll() {
+        try { CancelTouches(); }
+        finally { ReleaseMissing(null, 0); }
+    }
+
     private static void ReportDesktopPause(bool paused) {
-        if (paused) PendingMinimize = IntPtr.Zero;
+        if (paused) {
+            PendingMinimize = IntPtr.Zero;
+            if (MonitorMouseMode) ObserveMouseMode(IntPtr.Zero);
+        }
         Console.WriteLine(paused ? "{\"desktopPaused\":true}" : "{\"desktopPaused\":false}");
         Console.Out.Flush();
     }
 
-    private static void ConsumeCommands(JavaScriptSerializer serializer, bool diagnostic) {
+    private static void ConsumeCommands(JavaScriptSerializer serializer, bool diagnostic, bool syncHeld) {
+        MonitorMouseMode = syncHeld;
         var lines = new BlockingCollection<string>(4);
         var reader = new Thread(() => {
             try {
@@ -570,6 +735,7 @@ internal static class RemoteInputHelper
         reader.Start();
         var desktopClock = Stopwatch.StartNew();
         long nextCheck = 0;
+        long lastHeld = 0;
         bool paused = false;
         while (!lines.IsCompleted) {
             string line;
@@ -579,7 +745,7 @@ internal static class RemoteInputHelper
             if (received && (message == null || message.type == "stop" || message.seq <= 0)) break;
             bool suppress = paused;
             if (desktopClock.ElapsedMilliseconds >= nextCheck) {
-                nextCheck = desktopClock.ElapsedMilliseconds + DesktopPollMs;
+                nextCheck = desktopClock.ElapsedMilliseconds + (syncHeld ? 40 : DesktopPollMs);
                 var active = InputDesktopIsActive();
                 if (!active && !paused) {
                     paused = true;
@@ -595,9 +761,14 @@ internal static class RemoteInputHelper
                         if (InputDesktopIsActive()) throw;
                     }
                 }
+                if (MonitorMouseMode && active && !paused) CheckMouseMode();
             }
-            if (!paused && Fingers.Count != 0) {
-                try { MaintainTouches(); }
+            if (!paused) {
+                try {
+                    if (Fingers.Count != 0) MaintainTouches();
+                    if (syncHeld && HasHeldInput() && desktopClock.ElapsedMilliseconds - lastHeld >= HeldTimeoutMs)
+                        ReleaseMissing(null, 0);
+                }
                 catch (InputRejected) {
                     if (InputDesktopIsActive()) throw;
                     paused = true;
@@ -608,7 +779,13 @@ internal static class RemoteInputHelper
             var before = diagnostic ? Stopwatch.GetTimestamp() : 0;
             Suppressed = suppress || paused;
             if (!Suppressed) {
-                try { Handle(message); }
+                try {
+                    // Only a fresh snapshot renews a held chord. Mouse traffic
+                    // and late typematic messages must not keep an old key down.
+                    if (syncHeld && (!HasHeldInput() || message.type == "held"))
+                        lastHeld = desktopClock.ElapsedMilliseconds;
+                    Handle(message);
+                }
                 catch (InputRejected) {
                     // The desktop may switch between the poll and SendInput.
                     if (InputDesktopIsActive()) throw;
@@ -694,7 +871,7 @@ internal static class RemoteInputHelper
             Handle(serializer.Deserialize<Message>("{\"type\":\"noop\",\"seq\":1}"));
             Console.WriteLine("{\"ready\":true}");
             Console.Out.Flush();
-            ConsumeCommands(serializer, diagnostic);
+            ConsumeCommands(serializer, diagnostic, Array.IndexOf(args, "--sync-held") >= 0);
         } catch (InputRejected error) {
             Console.WriteLine(error.RequiresElevation
                 ? "{\"error\":true,\"reason\":\"higher_integrity_window\"}" : "{\"error\":true}");

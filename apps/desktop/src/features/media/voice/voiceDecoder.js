@@ -8,6 +8,7 @@ let offered = false;
 let lastPacket = -Infinity;
 let previous;
 let elapsed = 0;
+let packetSamples = 480;
 let failed = false;
 
 function stopDecoding() {
@@ -30,7 +31,8 @@ function play(frame) {
     const pcm = new Float32Array(frame.numberOfFrames);
     frame.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' });
     const now = performance.now();
-    if (pcm.length === 480) {
+    packetSamples = pcm.length;
+    if (pcm.length === 480 || pcm.length === 960) {
       // A real silence or reconnect can outlive the bounded device retries.
       // Requalify on fresh PCM, never start an idle process during the gap.
       if (now - lastPacket > 2000) {
@@ -68,10 +70,22 @@ function decode(frame) {
   // Signed subtraction also handles the 32-bit RTP clock wrapping.
   const delta = previous === undefined ? 0 : (frame.timestamp - previous) | 0;
   if (previous !== undefined && delta <= 0 && delta > -48000) return;
-  if (delta < 0 || delta > 48000 || decoder.decodeQueueSize > 3) {
+  // Bound the backlog by audio duration. Four queued 10 ms packets can
+  // be a short delivery burst, not a reason to throw away the decoder.
+  const discontinuity = delta < 0 || delta > 48000;
+  if (discontinuity || decoder.decodeQueueSize * packetSamples >= 3840) {
     decoder.reset();
     decoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
     elapsed = 0;
+    // A decoder backlog does not invalidate a working audio endpoint.
+    // Reopening it here would splice the delayed browser path into speech.
+    if (discontinuity) {
+      consecutive = 0;
+      if (offered) self.postMessage('device-stop');
+      offered = false;
+      device?.close();
+      device = undefined;
+    }
     output.postMessage('reset');
   } else {
     elapsed += delta;

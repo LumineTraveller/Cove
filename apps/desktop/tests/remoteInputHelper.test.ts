@@ -48,7 +48,19 @@ internal static class ShortcutTest {
         if (key(0xA2, false) || key(0xA1, false) || !key(0x1B, false) || !key(0x1B, true) ||
             key(0xA1, true) || key(0xA4, false) || key(0x2E, false) || key(0xA4, true) ||
             key(0xA2, true) || key(0x7A, false) || key(0x1B, false)) return 7;
-        return String.Join(",", sent) == String.Join(",", expected) ? 0 : 7;
+        if (String.Join(",", sent) != String.Join(",", expected)) return 8;
+        filter = new RemoteShortcutFilter(true);
+        sent.Clear();
+        filter.SeedModifiers(vk => vk == 0x5B);
+        if (key(0x5B, false) || key(0x5B, true)) return 9; // held before entering Cove
+        if (filter.Consume(0x5C, false, false, emit, out mark) || key(0x5C, true)) return 10;
+        if (filter.Consume(0x5B, false, true, _ => false, out mark) || key(0x5B, true)) return 11;
+        if (!key(0x5B, false) || !key(0x5B, false) || !key(0x5B, true) || key(0x5B, true)) return 12;
+        if (!key(0x5C, false) || !filter.Consume(0x44, false, true, emit, out mark) || mark ||
+            !key(0x44, true) || !key(0x5C, true) || key(0x7A, false)) return 13;
+        if (String.Join(",", sent) != "WinLeftDown,WinLeftUp,WinRightDown,WinDesktop,WinRightUp") return 14;
+        if (!key(0x5B, false) || !key(0x5C, false) || !key(0x5C, true) || !key(0x5B, true)) return 15;
+        return 0;
     }
 }
 `);
@@ -57,6 +69,50 @@ internal static class ShortcutTest {
   const options = { encoding: 'utf8', windowsHide: true, timeout: 10_000 } as const;
   const built = spawnSync(compiler, ['/nologo', '/target:exe', '/platform:x64', '/main:ShortcutTest',
     `/out:${executable}`, source, fixture], options);
+  assert.equal(built.status, 0, built.error?.message ?? built.stdout + built.stderr);
+  const run = spawnSync(executable, [], options);
+  assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
+});
+
+test('Windows detects captured game cursors, releases menus and ignores stationary hidden pointers', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-mouse-mode-'));
+  const fixture = path.join(temp, 'modes.cs');
+  const executable = path.join(temp, 'modes.exe');
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
+  fs.writeFileSync(fixture, `
+using System;
+internal class MouseModes {
+    public static int Main() {
+        var detector = new RemoteMouseMode();
+        var a = new IntPtr(1);
+        var b = new IntPtr(2);
+        // Hiding an otherwise stationary cursor over the center of a movie.
+        if (detector.Observe(a, false, false, true, true, 800, 450)) return 1;
+        for (int i = 0; i < 10; i++)
+            if (detector.Observe(a, true, false, true, true, 800, 450)) return 2;
+        detector.NoteAbsoluteMove(.25, .7);
+        if (detector.Observe(a, true, false, true, true, 800, 450)) return 3;
+        if (!detector.Observe(a, true, false, true, true, 800, 450)) return 4;
+        if (!detector.Observe(a, true, false, false, true, 820, 490)) return 5;
+        if (detector.Observe(a, false, true, true, true, 800, 450)) return 6;
+        // A windowed game can capture away from center. Changing windows
+        // or losing access to the interactive desktop drops lock immediately.
+        if (detector.Observe(a, true, true, false, false, 94, 81)) return 7;
+        if (!detector.Observe(a, true, true, false, false, 94, 81)) return 8;
+        if (detector.Observe(b, true, true, false, false, 94, 81)) return 9;
+        if (!detector.Observe(b, true, true, false, false, 94, 81)) return 10;
+        if (detector.Observe(IntPtr.Zero, false, false, false, false, 0, 0)) return 11;
+        if (detector.Observe(b, true, false, false, false, 450, 101)) return 12;
+        return 0;
+    }
+}`);
+  const compiler = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+  const source = fileURLToPath(new URL('../electron/remote-input-helper.cs', import.meta.url));
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 10_000 } as const;
+  const built = spawnSync(compiler, ['/nologo', '/target:exe', '/platform:x64', '/main:MouseModes',
+    '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', `/out:${executable}`, source, fixture], options);
   assert.equal(built.status, 0, built.error?.message ?? built.stdout + built.stderr);
   const run = spawnSync(executable, [], options);
   assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
@@ -189,6 +245,22 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         [1, 8], [0, 0x8001], [0, 4], [1, 10], [0, 0x8001],
       ]);
       assert.equal(injected[0].x, 16384); assert.equal(injected[0].y, 32768);
+      const relative = { relative: 1, x: 0, y: 0 };
+      const game = run([
+        {type:'pointer',relative:1,x:-11,y:47},
+        {type:'button',button:'left',down:true,...relative},
+        {type:'button',button:'right',down:true,...relative},
+        {type:'key',code:'KeyW',down:true},
+        {type:'held',keys:['KeyW','KeyS'],buttons:2},
+        {type:'wheel',deltaY:120,...relative,x:5,y:-7},
+        {type:'held',keys:[],buttons:0},
+        {type:'key',code:'KeyW',down:true,repeatPress:1},
+        {type:'held',keys:['KeyD'],buttons:7},
+      ].map((event,i)=>({...event,seq:i+1})));
+      assert.deepEqual(game.filter(r=>r.injected).map(r=>r.injected.flags),
+        [0x2001,2,8,8,4,0x2001,0x800,10,16], 'no absolute warp, missing releases only, no re-press');
+      assert.deepEqual(game.filter(r=>r.injected?.flags===0x2001).map(r=>[r.injected.x,r.injected.y]),
+        [[-11,47],[5,-7]]);
       const keyboard = run([
         { code: 'ControlRight', down: true },
         { code: 'KeyW', down: true },
@@ -204,12 +276,19 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         [[0x1D, 9], [0x11, 8], [0x11, 8], [0x11, 10], [0x1C, 8], [0x1C, 9], [0x1C, 10], [0x1C, 11], [0x1D, 11]]);
       const keyEdges: RemoteControlInput[] = [];
       const sender = new RemoteKeyboardSender(input => keyEdges.push(input));
+      sender.sendSystemShortcut('WinLeftDown');
+      sender.sendSystemShortcut('WinLeftUp');
+      sender.sendSystemShortcut('WinRightDown');
+      sender.sendSystemShortcut('WinDesktop');
+      sender.sendSystemShortcut('WinRightUp');
       sender.sendSystemShortcut('AltTab');
       sender.sendSystemShortcut('AltTabReleased');
       sender.sendSystemShortcut('WinDesktop');
       sender.sendSystemShortcut('TaskManager');
       const shortcuts = run(keyEdges.map((input, index) => ({ ...input, seq: index + 1 })));
       assert.deepEqual(shortcuts.filter(row => row.injected).map(row => [row.injected.vk, row.injected.scan, row.injected.flags]), [
+        [0x5B, 0, 1], [0x5B, 0, 3],
+        [0x5C, 0, 1], [0, 0x20, 8], [0, 0x20, 10], [0x5C, 0, 3],
         [0, 0x38, 8], [0, 0x0F, 8], [0, 0x0F, 10], [0, 0x38, 10],
         [0x5B, 0, 1], [0, 0x20, 8], [0, 0x20, 10], [0x5B, 0, 3],
         [0, 0x1D, 8], [0, 0x2A, 8], [0, 0x01, 8], [0, 0x01, 10], [0, 0x2A, 10], [0, 0x1D, 10],
@@ -245,11 +324,12 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         [[1, 8]], 'a rejected first press is never recorded as held');
       fs.writeFileSync(rejectedPath, stubbed.replace('return count;',
         'return input.type == 1 && input.U.ki.dwFlags == 10 && input.U.ki.wScan == 0x2A ? 0U : count;'));
+      const releaseExecutable = path.join(temp, 'release-rejected.exe');
       const releaseBuild = spawnSync(compiler, ['/nologo', '/target:exe', '/optimize+', '/platform:x64',
-        `/out:${rejectedExecutable}`, '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', rejectedPath],
+        `/out:${releaseExecutable}`, '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', rejectedPath],
         { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
       assert.equal(releaseBuild.status, 0, releaseBuild.stdout + releaseBuild.stderr);
-      const releaseFailure = spawnSync(rejectedExecutable, ['0'], { input: [
+      const releaseFailure = spawnSync(releaseExecutable, ['0'], { input: [
         { type: 'key', code: 'ShiftLeft', down: true, seq: 1 },
         { type: 'key', code: 'ControlLeft', down: true, seq: 2 },
         { type: 'button', button: 'left', down: true, x: .5, y: .5, seq: 3 },
@@ -261,6 +341,33 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       assert.deepEqual(released.filter(row => row.error), [{ error: true }]);
       assert.deepEqual(released.filter(row => row.injected).slice(-3).map(row => [row.injected.type, row.injected.flags]),
         [[1, 10], [1, 10], [0, 4]], 'one rejected key release must not skip another key or the mouse release');
+
+      const lease = spawn(executable, ['0','--sync-held'], { windowsHide:true,env:fixtureEnv });
+      const guard = setTimeout(() => lease.kill(), 5500);
+      const ended = once(lease,'exit');
+      const reader = createInterface({input:lease.stdout})[Symbol.asyncIterator]();
+      const next = async () => JSON.parse((await reader.next()).value!);
+      try {
+        assert.deepEqual(await next(),{ready:true});
+        lease.stdin.write(JSON.stringify({type:'key',code:'KeyW',down:true,seq:1})+'\n');
+        assert.equal((await next()).injected.scan,0x11);
+        assert.equal((await next()).seq,1);
+        for(let seq=2;seq<=6;++seq){
+          await new Promise(resolve=>setTimeout(resolve,190));
+          lease.stdin.write(JSON.stringify({type:'held',keys:['KeyW'],buttons:0,seq})+'\n');
+          assert.deepEqual(await next(),{seq},'continuous hold outlives the timeout');
+        }
+        const stale=Date.now();
+        const lift=(await next()).injected;
+        assert.deepEqual([lift.scan,lift.flags],[0x11,10]);
+        assert.ok(Date.now()-stale>=650 && Date.now()-stale<1500);
+        lease.stdin.end(JSON.stringify({type:'key',code:'KeyW',down:true,repeatPress:1,seq:7})+'\n');
+        assert.deepEqual(await next(),{seq:7},'late repeat cannot re-arm an expired key');
+        await ended;
+      } finally {
+        clearTimeout(guard);
+        if (lease.exitCode === null) lease.kill();
+      }
 
       const paused = spawn(executable, ['0'], {
         windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

@@ -1220,6 +1220,17 @@
     "node_modules/yocto-queue": "0.1.0"
   },
   "nativeExtensionEvidence": {
+    "desktopPointerAndHold": {
+      "baseCommit": "22e2ab4ecf250cf70376ceae5ec2c05426a36c25",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "69097e8b781967f73186197ab9b67c31b3d128dff6f20e19252a9635c2942e2d",
+          "sha256": "4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506",
+          "reason": "In negotiated desktop control sessions, detect captured cursors, apply relative motion and release keys or mouse buttons missing from the controller's held state or past its timeout."
+        }
+      ]
+    },
     "crossDeviceRelease": {
       "baseCommit": "1019b14d2ba6840d05d698d92a2e26a8f90a2964",
       "modifiedOriginal": [

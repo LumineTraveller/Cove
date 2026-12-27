@@ -114,7 +114,7 @@ export function registerRemoteControlSocketHandlers(
   deps.socket.on(
     'remote-control:request',
     (
-      { roomId, sharerSocketId }: { roomId?: string; sharerSocketId?: string },
+      { roomId, sharerSocketId, desktopInput }: { roomId?: string; sharerSocketId?: string; desktopInput?: 1 },
       cb?: (result: {
         ok: boolean;
         requestId?: string;
@@ -153,6 +153,8 @@ export function registerRemoteControlSocketHandlers(
         return;
       }
       const request = created.value;
+      if (desktopInput === 1 && deps.userPlatforms?.get(deps.socket.id) === 'desktop')
+        request.desktopInput = 1;
       const receiver = phone(sharerSocketId, roomId);
       deps.io.to(sharerSocketId).emit('remote-control:requested', {
         ...(receiver && { producerId: receiver.producerId }),
@@ -193,8 +195,8 @@ export function registerRemoteControlSocketHandlers(
   deps.socket.on(
     'remote-control:respond',
     (
-      { requestId, accepted, nativeTouch, textInput }: {
-        requestId?: string; accepted?: boolean; nativeTouch?: 1; textInput?: 1;
+      { requestId, accepted, nativeTouch, textInput, desktopInput }: {
+        requestId?: string; accepted?: boolean; nativeTouch?: 1; textInput?: 1; desktopInput?: 1;
       },
       cb?: (result: { ok: boolean; error?: string }) => void,
     ) => {
@@ -251,6 +253,10 @@ export function registerRemoteControlSocketHandlers(
       setScreenRemoteControlActive(deps.io, session, true);
       const receiver = phone(session.sharerSocketId, session.roomId);
       receiver?.renew(session.sessionId);
+      if (desktopInput === 1 && request.desktopInput === 1 && !receiver &&
+          deps.userPlatforms?.get(session.controllerSocketId) === 'desktop' &&
+          deps.userPlatforms?.get(session.sharerSocketId) === 'desktop' &&
+          deps.remoteControlCapabilities.has(session.sharerSocketId)) session.desktopInput = 1;
       if (textInput === 1 && receiver &&
           deps.userPlatforms?.get(session.controllerSocketId) === 'desktop') session.textInput = 1;
       if (nativeTouch === 1 && !receiver && deps.remoteControlCapabilities.has(session.sharerSocketId) &&
@@ -259,6 +265,7 @@ export function registerRemoteControlSocketHandlers(
       const quic = !receiver && deps.userPlatforms?.get(session.controllerSocketId) !== 'mobile' &&
         deps.remoteQuic?.enabled;
       deps.io.to(session.controllerSocketId).emit('remote-control:started', {
+        ...(session.desktopInput && { desktopInput: 1 }),
         ...(session.textInput && { textInput: 1 }),
         ...(session.nativeTouch && { nativeTouch: 1 }),
         ...(quic ? { quic: 1 } : {}),
@@ -271,6 +278,7 @@ export function registerRemoteControlSocketHandlers(
         sharerUserId: deps.publicUserId(session.sharerSocketId),
       });
       deps.io.to(session.sharerSocketId).emit('remote-control:started', {
+        ...(session.desktopInput && { desktopInput: 1 }),
         ...(session.textInput && { textInput: 1 }),
         ...(session.nativeTouch && { nativeTouch: 1 }),
         ...(quic ? { quic: 1 } : {}),
@@ -334,6 +342,39 @@ export function registerRemoteControlSocketHandlers(
     emitInput(session, safeInput);
   };
   deps.socket.on('remote-control:input', relayInput);
+
+  // Only the approved sharer can report cursor mode to their controller.
+  // Coalesce rapid lock requests, but never delay an unlock.
+  let locked: RemoteControlSession | undefined;
+  let pendingLock: ReturnType<typeof setTimeout> | undefined;
+  let lastLock = -Infinity;
+  const clearLock = () => {
+    clearTimeout(pendingLock);
+    pendingLock = undefined;
+  };
+  const canReport = (s: RemoteControlSession) => s.desktopInput === 1 &&
+    s.sharerSocketId === deps.socket.id && deps.remoteControls.getSession(s.sessionId) === s &&
+    hasLiveParticipants(s) && deps.isRemoteControlAllowed(s.roomId, s.sharerSocketId);
+  const reportMode = (s: RemoteControlSession, relative: boolean) => {
+    if (relative) lastLock = performance.now();
+    locked = relative ? s : undefined;
+    deps.io.to(s.controllerSocketId).emit('remote-control:mouse-mode', { sessionId: s.sessionId, relative });
+  };
+  deps.socket.on('remote-control:mouse-mode', (data?: { sessionId?: string; relative?: boolean }) => {
+    if (typeof data?.sessionId !== 'string' || typeof data.relative !== 'boolean') return;
+    const s = deps.remoteControls.getSession(data.sessionId);
+    if (!s || !canReport(s)) return;
+    clearLock();
+    if ((locked === s) === data.relative) return;
+    const wait = lastLock + 80 - performance.now();
+    if (!data.relative || wait <= 0) return reportMode(s, data.relative);
+    pendingLock = setTimeout(() => {
+      pendingLock = undefined;
+      if (canReport(s)) reportMode(s, true);
+    }, wait);
+    pendingLock.unref();
+  });
+  deps.socket.on('disconnect', clearLock);
 
   const hub = deps.remoteQuic;
   if (hub?.enabled) {

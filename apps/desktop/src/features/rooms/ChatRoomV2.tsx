@@ -67,6 +67,7 @@ export default function ChatRoomV2({
     rtc,
     remoteSession,
     remoteInputTransport,
+    remoteRelativeMouse,
     pendingRemoteRequest,
     roomMembers,
     profileRemarks,
@@ -621,6 +622,7 @@ export default function ChatRoomV2({
                   remoteControl={{
                     state: remoteState,
                     phone: remoteSharer?.platform === 'mobile',
+                    relativeMouse: remoteSession?.role === 'controller' && remoteSession.desktopInput === 1 && remoteRelativeMouse,
                     textInput: remoteSession?.role === 'controller' && remoteSession.textInput === 1,
                     inputTransport: remoteSession ? remoteInputTransport : undefined,
                     sharerActive: remoteSession?.role === 'sharer',

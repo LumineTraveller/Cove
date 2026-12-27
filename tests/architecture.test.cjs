@@ -354,6 +354,11 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
   }
   applyNativeOverrides(contracts.nativeExtensionEvidence.crossDeviceRelease,overrides,
     '1019b14d2ba6840d05d698d92a2e26a8f90a2964',crossDeviceReleaseAllowlist);
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopPointerAndHold,overrides,
+    '22e2ab4ecf250cf70376ceae5ec2c05426a36c25',new Map([[remoteInputPath, {
+      baseSha256:'69097e8b781967f73186197ab9b67c31b3d128dff6f20e19252a9635c2942e2d',
+      sha256:'4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506',
+    }]]));
   for(const file of contracts.native){
     const buffer=fs.readFileSync(path.join(root,file.path));
     let content=file.path.endsWith('.wasm')?buffer:buffer.toString('utf8').replace(/\r\n/g,'\n');

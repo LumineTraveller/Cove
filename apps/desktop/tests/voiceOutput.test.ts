@@ -1,9 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PassThrough } from 'node:stream';
 import { voiceDeviceSession } from '../src/features/media/voice/voiceDevice';
 import { registerVoiceOutput } from '../electron/voice-output';
+
+test('WASAPI microphone queue stays bounded across jitter, packet changes, silence and reuse', {
+  skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 45000,
+}, t => {
+  const compiler = process.env.COVE_VOICE_CXX || process.env.COVE_NATIVE_CAPTURE_CXX ||
+    'C:\\Strawberry\\c\\bin\\g++.exe';
+  const dir = mkdtempSync(join(tmpdir(), 'cove-voice-test-'));
+  const file = join(dir, 'playout.exe');
+  t.after(() => rmSync(dir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50}));
+  const result = spawnSync(compiler, ['-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static',
+    fileURLToPath(new URL('./voicePlayoutNative.cpp', import.meta.url)), '-o', file],
+  { timeout: 30000, encoding: 'utf8', windowsHide: true });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  const run = spawnSync(file, [], { timeout: 10000, encoding: 'utf8', windowsHide: true });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+});
 
 const command = 'cove:voice:output';
 
@@ -89,6 +110,11 @@ test('member-specific device acknowledgement precedes playout and slots close in
   a.pcm();
   assert.equal(child.packets.length, count);
   next.pcm(960);
+  const longPacket = child.packets.at(-1)!;
+  assert.equal(longPacket.readUInt32LE(0), 5);
+  assert.equal(longPacket.length, 16 + 960 * 4);
+  assert.ok(!next.closed);
+  next.pcm(481);
   assert.ok(next.closed && !b.closed);
   f.mute();
   b.pcm();
@@ -211,7 +237,7 @@ test('device recovery is bounded and respects format changes, muted tracks and s
   session.stop();
   track.dispatchEvent(new Event('unmute'));
   t.mock.timers.tick(5000);
-  assert.equal(reports.length, 7, '20 ms audio cancels scheduled retries');
+  assert.equal(reports.length, 7, 'unsupported audio cancels scheduled retries');
   track.muted = true;
   session.ready();
   assert.equal(reports.length, 7);

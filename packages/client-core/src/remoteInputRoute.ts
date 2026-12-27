@@ -146,14 +146,14 @@ export class RemoteInputRoute {
     }
     // Buttons and wheels carry their own coordinates. Keyboard operations
     // can depend on hover, so preserve the last position before a key.
-    if (input.type === 'key') this.checkpoint();
+    if (input.type === 'key' || input.type === 'held') this.checkpoint();
     if (this.done) return false;
     this.clearMotion();
     const frame = { seq: ++this.seq, edge: ++this.edge, input };
     this.pending.push(frame);
     // One opportunistic copy on the already authorized signal connection.
     // Never wait for it, queue it behind chat, or duplicate the movement stream.
-    if (input.type !== 'wheel') {
+    if (input.type === 'key' || input.type === 'button') {
       const repair = setTimeout(() => {
         this.repairs.delete(frame.seq);
         if (this.active && frame.seq > this.acknowledged)

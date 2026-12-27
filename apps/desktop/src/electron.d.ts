@@ -76,10 +76,12 @@ interface CoveRemoteControlApi {
   supported: boolean;
   getWindowsAccess?(): Promise<CoveWindowsAccess>;
   reopenAsAdministrator?(): Promise<CoveReopenResult>;
-  setActive(sessionId: string | null): Promise<RemoteControlActivation>;
+  setActive(sessionId: string | null, desktopInput?: 1): Promise<RemoteControlActivation>;
   sendInput(sessionId: string, input: RemoteControlInput): Promise<boolean>;
   onEmergencyStop(listener: (reason?: string) => void): () => void;
-  setKeyboardCapture?(active: boolean): void;
+  setKeyboardCapture?(active: boolean, desktop?: boolean): void;
+  gameMouseReady?(): Promise<boolean>;
+  onMouseMode?(listener: (sessionId: string, relative: boolean) => void): () => void;
   onKeyboardInput?(listener: (input: RemoteKeyboardEvent) => void): () => void;
   onSystemShortcut?(listener: (shortcut: RemoteShortcutEvent) => void): () => void;
 }

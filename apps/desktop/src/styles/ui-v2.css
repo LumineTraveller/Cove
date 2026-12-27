@@ -3349,6 +3349,23 @@ body:has(.share-view:is(.screen-maximized, .application-fullscreen-view)) .cove-
   margin-left: 4px;
   color: var(--screen-yellow);
 }
+.video-surface:has(.remote-video-surface.game-mouse-active) .screen-fullscreen-exit {
+  visibility: hidden;
+}
+.remote-mouse-notice {
+  position: absolute;
+  z-index: 45;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: rgba(8, 13, 20, .86);
+  color: #f5f5f5;
+  font-size: 13px;
+  pointer-events: none;
+  text-align: center;
+}
 .share-status-bar {
   position: relative;
   z-index: 40;

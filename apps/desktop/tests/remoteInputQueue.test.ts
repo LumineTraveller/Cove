@@ -19,6 +19,36 @@ function queueHarness(t: TestContext, ready = true) {
   return { queue, writer, writes, failures, advance(ms: number) { now += ms; t.mock.timers.tick(ms); } };
 }
 
+test('signed motion totals survive coalescing, button checkpoints, wrap and desktop pause', t => {
+  const { queue, writes, failures } = queueHarness(t);
+  const move = (x: number) => queue.enqueue({ type:'pointer', relative:1, x, y: -x });
+  move(10); move(20); move(40);
+  queue.enqueue({ type:'button',button:'right',down:true,relative:1,x:50,y:-50 });
+  move(45);
+  queue.enqueue({ type:'wheel',relative:1,x:45,y:-45,deltaX:0,deltaY:120 });
+  for (let i=1;i<=5;i++) queue.acknowledge(i);
+  assert.deepEqual(writes.map(r=>[r.type,r.x,r.y]), [
+    ['pointer',10,-10], ['pointer',30,-30], ['button',10,-10], ['pointer',-5,5], ['wheel',0,0],
+  ]);
+  queue.setDesktopPaused(true);
+  move(0x7ffffffe);
+  queue.setDesktopPaused(false);
+  move(-0x7ffffffd);
+  assert.deepEqual([writes.at(-1).x,writes.at(-1).y],[5,-5]);
+  assert.deepEqual(failures, []);
+});
+
+test('a stale repeat never presses a released key, including after a missed up and a snapshot', t => {
+  const {queue,writes} = queueHarness(t);
+  const key = {type:'key',code:'KeyW',down:true} as const;
+  queue.enqueue(key);
+  queue.enqueue({type:'held',keys:[],buttons:0});
+  queue.enqueue({...key,repeatPress:1});
+  queue.enqueue(key);
+  for(let i=1;i<=3;++i) queue.acknowledge(i);
+  assert.deepEqual(writes.map(r=>[r.type,r.repeatPress]),[['key',undefined],['held',undefined],['key',undefined]]);
+});
+
 test('touch moves coalesce between edges and an interrupted hold cannot restart on resume', t => {
   const { queue, writes } = queueHarness(t);
   const finger = { id: 1, x: .3, y: .4 };

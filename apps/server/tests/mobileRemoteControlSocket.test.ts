@@ -17,7 +17,13 @@ function fixture() {
     data: {} as any,
     handlers: new Map<string, (...args: any[]) => void>(),
     on(event: string, fn: (...args: any[]) => void) {
-      this.handlers.set(event, fn);
+      // Socket.IO runs every listener, including independent disconnect
+      // cleanups for pending motion, mobile grants and mouse mode.
+      const previous = this.handlers.get(event);
+      this.handlers.set(event, previous ? (...args) => {
+        previous(...args);
+        fn(...args);
+      } : fn);
     },
     emit(event: string, payload: any) {
       messages.push({ to: id, event, payload });
@@ -130,6 +136,62 @@ function fixture() {
     register,
   };
 }
+
+test('only the approved PC sharer can report mouse mode to the controller, with no extra fields', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 10);
+  const f = fixture();
+  const event = 'remote-control:mouse-mode';
+  f.register(f.mobile, 'desktop', true, true);
+  f.register(f.desktop, 'desktop', true, false);
+  assert.ok(f.call(f.mobile, 'remote-control:request',
+    { roomId: 'room', sharerSocketId: 'desktop', desktopInput: 1 }).ok);
+  assert.ok(f.call(f.desktop, 'remote-control:respond',
+    { requestId: 'request', accepted: true, desktopInput: 1 }).ok);
+  const report = { sessionId: 'session', relative: true, name: 'ignored' };
+  f.call(f.stranger, event, report);
+  f.call(f.mobile, event, report);
+  f.call(f.desktop, event, { ...report, sessionId: 'stale' });
+  f.call(f.desktop, event, { ...report, relative: 1 });
+  f.call(f.desktop, event, report);
+  f.call(f.desktop, event, report);
+  f.call(f.desktop, event, { ...report, relative: false });
+  f.call(f.desktop, event, report);
+  f.call(f.desktop, event, { ...report, relative: false });
+  t.mock.timers.tick(100);
+  f.registry.stop('session', 'desktop');
+  f.call(f.desktop, event, report);
+  assert.deepEqual(f.messages.filter(m => m.event === event), [true, false].map(relative => ({
+    to: 'mobile', event, payload: { sessionId: 'session', relative },
+  })));
+});
+
+test('game input requires an approved, mutually capable desktop pair and never admits orphan repeats', () => {
+  for (const [controller, request, accept, enabled] of [
+    ['desktop', 1, 1, true], ['desktop', undefined, 1, false],
+    ['desktop', 1, true, false], ['mobile', 1, 1, false],
+  ] as const) {
+    const f = fixture();
+    f.register(f.mobile, controller, controller === 'desktop', true);
+    f.register(f.desktop, 'desktop', true, false);
+    assert.equal(f.call(f.mobile, 'remote-control:request', {
+      roomId: 'room', sharerSocketId: 'desktop', desktopInput: request,
+    }).ok,true);
+    assert.equal(f.call(f.desktop,'remote-control:respond',{
+      requestId:'request',accepted:true,desktopInput:accept,
+    }).ok,true);
+    const announcements=f.messages.filter(m=>m.event==='remote-control:started');
+    assert.deepEqual(announcements.map(m=>m.payload.desktopInput),enabled?[1,1]:[undefined,undefined]);
+    const send=(input:unknown,who=f.mobile)=>f.call(who,'remote-control:input',{sessionId:'session',input});
+    const move={type:'pointer',relative:1,x:-12,y:17}, held={type:'held',keys:[],buttons:0};
+    const key={type:'key',code:'KeyW',down:true};
+    send(move,f.stranger); send(move); send({...move,x:0.2}); send({...held,buttons:8});
+    send({...key,repeatPress:1}); send(key); send({...key,repeatPress:1}); send(held); send({...key,repeatPress:1});
+    send({...key,down:false});
+    assert.deepEqual(f.messages.filter(m=>m.event==='remote-control:input').map(m=>m.payload.input),
+      enabled?[move,key,{...key,repeatPress:1},held]:[key,{...key,down:false}]);
+  }
+});
 
 test('touch requires negotiated phone to Windows control and a valid contact sequence', () => {
   const first = { id: 31, x: .1, y: .2 };
