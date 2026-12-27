@@ -15,6 +15,7 @@ import { createVoiceService } from '../features/voice/voiceService';
 import { createMembershipService } from '../features/rooms/membershipService';
 import { createMuteService } from '../features/media/muteService';
 import { createControlService } from '../features/remote-control/controlService';
+import { RemoteQuicHub } from '../features/remote-control/remoteQuicHub';
 import { clearRemoteRequestExpirations } from '../features/remote-control/requestExpiration';
 import { createPresenceService } from '../features/sessions/presenceService';
 import { createCleanupService } from '../features/sessions/cleanupService';
@@ -40,7 +41,7 @@ import path from 'path';
 
 import fs from 'fs';
 
-import { initMediasoup, closeMediasoup, peers, createPeer } from '../features/media/ms';
+import { initMediasoup, closeMediasoup, peers, createPeer, MS_LISTEN_IP } from '../features/media/ms';
 import { createLobbyPresenceSnapshot } from '../features/sessions/presence';
 
 import { normalizeSoundpack } from '../features/soundpacks/soundpackNormalization';
@@ -62,6 +63,7 @@ export function createServerRuntime() {
   const app = express();
 
   const httpServer = createServer(app);
+  const remoteQuic = new RemoteQuicHub(MS_LISTEN_IP);
 
   app.use(cors({ origin: '*' }));
 
@@ -807,6 +809,7 @@ export function createServerRuntime() {
     stopRemoteControlForSocket,
     stopRemoteControlForRoom,
   } = createControlService({
+    remoteQuic,
     get io() {
       return io;
     },
@@ -1260,6 +1263,9 @@ export function createServerRuntime() {
       },
     });
     registerRemoteControlSocketHandlers({
+      remoteQuic,
+      userPlatforms,
+      broadcastRoomMembers,
       get socket() {
         return socket;
       },
@@ -1508,6 +1514,7 @@ export function createServerRuntime() {
   }
 
   async function stopServer(): Promise<void> {
+    remoteQuic.close();
     clearRemoteRequestExpirations(remoteControls);
     legacyNormalizationStopped = true;
     soundpackProcessing.abort();

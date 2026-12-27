@@ -20,11 +20,10 @@ test('Linux media queue sizes account for kernel overhead and only change UDP re
   for (const [value, requestMiB] of [['2', 1], ['4', 2], ['8', 4], ['-1', 1], ['64', 1], ['', 1]] as const) {
     const owner = {
       createWebRtcServer: (async ({ listenInfos }: T.WebRtcServerOptions) => {
-        const [udp, tcp] = listenInfos;
+        assert.deepEqual(listenInfos.map(info => info.protocol), ['udp']);
+        const [udp] = listenInfos;
         assert.equal(udp.recvBufferSize, requestMiB * 1024 ** 2);
         assert.equal(udp.sendBufferSize, undefined);
-        assert.equal(tcp.recvBufferSize, undefined);
-        assert.equal(tcp.sendBufferSize, undefined);
         return {} as T.WebRtcServer;
       }) as T.Worker['createWebRtcServer'],
     };
@@ -44,13 +43,12 @@ test('one shared media listener absorbs large UDP frames and only retries a reje
   }, '2');
   assert.equal(listener, opened);
   assert.equal(attempts.length, 2);
-  const [udp, tcp] = attempts[0].listenInfos;
+  assert.equal(attempts[0].listenInfos.length, 1);
+  const [udp] = attempts[0].listenInfos;
   assert.equal(udp.protocol, 'udp');
   assert.equal(udp.recvBufferSize, 1024 * 1024);
   assert.equal(udp.sendBufferSize, undefined);
-  assert.equal(tcp.protocol, 'tcp');
-  assert.equal(tcp.recvBufferSize, undefined);
-  assert.deepEqual(attempts[1].listenInfos, [{ ...udp, recvBufferSize: undefined }, tcp]);
+  assert.deepEqual(attempts[1].listenInfos, [{ ...udp, recvBufferSize: undefined }]);
   let binds = 0;
   await assert.rejects(openMediaListener({
     async createWebRtcServer() { binds++; throw new Error('address already in use'); },
@@ -80,7 +78,11 @@ test(`one screen can serve desktop and phone over ${separate ? 'dedicated' : 'le
       socket, io, voiceRooms, ...media,
       mediaRouter: {
         canConsume: router.canConsume.bind(router),
-        createWebRtcTransport: () => router.createWebRtcTransport({ listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', port: 0 }] }),
+        createWebRtcTransport: ({ enableUdp, enableTcp }) => {
+          assert.equal(enableUdp, true);
+          assert.equal(enableTcp, false);
+          return router.createWebRtcTransport({ listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', port: 0 }] });
+        },
       },
       endAnnotationSessionForSocket() {}, broadcastRoomMembers() {}, isSharingScreen: () => false,
       stopRemoteControlForSocket() {}, isSocketMuted: () => false,
@@ -102,6 +104,8 @@ test(`one screen can serve desktop and phone over ${separate ? 'dedicated' : 'le
   const request = async (client: typeof publisher, event: string, data: unknown) => {
     const reply = await client.timeout(8000).emitWithAck(event, data);
     assert.ok(!reply?.error, JSON.stringify(reply));
+    if (event === 'ms:create-transport')
+      assert.deepEqual(reply.iceCandidates.map((c: T.IceCandidate) => c.protocol), ['udp']);
     return reply;
   };
   const delay = 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';

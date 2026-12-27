@@ -1,4 +1,4 @@
-// Real Chromium/SFU regression with synthetic capture and an owned TCP/UDP proxy.
+// Real Chromium/SFU regression with synthetic capture and an owned UDP proxy.
 // Uses existing dependencies/builds. Never installs, publishes or touches devices.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,7 +9,7 @@ const { randomUUID } = require('node:crypto');
 // Workspace package dist files can change while lockfile/config hashes stay the
 // same. A fresh Vite optimizer cache is therefore required for every invocation.
 function createIceRestartRunLayout(runtime, protocol, soakSeconds, fixtureRunId = randomUUID()) {
-  if (!path.isAbsolute(runtime) || !['tcp','udp'].includes(protocol) || !Number.isInteger(soakSeconds) || soakSeconds < 0 || soakSeconds > 3600)
+  if (!path.isAbsolute(runtime) || protocol !== 'udp' || !Number.isInteger(soakSeconds) || soakSeconds < 0 || soakSeconds > 3600)
     throw new Error('Invalid ICE fixture layout');
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(fixtureRunId))
     throw new Error('Invalid ICE fixture run ID');
@@ -19,7 +19,8 @@ function createIceRestartRunLayout(runtime, protocol, soakSeconds, fixtureRunId 
 module.exports = { createIceRestartRunLayout };
 function runCli() {
 const root = path.resolve(__dirname, '..');
-const protocol=process.argv.includes('--udp')?'udp':'tcp';
+if(process.argv.includes('--tcp'))throw new Error('Cove media requires UDP');
+const protocol='udp';
 const acceptance=process.argv.includes('--acceptance');
 const extended=process.argv.includes('--extended');
 if(extended&&!acceptance)throw new Error('Extended cases require the isolated acceptance backend');
@@ -30,8 +31,8 @@ function portFlag(name,fallback){const arg=process.argv.find(value=>value.starts
 const rendererPort=portFlag('renderer-port',acceptance?55197:55193),mediaPort=portFlag('media-port',acceptance?41024:41020);
 const runtime = path.join(root, 'runtime',...(acceptance?['acceptance-20261023']:[]));
 fs.mkdirSync(runtime, { recursive: true });
-const resultPath = !acceptance&&protocol==='tcp'&&!soakSeconds?path.join(runtime,'ice-restart-integration-result.json'):path.join(runtime, `ice-restart-${protocol}${soakSeconds?'-soak':''}${extended?'-extended':''}-result.json`);
-const logPath = !acceptance&&protocol==='tcp'&&!soakSeconds?path.join(runtime,'ice-restart-browser.log'):path.join(runtime, `ice-restart-${protocol}${soakSeconds?'-soak':''}${extended?'-extended':''}-browser.log`);
+const resultPath = path.join(runtime, `ice-restart-udp${soakSeconds?'-soak':''}${extended?'-extended':''}-result.json`);
+const logPath = path.join(runtime, `ice-restart-udp${soakSeconds?'-soak':''}${extended?'-extended':''}-browser.log`);
 const children = [];
 let stopping = false;
 const log = fs.openSync(logPath, 'w');
@@ -49,7 +50,7 @@ function launch(command, args, env, ipc = false) {
 }
 const env = { ...process.env, COVE_TEST_NODE: process.execPath,
   COVE_QA_RENDERER_URL: 'http://127.0.0.1:'+rendererPort,
-  COVE_QA_PROTOCOL:protocol,COVE_QA_SOAK_SECONDS:String(soakSeconds),COVE_QA_RESULT_PATH:resultPath,
+  COVE_QA_SOAK_SECONDS:String(soakSeconds),COVE_QA_RESULT_PATH:resultPath,
   COVE_QA_EXTENDED:String(extended),
   COVE_QA_MEDIA_PORT:String(mediaPort),
   ...(acceptance?{COVE_QA_BACKEND_MODULE:path.join(root,'tooling/recovery-acceptance-backend.cjs')}:{}),

@@ -150,6 +150,16 @@ jobs:
           node --import tsx --test apps/server/tests/screenWorker.test.ts apps/server/tests/mediaNativeIntegration.test.ts
           if ($LASTEXITCODE -ne 0) { throw 'Testing the Windows forwarding worker failed' }
 
+      - name: Build remote input WebTransport helper
+        if: steps.versions.outputs.include_server == 'true'
+        shell: pwsh
+        run: |
+          npm run build:remote-quic -w cove-server
+          if ($LASTEXITCODE -ne 0) { throw 'Building the remote input helper failed' }
+          $env:COVE_REQUIRE_REMOTE_QUIC = '1'
+          node --import tsx --test apps/server/tests/remoteControl.test.ts packages/client-core/tests/remoteInputRoute.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Testing the remote input helper failed' }
+
       - name: Prepare server Visual C++ runtime
         if: steps.versions.outputs.include_server == 'true'
         shell: pwsh
@@ -168,6 +178,10 @@ jobs:
           npm run build:electron -w cove-server -- --publish never
           if ($LASTEXITCODE -ne 0) { throw 'Building Windows server release failed' }
           $unpacked = 'apps/server/dist-app/win-unpacked/resources/app.asar.unpacked'
+          $quic = 'dist/remote-webtransport/win32-x64/cove-remote-webtransport.exe'
+          if ((Get-FileHash -LiteralPath "apps/server/$quic" -ErrorAction Stop).Hash -cne (Get-FileHash -LiteralPath "$unpacked/$quic" -ErrorAction Stop).Hash) {
+            throw 'Packaged WebTransport helper differs from the compiled binary'
+          }
           $worker = 'dist/screen-worker/3.20.0/win32-x64/mediasoup-worker.exe'
           $expected = (Get-FileHash -LiteralPath "apps/server/$worker" -Algorithm SHA256 -ErrorAction Stop).Hash
           if ((Get-FileHash -LiteralPath "$unpacked/$worker" -Algorithm SHA256 -ErrorAction Stop).Hash -cne $expected) {

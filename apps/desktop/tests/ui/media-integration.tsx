@@ -41,7 +41,6 @@ if(av1SequenceFault||leadingAv1Metadata){
 const localPreviewEnabled=screenPerformanceLocalPreviewEnabled(params);
 const visiblePresentationEnabled=screenPerformanceVisiblePresentationEnabled(params);
 let floatingFixture:typeof import('./floating-viewer-fixture')|null=null;
-const proxyProtocol=params.get('iceProtocol')==='udp'?'udp':'tcp';
 const peerConnections=new Set<RTCPeerConnection>(),mediaTracks=new Set<MediaStreamTrack>();
 const NativePeerConnection=window.RTCPeerConnection;
 class ObservedPeerConnection extends NativePeerConnection{constructor(configuration?:RTCConfiguration){super(configuration);peerConnections.add(this);const close=this.close.bind(this);this.close=()=>{peerConnections.delete(this);close();};}}
@@ -121,9 +120,11 @@ for(const method of ['createSendTransport','createRecvTransport'] as const){
   const original=Device.prototype[method];
   Device.prototype[method]=function<TransportAppData extends MsTypes.AppData=MsTypes.AppData>(this:Device,options:MsTypes.TransportOptions<TransportAppData>){
     const proxy=Number(params.get('iceProxy'));
+    if (!options.iceCandidates.length || options.iceCandidates.some(c => c.protocol !== 'udp'))
+      throw new Error('Expected only UDP media candidates');
     const actual=method==='createRecvTransport'&&Number.isInteger(proxy)&&proxy>=1024&&proxy<=65535
-      ? {...options,iceCandidates:options.iceCandidates.filter(c=>c.protocol===proxyProtocol).map(c=>({...c,ip:'127.0.0.1',address:'127.0.0.1',port:proxy}))}
-      : av1Interoperability ? {...options,iceCandidates:options.iceCandidates.filter(candidate=>candidate.protocol==='udp')} : options;
+      ? {...options,iceCandidates:options.iceCandidates.map(c=>({...c,ip:'127.0.0.1',address:'127.0.0.1',port:proxy}))}
+      : options;
     const transport=original.bind(this)<TransportAppData>(actual);
     const record={transport,initialFragment:options.iceParameters.usernameFragment,restartCalls:0,changed:false,
       producers:[] as MsTypes.Producer[],consumers:[] as MsTypes.Consumer[]};
@@ -138,9 +139,10 @@ for(const method of ['createSendTransport','createRecvTransport'] as const){
 const iceQA={
   resources:()=>{pruneAudioTaps();for(const track of mediaTracks)if(track.readyState==='ended')mediaTracks.delete(track);for(let index=mediaTransports.length-1;index>=0;index--)if(mediaTransports[index].transport.closed)mediaTransports.splice(index,1);return {peerConnections:peerConnections.size,liveTracks:mediaTracks.size,liveTransports:mediaTransports.length,liveProducers:mediaTransports.reduce((n,r)=>n+r.producers.filter(p=>!p.closed).length,0),liveConsumers:mediaTransports.reduce((n,r)=>n+r.consumers.filter(c=>!c.closed).length,0),audioContexts:audioContexts.size,analysisTaps:audioTaps.length,timeouts:trackedTimeouts.size,intervals:trackedIntervals.size};},
   candidateDiagnostics:async()=>{const records=[];for(const r of mediaTransports){if(r.transport.closed)continue;const stats=await r.transport.getStats();records.push({direction:r.transport.direction,state:r.transport.connectionState,candidates:[...stats.values()].filter(s=>['local-candidate','remote-candidate','candidate-pair'].includes(s.type)).map(s=>({type:s.type,protocol:s.protocol,candidateType:s.candidateType,state:s.state,nominated:s.nominated,packetsSent:s.packetsSent,packetsReceived:s.packetsReceived,requestsSent:s.requestsSent,responsesReceived:s.responsesReceived,addressIsLoopback:typeof(s.address??s.ip)==='string'&&(s.address??s.ip).startsWith('127.')}))});}return records;},
-  selectedProtocols:async()=>{const selected=[];for(const r of mediaTransports){if(r.transport.closed)continue;const stats=await r.transport.getStats();for(const pair of stats.values())if(pair.type==='candidate-pair'&&(pair.nominated||pair.selected)&&pair.state==='succeeded'){const candidate=stats.get(pair.remoteCandidateId);selected.push({direction:r.transport.direction,protocol:candidate?.protocol});}}return selected;},
+  selectedProtocols:async()=>{const selected=[];for(const r of mediaTransports){if(r.transport.closed)continue;const stats=await r.transport.getStats();for(const pair of stats.values())if(pair.type==='candidate-pair'&&(pair.nominated||pair.selected)&&pair.state==='succeeded'){const candidate=stats.get(pair.remoteCandidateId);selected.push({id:r.transport.id,direction:r.transport.direction,protocol:candidate?.protocol});}}return selected;},
   snapshot:()=>mediaTransports.map(r=>({id:r.transport.id,direction:r.transport.direction,state:r.transport.connectionState,
     restartCalls:r.restartCalls,credentialsChanged:r.changed,
+    consumerKinds:r.consumers.filter(c=>!c.closed).map(c=>c.kind),
     producers:r.producers.filter(p=>!p.closed).map(p=>({id:p.id,paused:p.paused})),
     consumers:r.consumers.filter(c=>!c.closed).map(c=>c.id)})),
   decodedFrames:async()=>{let count=0;for(const r of mediaTransports){if(r.transport.closed||r.transport.direction!=='recv')continue;

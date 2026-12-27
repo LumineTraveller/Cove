@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { observeScreenVideoAge, screenAudioTargetMs, screenDeviceReserve, ScreenDelayRecovery, ScreenFrameCadence, ScreenInputRate, ScreenOutputClock, ScreenRefreshQueue, ScreenTimedFrames, ScreenTransit } from '../src/features/media/screen/screenFrameCadence';
-import { isScreenAudioPreroll, opusPacketSamples, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoRefresh } from '../src/features/media/screen/screenRtpTiming';
-import { awaitingScreenRepair, confirmInteractiveDisplay, guardScreenVideo, prepareScreenReceiver, screenOutputDelay, startInteractivePlayback, startScreenResync, startScreenSound, withScreenRecovery, type ScreenSound } from '../src/features/media/screen/screenInteractivePlayback';
+import { followPacedSound, observeScreenVideoAge, screenAudioTargetMs, screenDeviceReserve, ScreenDelayRecovery, ScreenFrameCadence, ScreenInputRate, ScreenOutputClock, ScreenRefreshQueue, ScreenTimedFrames, ScreenTransit } from '../src/features/media/screen/screenFrameCadence';
+import { isScreenAudioPreroll, opusPacketSamples, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoDecodeBudget, ScreenVideoRefresh } from '../src/features/media/screen/screenRtpTiming';
+import { ScreenSpeakerProbes, awaitingScreenRepair, confirmInteractiveDisplay, guardScreenVideo, prepareScreenReceiver, screenOutputDelay, startInteractivePlayback, startScreenResync, startScreenSound, withScreenRecovery, type ScreenSound } from '../src/features/media/screen/screenInteractivePlayback';
 
 test('decoder recovery is limited to a sustained, local hardware-to-software overload', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -167,6 +167,43 @@ class Frame {
   close() { this.closed++; }
 }
 
+test('repeated speaker failures share one cold retry across decoder generations', () => {
+  const history = new ScreenSpeakerProbes();
+  assert.equal(history.needsCheck(0), false);
+  history.opened(200);
+  assert.equal(history.wait(950), 0);
+  assert.equal(history.needsCheck(950), false);
+  history.opened(950);
+  assert.equal(history.wait(1_200), 3_750);
+  assert.equal(history.wait(4_950), 0);
+  assert.equal(history.needsCheck(4_950), true);
+  history.opened(5_000);
+  assert.equal(history.wait(5_500), 3_500);
+  assert.equal(history.needsCheck(16_000), false);
+  assert.equal(new ScreenSpeakerProbes().needsCheck(1_200), false);
+});
+
+test('one late 120 Hz burst retains the reference chain without extending steady decoding', () => {
+  function warm() {
+    const budget = new ScreenVideoDecodeBudget();
+    for (let i = 0; i <= 10; ++i) assert.ok(budget.accepts(i * 8, 0, 750));
+    return budget;
+  }
+  const fast = warm();
+  for (let i = 0; i < 27; ++i) assert.ok(fast.accepts(303 + i * .1, i, 750));
+  assert.equal(fast.accepts(308, 31, 750), false, 'the burst remains bounded');
+  assert.equal(fast.accepts(335, 21, 750), false, 'persistent backlog still retires the decoder');
+  for (const [pause, queue, ticks] of [[120, 0, 750], [330, 0, 750], [230, 6, 750], [230, 0, 21000]]) {
+    const other = warm();
+    assert.ok(other.accepts(80 + pause, queue, ticks));
+    assert.equal(other.accepts(81 + pause, 21, 750), false);
+  }
+  const cold = new ScreenVideoDecodeBudget();
+  cold.accepts(8, 0, 750);
+  cold.accepts(242, 0, 750);
+  assert.equal(cold.accepts(243, 21, 750), false);
+});
+
 test('one delayed frame train keeps a healthy high-rate display active without forcing slower sources to 120 Hz', () => {
   const signal = new ScreenInputRate();
   let now = 0;
@@ -185,6 +222,48 @@ test('one delayed frame train keeps a healthy high-rate display active without f
   assert.equal(window(35, 120, 210, true, false), false, 'display stalled');
   assert.equal(window(60, 120, 0, true, false), false);
   assert.equal(window(60, 120, 500), false, 'suspension');
+});
+
+test('a primed high-rate decoder keeps its clock through audio recovery and stops on teardown', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let measured: number | undefined = 58;
+  const updates: number[] = [];
+  const end = followPacedSound(80, () => measured, () => 75, value => updates.push(value));
+  t.mock.timers.tick(200);
+  measured = undefined;
+  for (let i = 0; i < 4; ++i) t.mock.timers.tick(200);
+  assert.deepEqual(updates, [58]);
+  t.mock.timers.tick(200);
+  measured = 43;
+  t.mock.timers.tick(200);
+  measured = Infinity;
+  t.mock.timers.tick(200);
+  end();
+  measured = 66;
+  t.mock.timers.tick(1000);
+  assert.deepEqual(updates, [58, 75, 43]);
+});
+
+test('a shared outage cannot force a warm decoder swap on the empty original', () => {
+  const rate = new ScreenInputRate();
+  assert.equal(rate.shouldRestore(2000, 1800, 1802, false), false);
+  assert.equal(rate.shouldRestore(2000, 1800, 1985, false), true);
+  assert.equal(rate.shouldRestore(2000, 1900, 1985, false), false);
+  assert.equal(rate.shouldRestore(2300, 1800, 1802, false), true);
+  assert.equal(rate.shouldRestore(2110, 1800, 2100, true), false);
+  assert.equal(rate.shouldRestore(2140, 1800, 2100, true), true);
+});
+
+test('a hardware pacing path yields only to a consistently faster live primary decoder', () => {
+  const rate = new ScreenInputRate();
+  assert.equal(rate.preferPrimary(60, 30, 500, true), false);
+  assert.equal(rate.preferPrimary(60, 59, 500, true), false);
+  assert.equal(rate.preferPrimary(60, 10, 500, true), false);
+  assert.equal(rate.preferPrimary(60, 8, 500, false), false);
+  assert.equal(rate.preferPrimary(20, 10, 500, true), false);
+  assert.equal(rate.preferPrimary(60, 40, 500, true), false);
+  assert.equal(rate.preferPrimary(60, 45, 500, true), true);
+  assert.equal(rate.preferPrimary(60, 45, 500, true), false);
 });
 
 test('regular pacing needs matching input windows and surplus display ticks', () => {
@@ -252,6 +331,35 @@ test('a burst hands back to the live element without leaking queued pictures', (
   fresh.close();
   queue.reset();
   assert.equal(fresh.closed, 1);
+});
+
+test('the paced native reserve counts once and a slow sink retains its full prefill', () => {
+  for (const [goal, budget, fast] of [[78, 20, true], [100, 20, false], [78, 0, false]] as const) {
+    const cadence = new ScreenFrameCadence<Frame>(goal, budget);
+    const first = new Frame(1);
+    cadence.push(first, 0);
+    const shown = cadence.take(42);
+    if (fast) assert.equal(shown, first);
+    else {
+      assert.equal(shown, undefined);
+      assert.equal(cadence.take(58.4), first);
+    }
+    first.close();
+  }
+});
+
+test('a shrinking output clock can prewarm a correction while the original still has a burst reserve', () => {
+  const run = (goals: number[], held = 32) => {
+    const delay = new ScreenDelayRecovery();
+    return goals.map((goal, i) => {
+      delay.observeQueue(held, i * 200);
+      return delay.needsCorrection(69, goal, i * 200);
+    });
+  };
+  assert.deepEqual(run([61, 60, 59, 58]), [false, false, false, true]);
+  assert.deepEqual(run([61, 60, 60, 60]), [false, false, false, false]);
+  assert.deepEqual(run([61, 60, 59, 58], 5), [false, false, false, false]);
+  assert.deepEqual(run([61, 60, 59, 58], 55), [false, false, false, false]);
 });
 
 test('device timing is bounded and a slow device can prime two more real frames', () => {
@@ -1299,6 +1407,25 @@ test('standby copies follow the rendered stereo clock and never consume addition
   send(.5);
   for (let i = 0; i < 4; ++i) block();
   assert.equal(sent.length, 2);
+});
+
+test('standby positions identify the exact unplayed sample and cannot survive starvation', () => {
+  const { processor, send, block, select } = soundFixture();
+  const through: number[] = [];
+  processor.input.postMessage = (data: any) => { if (data?.cover) through.push(data.through); };
+  processor.port.onmessage({ data: { webClock: 10_000 } });
+  processor.input.onmessage({ data: {
+    stereo: new Float32Array(960).fill(.125), packet: 100, receivedAt: 9876,
+  } });
+  processor.input.onmessage({ data: { stereo: new Float32Array(960).fill(.5), packet: 101 } });
+  select();
+  for (let i = 0; i < 4; ++i) block();
+  assert.deepEqual(through, [101 * 480]);
+  for (let i = 0; i < 4; ++i) block();
+  assert.equal(through.at(-1), 0);
+  send(.25); send(.25);
+  for (let i = 0; i < 4; ++i) block();
+  assert.equal(through.at(-1), 0, 'no new decoder stamp');
 });
 
 test('an unavailable standby port cannot interrupt the live worklet', () => {

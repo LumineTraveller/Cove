@@ -34,6 +34,11 @@ class ScreenOutputPressure {
     let baseline = Infinity;
     for (let n = 9; n < size; ++n) baseline = Math.min(baseline, this.ring[(i - n) % size]);
     if (phase - baseline < 19) return false;
+    // A 70–100 ms interruption can release a batch of intact packets.
+    // If two 10 ms slots arrived in <=10 ms the queue is already draining.
+    // Keep watching the next packet. A plateau or a ramp still retires the
+    // optional sink, even when it follows the same interruption.
+    if (this.ring[(i - 2) % size] - phase >= 10) return false;
     let recent = 0, early = 0, warm = 0, deep = 0, peak = 0;
     let sustained = true;
     for (let n = 0; n < 9; ++n) {
@@ -87,6 +92,8 @@ export function registerScreenAudioOutput(
     let stable = false;
     let selected = false;
     let lastPacket = Date.now();
+    let burstUntil = 0;
+    let burstBlocks = 0;
     let lastReport = lastPacket;
     const active: Session = { owner, id, close, write };
     session = active;
@@ -122,13 +129,25 @@ export function registerScreenAudioOutput(
         // A delayed standby block must not stall the primary output.
         if (!selected || !(sample instanceof Float32Array) || sample.length !== PACKET_FLOATS ||
             typeof at !== 'number' || !Number.isFinite(at) || at < now - 10 || at > now + 220 ||
-            child.stdin.writableLength > PACKET_BYTES * 2) return;
-        bytes = header(5, 0, at, sample);
+            child.stdin.writableLength > PACKET_BYTES * (now < burstUntil ? burstBlocks + 2 : 2)) return;
+        const through = typeof reference === 'number' && Number.isSafeInteger(reference) && reference > 0 &&
+          reference < 0xffffffff && reference <= sent * 480 && reference >= (sent - 32) * 480 ? reference : 0;
+        bytes = header(5, through, at, sample);
       } else if (command === 'pcm') {
         if (!awake) return;
         if (!(sample instanceof Float32Array) || sample.length !== PACKET_FLOATS ||
             typeof at !== 'number' || !Number.isFinite(at) || now - at > 100 || now - at < -10 ||
             sent >= 0xffffffff) return close();
+        // An intact 10 ms Opus stream can catch up in one JS task. The
+        // normal four-block pipe guard must not kill the sink halfway
+        // through that task. Only repay time that has actually elapsed
+        // on a previously flowing, drained pipe. A slow writer never
+        // qualifies and all extra credit expires within one callback.
+        const elapsed = now - lastPacket;
+        if (sent >= 24 && elapsed >= 28 && elapsed <= 125 && child.stdin.writableLength <= PACKET_BYTES) {
+          burstUntil = now + 10;
+          burstBlocks = Math.min(10, Math.floor(elapsed / 10) - 1);
+        }
         bytes = header(1, sent++, at, sample);
         lastPacket = now;
         if (!warned && pressure.observe(at) && selected) {
@@ -144,7 +163,7 @@ export function registerScreenAudioOutput(
           const { packet, playedAt } = (reference ?? {}) as { packet?: unknown; playedAt?: unknown };
           if (typeof packet !== 'number' || !Number.isSafeInteger(packet) || packet < 0 ||
               packet >= sent || sent - packet > 48 || typeof playedAt !== 'number' ||
-              !Number.isFinite(playedAt) || playedAt < now - 420 || playedAt > now + 200) return close();
+              !Number.isFinite(playedAt) || playedAt < now - 420 || playedAt > now + 260) return close();
           // One complete command. The endpoint aligns its read cursor to
           // this exact worklet packet before the fade begins.
           selected = true;
@@ -162,7 +181,8 @@ export function registerScreenAudioOutput(
       const pending = child.stdin.writableLength;
       const drained = written - pending;
       const reserved = (Number(latestStandby >= drained) + Number(previousStandby >= drained)) * PACKET_BYTES;
-      if (!child.stdin.writable || pending - reserved >= 4 * PACKET_BYTES) return close();
+      const limit = 4 + (now < burstUntil ? burstBlocks : 0);
+      if (!child.stdin.writable || pending - reserved >= limit * PACKET_BYTES) return close();
       if (command === 'cover') {
         previousStandby = latestStandby;
         latestStandby = written;
@@ -174,7 +194,7 @@ export function registerScreenAudioOutput(
     port.on('message', ({ data }) => {
       if (session !== active) return;
       try {
-        if (data?.cover) write('cover', data.cover, data.at);
+        if (data?.cover) write('cover', data.cover, data.at, data.through);
         else write('pcm', data?.stereo, data?.receivedAt);
       } catch { close(); }
     });

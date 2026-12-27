@@ -1,6 +1,12 @@
 const ZERO_COPY_CAPTURE = 'ZeroCopyDesktopCapture';
 const MF_SOFTWARE_RATE_CONTROL = 'MediaFoundationUseSoftwareRateCtrl';
 
+// The screen transport's ALR pacer has its own queue limit in Chromium 152.
+// Drain a frame burst at 1.35x the current estimate. Leave bitrate allocation,
+// loss feedback and the ALR detection thresholds to the sender.
+export const SCREEN_FIELD_TRIALS = 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
+  'WebRTC-ProbingScreenshareBwe/1.35,70,80,40,-60,3/';
+
 interface ScreenCaptureFeatureOptions {
   platform: string;
   chromiumVersion: string | undefined;

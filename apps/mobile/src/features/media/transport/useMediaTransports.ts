@@ -1,11 +1,12 @@
 import { useCallback, useRef } from 'react';
+import { rememberScreenRouter } from '../screen/mobileScreenEncoding';
 import { screenWatchError } from '../screen/screenWatchError';
 
 import type { Socket } from 'socket.io-client';
 import { Device } from 'mediasoup-client';
 import type { ScreenPlaybackSelection } from '@cove/contracts';
 import { getScreenDecoderLimits } from '../screen/screenPlaybackNative';
-import type { IceRecoveryRegistration } from '@cove/client-core';
+import { udpMediaOptions, type IceRecoveryRegistration } from '@cove/client-core';
 
 import { MediaStream, MediaStreamTrack } from 'react-native-webrtc';
 
@@ -107,6 +108,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
     const device = await Device.factory();
     await device.load({ routerRtpCapabilities: capabilities });
     ensureCurrent();
+    rememberScreenRouter(device, capabilities);
     deviceRef.current = device;
 
     // Send and receive transports are independent; do not serialize two RTTs.
@@ -119,7 +121,9 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
       }),
     ]);
     ensureCurrent();
-    const outgoing = device.createSendTransport(sendParams as never);
+    const sendOptions = udpMediaOptions(sendParams);
+    const recvOptions = udpMediaOptions(recvParams);
+    const outgoing = device.createSendTransport(sendOptions as never);
     outgoing.on('connect', ({ dtlsParameters }, resolve, reject) => {
       emitAsync(socket, 'ms:connect-transport', {
         transportId: outgoing.id,
@@ -151,7 +155,7 @@ export function useMediaTransports(deps: UseMediaTransportsDependencies) {
     sendTransport.current = outgoing;
 
     ensureCurrent();
-    const incoming = device.createRecvTransport(recvParams as never);
+    const incoming = device.createRecvTransport(recvOptions as never);
     incoming.on('connect', ({ dtlsParameters }, resolve, reject) => {
       emitAsync(socket, 'ms:connect-transport', {
         transportId: incoming.id,

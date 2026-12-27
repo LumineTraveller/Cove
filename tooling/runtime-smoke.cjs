@@ -27,7 +27,8 @@ async function main(){
   const joined=await request(socket,'room:join',roomId);assert.equal(joined.ok,true);
   const capabilities=await request(socket,'ms:capabilities');assert.ok(capabilities.codecs.some(codec=>codec.mimeType==='audio/opus'));
   assert.ok(capabilities.codecs.some(codec=>codec.mimeType==='video/AV1'));
-  const transport=await request(socket,'ms:create-transport',{direction:'recv'});assert.ok(transport.id);assert.ok(transport.iceCandidates.length);
+  const transport=await request(socket,'ms:create-transport',{direction:'recv'});assert.ok(transport.id);
+  assert.deepEqual(transport.iceCandidates.map(candidate=>candidate.protocol),['udp']);
   socket.disconnect();
   await new Promise(resolve=>setTimeout(resolve,100));
   if(process.argv.includes('--hold')){

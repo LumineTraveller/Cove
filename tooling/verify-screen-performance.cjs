@@ -2,7 +2,7 @@
 // Existing double-Chromium/product-hook/SFU fixture, with an independent profile,
 // Vite cache and loopback backend for each bounded performance measurement.
 const fs=require('node:fs'),path=require('node:path'),{pathToFileURL}=require('node:url');
-const {spawn}=require('node:child_process'),dgram=require('node:dgram'),net=require('node:net');
+const {spawn}=require('node:child_process'),dgram=require('node:dgram');
 const crypto=require('node:crypto');
 const {cleanupOwnedTraceExports}=require('./analyze-screen-performance-trace.cjs');
 const {nativePerformanceEnabled,nativePerformancePaths,performanceDisplaySleepPrevention}=require('./screen-performance-native.cjs');
@@ -24,30 +24,23 @@ function logged(executable,args,env,file,{windowsHide=true}={}){const fd=fs.open
 async function port(){
   let lastCode='unavailable';
   for(let attempt=0;attempt<32;attempt++){
-    const udp=dgram.createSocket('udp4'),tcp=net.createServer();
+    const udp=dgram.createSocket('udp4');
     try{
-      // Start with a TCP-assigned port: Windows can repeatedly allocate a UDP
-      // ephemeral port inside a TCP-excluded range. Probe the other protocol
-      // while holding the first, without changing exclusions or socket policy.
-      // TCP/UDP reservations differ. Windows can hand out a sequential TCP
-      // block reserved for UDP for all 32 attempts; after eight OS choices,
-      // spread candidates across the user-port range and still probe both.
+      // Only the UDP reservation matters for the media listener.
       const candidate=attempt<8?0:crypto.randomInt(49152,65336);
-      await new Promise((resolve,reject)=>{tcp.once('error',reject);tcp.listen({port:candidate,host:'127.0.0.1',exclusive:true},resolve);});
-      const value=tcp.address().port;
+      await new Promise((resolve,reject)=>{udp.once('error',reject);udp.bind({port:candidate,address:'127.0.0.1',exclusive:true},resolve);});
+      const value=udp.address().port;
       // The real SFU worker reserves the configured base + 1 through base +
       // 200 (apps/server/src/features/media/ms.ts). A valid ephemeral base
       // above 65335 would make createWorker reject its settings before capture.
       if(!Number.isInteger(value)||value<1||value>65535-200){lastCode='invalid_worker_port_range';continue;}
-      await new Promise((resolve,reject)=>{udp.once('error',reject);udp.bind({port:value,address:'127.0.0.1',exclusive:true},resolve);});
       return value;
     }catch(error){lastCode=/^[A-Z0-9_]{1,40}$/.test(error?.code??'')?error.code:'bind_failed';}
     finally{
-      await Promise.all([new Promise(resolve=>{try{udp.close(()=>resolve());}catch{resolve();}}),
-        new Promise(resolve=>{try{tcp.close(()=>resolve());}catch{resolve();}})]);
+      await new Promise(resolve=>{try{udp.close(()=>resolve());}catch{resolve();}});
     }
   }
-  throw Error('No loopback port available for both TCP and UDP after 32 probes ('+lastCode+')');
+  throw Error('No loopback UDP port available after 32 probes ('+lastCode+')');
 }
 async function main(){
   performanceDemandOptions();

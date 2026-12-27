@@ -1,11 +1,22 @@
 package com.covemobile
 
+import android.view.MotionEvent
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 
 class MainActivity : ReactActivity() {
+
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    ShareTouches.local(window.decorView, event)
+    return super.dispatchTouchEvent(event)
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    if (!hasFocus) ShareTouches.clear()
+    super.onWindowFocusChanged(hasFocus)
+  }
 
   /**
    * Returns the name of the main component registered from JavaScript. This is used to schedule

@@ -7,6 +7,7 @@ export interface MobileDiagnosticsInput {
   stats: { send: unknown; receive: unknown; screenSend: unknown };
   server: unknown;
   screenEncoder?: unknown;
+  screenSendHistory?: unknown;
   screenReceive?: ScreenReceiveDiagnostics;
   recovery?: unknown;
 }
@@ -31,6 +32,7 @@ export interface MobileDiagnosticReport {
   samples: DiagnosticSample[];
   server: unknown;
   screenEncoder?: ScreenEncodingDiagnostics;
+  screenSendHistory?: Record<string, number>[];
   screenReceive?: ScreenReceiveDiagnostics;
   metricDefinitions?: typeof MEDIA_TIMING_DEFINITIONS;
   recovery?: RecoveryDiagnosticReport;
@@ -60,6 +62,10 @@ const numericKeys = new Set([
   'totalInterFrameDelay',
   'freezeCount',
   'totalEncodeTime',
+  'totalPacketSendDelay',
+  'elapsedMs',
+  'sourceFrames',
+  'frames',
   'keyFramesDecoded',
   'keyFramesEncoded',
   'nackCount',
@@ -177,6 +183,8 @@ function safeScreenEncoder(
   const input = value as Record<string, unknown>;
   const reasons = [
     'hardware-h264',
+    'software-h264',
+    'hardware-alternative',
     'hardware-unavailable',
     'hardware-profile-incompatible',
     'capability-unavailable',
@@ -331,6 +339,11 @@ export function normalizeMobileDiagnostics(
       sharing: input.stage?.sharing === true,
     },
     samples,
+    ...(input.stage?.sharing && Array.isArray(input.screenSendHistory) && input.screenSendHistory.length
+      ? { screenSendHistory: input.screenSendHistory.slice(-20)
+            .filter(row => row && typeof row === 'object' && Number.isFinite(row.elapsedMs))
+            .map(row => numericValues(row) as Record<string, number>) }
+      : {}),
     server: safeServer(input.server),
     ...(input.screenReceive ? { screenReceive: input.screenReceive } : {}),
     ...(input.recovery ? { recovery: normalizeRecoveryDiagnostics(input.recovery) } : {}),
@@ -338,6 +351,41 @@ export function normalizeMobileDiagnostics(
       ? { screenEncoder: safeScreenEncoder(input.screenEncoder) }
       : {}),
   };
+}
+/** A short aggregate still covers scrolling before the user reopens Cove. */
+export function recentScreenSend(report?: MobileDiagnosticReport) {
+  const rows = report?.screenSendHistory;
+  if (!rows || rows.length < 2) return;
+  const first = rows[0], last = rows[rows.length - 1];
+  const seconds = (last.elapsedMs - first.elapsedMs) / 1000;
+  const delta = (key: string) => last[key] - first[key];
+  const fps = (key: string) => Number.isFinite(delta(key)) && delta(key) >= 0
+    ? delta(key) / seconds : undefined;
+  if (!(seconds > 0) || !(delta('framesEncoded') > 0)) return;
+  return {
+    seconds: Math.round(seconds),
+    source: fps('sourceFrames'),
+    encoded: fps('framesEncoded'),
+    sent: fps('framesSent'),
+    encodeMs: delta('totalEncodeTime') >= 0
+      ? 1000 * delta('totalEncodeTime') / delta('framesEncoded') : undefined,
+    queueMs: delta('packetsSent') > 0 && delta('totalPacketSendDelay') >= 0
+      ? 1000 * delta('totalPacketSendDelay') / delta('packetsSent') : undefined,
+  };
+}
+export function screenSendLimit(
+  reason: DiagnosticSample['qualityLimitationReason'],
+  recent: ReturnType<typeof recentScreenSend>,
+) {
+  if (reason === 'bandwidth') return '带宽受限';
+  if (reason === 'cpu') return 'CPU 负载';
+  if (recent && recent.seconds >= 3 && (recent.encoded ?? 0) < 29 && (recent.encodeMs ?? 0) > 1000 / 30)
+    return '平均编码耗时超过 33.3 ms／帧';
+  if (recent && recent.seconds >= 3 && (recent.queueMs ?? 0) > 1000 / 30)
+    return '发送队列积压';
+  if (recent?.source !== undefined && recent.source < 28 && (recent.encoded ?? 0) >= recent.source - 1)
+    return '输入帧率低于目标';
+  return reason === 'other' ? '其他' : reason === 'none' ? '未检测到' : '未提供';
 }
 export function videoDiagnosticSample(report: MobileDiagnosticReport) {
   if (report.stage.sharing)

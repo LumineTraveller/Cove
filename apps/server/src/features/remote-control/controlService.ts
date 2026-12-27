@@ -1,4 +1,5 @@
 import { Server } from 'socket.io';
+import type { RemoteQuicHub } from './remoteQuicHub';
 import { cancelRemoteRequestExpiration } from './requestExpiration';
 import { setScreenRemoteControlActive } from '../media/screenPublication';
 
@@ -16,10 +17,12 @@ export interface CreateControlServiceDependencies {
     any
   >;
   readonly remoteControls: RemoteControlRegistry;
+  readonly remoteQuic?: RemoteQuicHub;
 }
 
 export function createControlService(deps: CreateControlServiceDependencies) {
   function emitRemoteControlStopped(session: RemoteControlSession, reason: string) {
+    deps.remoteQuic?.end(session);
     setScreenRemoteControlActive(deps.io, session, false);
     const payload = { sessionId: session.sessionId, reason };
     deps.io.to(session.controllerSocketId).emit('remote-control:stopped', payload);

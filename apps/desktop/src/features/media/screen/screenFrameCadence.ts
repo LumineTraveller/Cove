@@ -34,6 +34,26 @@ export class ScreenInputRate {
   private largest = 0;
   private extended = false;
   private candidate?: ScreenRefreshRate;
+  private slowerWindows = 0;
+
+  // A hardware support query cannot predict contention after another
+  // decoder starts. Compare independent inputs, never the paced output
+  // against a nominal target on a variable-rate or stalled source.
+  preferPrimary(original: number, replacement: number, elapsed: number, selected: boolean) {
+    const slower = selected && elapsed >= 450 && elapsed <= 1_000 &&
+      original * 1_000 >= 100 * elapsed && replacement < original * .87;
+    this.slowerWindows = slower ? this.slowerWindows + 1 : 0;
+    if (this.slowerWindows < 2) return false;
+    this.slowerWindows = 0;
+    return true;
+  }
+
+  shouldRestore(tick: number, replacement: number, original: number, timed: boolean) {
+    const idle = tick - replacement;
+    if (timed) return idle > 320;
+    const progressing = original > replacement + 35 && tick - original < 80;
+    return idle > 140 && (progressing || idle > 420);
+  }
 
   // Require two consistent windows before leaving native presentation.
   // A partial startup window at 120 FPS may otherwise look like 30/60 FPS.
@@ -140,9 +160,14 @@ export class ScreenFrameCadence<T extends { close(): void }> {
   private windowStart = 0;
   private readonly prefill: number;
   private feedback?: { difference: number; at: number };
+  private readonly hasClock: boolean;
 
-  constructor(targetAgeMs?: number) {
-    this.prefill = targetAgeMs !== undefined && targetAgeMs > 60 ? 7 : PREFILL_FRAMES;
+  constructor(targetAgeMs?: number, nativeReserveMs = 0) {
+    // Do not charge a second full prefill for frames already waiting in
+    // the native receiver. Keep the original five-frame burst reserve.
+    this.hasClock = targetAgeMs !== undefined;
+    const upstream = Number.isFinite(nativeReserveMs) ? Math.max(0, Math.min(35, nativeReserveMs)) : 0;
+    this.prefill = targetAgeMs !== undefined && targetAgeMs - upstream > 60 ? 7 : PREFILL_FRAMES;
   }
 
   followAudio(difference: number, now: number) {
@@ -185,7 +210,8 @@ export class ScreenFrameCadence<T extends { close(): void }> {
           ? sync.difference > deadband && mean < 8 + extra && this.pending.length <= 8 + extra
           : mean < PREFILL_FRAMES - 1.25 && this.pending.length < PREFILL_FRAMES;
         const shorten = sync
-          ? sync.difference < -deadband && mean > 3.7 && this.pending.length >= 3
+          ? sync.difference < -(correcting || !this.hasClock ? deadband : 6) &&
+              mean > 3.7 && this.pending.length >= 3
           : mean >= PREFILL_FRAMES + 1 && this.pending.length > PREFILL_FRAMES;
         const adjustment = fullRate && extend ? HIGH_RATE_PERIOD / 2 : shorten ? -HIGH_RATE_PERIOD / 2 : 0;
         this.deadline += adjustment;
@@ -409,6 +435,13 @@ export class ScreenDelayRecovery {
   private localAt = -Infinity;
   private localHold = 0;
 
+  private shrinking = 0;
+  private lastGoal?: number;
+  private lastGoalAt = -Infinity;
+
+  priming(now: number) {
+    this.startedAt = now;
+  }
   private softwareAt = -Infinity;
   private softwareLate = 0;
 
@@ -446,15 +479,26 @@ export class ScreenDelayRecovery {
     // Restarting the decoder cannot remove time spent in our own pacing
     // queue. Exclude its adjustable portion before requesting a keyframe.
     // Keep two periods of protection and expire this estimate on stalls.
-    if (!ordinary && now >= this.localAt && now - this.localAt < 400)
-      ageMs -= Math.max(0, this.localHold - 2 * HIGH_RATE_PERIOD);
+    const recent = !ordinary && now >= this.localAt && now - this.localAt < 400;
+    // A fast audio endpoint catches up gradually. When the native jitter
+    // buffer alone would consume the new budget, warm the replacement
+    // while the local queue can still absorb the keyframe, not after it
+    // has emptied. A stationary clock or a single spike cannot qualify.
+    const draining = recent && this.localHold >= 3 * HIGH_RATE_PERIOD && this.localHold < 60 &&
+      now > this.lastGoalAt && now - this.lastGoalAt <= 600 &&
+      this.lastGoal !== undefined && this.lastGoal - goalMs >= .15 && goalMs < 70 &&
+      ageMs > goalMs + 6 && ageMs - this.localHold + 4 * HIGH_RATE_PERIOD >= goalMs + 7;
+    this.lastGoalAt = now;
+    this.lastGoal = goalMs;
+    this.shrinking = draining && now >= this.cooldownUntil ? this.shrinking + 1 : 0;
+    if (recent) ageMs -= Math.max(0, this.localHold - 2 * HIGH_RATE_PERIOD);
     // Some receivers do not honour an increased jitter target. Give native
     // playback three full medians to follow the clock before replacing it.
     if (ordinary && now >= this.cooldownUntil && ageMs <= goalMs - 26) this.early++;
     else this.early = 0;
     if (now < this.cooldownUntil || ageMs < goalMs + 26) this.late = 0;
     else this.late++;
-    if (this.early < 3 && this.late < 2 && !(this.late === 1 && ageMs >= goalMs + 60)) return false;
+    if (this.shrinking < 3 && this.early < 3 && this.late < 2 && !(this.late === 1 && ageMs >= goalMs + 60)) return false;
     this.startedAt = now;
     return true;
   }
@@ -470,7 +514,9 @@ export class ScreenDelayRecovery {
     // A transient fault after successful decoding must not pin the viewer
     // back to the late native stream. Cold failures retain the full backoff.
     this.stable = this.late = this.early = 0;
-    this.softwareLate = 0;
+    this.softwareLate = this.shrinking = 0;
+    this.lastGoal = undefined;
+    this.lastGoalAt = -Infinity;
     this.localAt = -Infinity;
     if (this.startedAt === undefined) return;
     const warm = now - this.startedAt >= 5_000;
@@ -481,6 +527,33 @@ export class ScreenDelayRecovery {
 
 function clockSink(context: AudioContext) {
   return (context as AudioContext & { sinkId?: unknown }).sinkId;
+}
+
+/** A primed high-rate decoder has its own RTP clock. A sound-device
+ * re-prime must not tear it down or strand it on an old video buffer.
+ * Hold the last measured target for a short gap, then follow the selected
+ * output's estimate until fresh packet timestamps are available. */
+export function followPacedSound(
+  initial: number,
+  read: () => number | undefined,
+  estimate: () => number | undefined,
+  update: (goal: number) => void,
+) {
+  let goal = initial;
+  let misses = 0;
+  const valid = (x: number | undefined): x is number =>
+    x !== undefined && Number.isFinite(x) && x > 0 && x <= 250;
+  const timer = setInterval(() => {
+    const age = read();
+    if (valid(age)) misses = 0;
+    else if (++misses < 5) return;
+    const next = valid(age) ? age : estimate();
+    if (valid(next) && Math.abs(next - goal) >= 1) {
+      goal = next;
+      update(next);
+    }
+  }, 200);
+  return () => clearInterval(timer);
 }
 
 export type PlayoutStamp = { sampleTime: number; receivedAt: number; samples: number };

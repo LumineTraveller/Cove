@@ -1,29 +1,64 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
+  Alert,
+  AppState,
+  Linking,
+  NativeModules,
   ScrollView,
   Switch,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SharingModal as Modal } from '../../../components/SharingModal';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ScreenShare, X } from 'lucide-react-native';
+import { Activity, ScreenShare, X } from 'lucide-react-native';
 import type { useMobileScreenShare } from '../../media/screen/useMobileScreenShare';
 import { SCREEN_CAPTURE_SCALES } from '../../media/screen/screenCaptureSettings';
 import { useScreenSharingPreferences } from '../../media/screen/useScreenSharingPreferences';
+import { phoneControlAvailable, supportsPhoneControl } from '../../remote-control/usePhoneControl';
 import { useCoveTheme } from '../../settings/ThemeProvider';
 import { useRoomStyles } from './roomStyles';
 
 export function ScreenShareControls({
   media,
+  onDiagnostics,
 }: {
+  onDiagnostics?: () => void;
   media: ReturnType<typeof useMobileScreenShare> & { inVoice: boolean };
 }) {
   const { colors } = useCoveTheme();
   const styles = useRoomStyles();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [allowControl, setAllowControl] = useState(false);
+  const [preferSoftwareAvc, setPreferSoftwareAvc] = useState(false);
+  const [openingSettings, setOpeningSettings] = useState(false);
+  const [controlError, setControlError] = useState('');
+  const [systemTaps, setSystemTaps] = useState(false);
+  useEffect(() => {
+    if (!settingsOpen || !NativeModules.CoveRemoteReceiver?.systemTouchDots) return;
+    let active = true;
+    const refresh = () => {
+      void NativeModules.CoveRemoteReceiver.systemTouchDots().then((on: boolean) => {
+        if (active) setSystemTaps(on);
+      }).catch(() => {});
+    };
+    refresh();
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') refresh();
+    });
+    return () => { active = false; listener.remove(); };
+  }, [settingsOpen]);
+  const openTaps = () => {
+    Alert.alert('系统触摸提示', '在开发者选项中切换「显示点按操作」。开启后，其他应用中的触摸也会显示白点，停止共享后仍然有效。', [
+      { text: '取消', style: 'cancel' },
+      { text: '开发者选项', onPress: () => {
+        void Linking.sendIntent('android.settings.APPLICATION_DEVELOPMENT_SETTINGS').catch(() =>
+          Alert.alert('请打开系统设置', '在设置中搜索「开发者选项」，找到「显示点按操作」。'));
+      } },
+    ]);
+  };
   const {
     includeScreenAudio,
     setIncludeScreenAudio,
@@ -38,19 +73,71 @@ export function ScreenShareControls({
     screenSharingError,
     screenViewerCount,
     canShareScreenAudio,
+    canPreferSoftwareAvc,
     clearScreenSharingError,
     startScreenShare,
     stopScreenShare,
+    phoneControl,
+    allowPhoneControl,
+    stopPhoneControl,
   } = media;
   const includeAudio = canShareScreenAudio && includeScreenAudio;
   const canStart = inVoice && !screenSharingBusy && !sharingScreen;
   const closeSettings = () => {
     stopScreenShare();
     setSettingsOpen(false);
+    setOpeningSettings(false);
+    setAllowControl(false);
+  };
+  useEffect(() => {
+    if (!openingSettings || !settingsOpen) return;
+    let current = true;
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active') return;
+      void phoneControlAvailable().then(enabled => {
+        if (!current) return;
+        setOpeningSettings(false);
+        setAllowControl(enabled);
+        setControlError(enabled ? '' : '如系统在通话中限制设置，请先退出语音，在无障碍设置中开启「Cove 远程协助」再加入。');
+      });
+    });
+    return () => { current = false; subscription.remove(); };
+  }, [openingSettings, settingsOpen]);
+  const toggleControl = async (enabled: boolean) => {
+    setControlError('');
+    if (!enabled) {
+      setAllowControl(false);
+      setOpeningSettings(false);
+      return;
+    }
+    if (await phoneControlAvailable()) {
+      setAllowControl(true);
+      return;
+    }
+    Alert.alert('开启手机远控', '请在无障碍设置中开启「Cove 远程协助」。你同意具体成员的申请后，对方可以在共享的整个屏幕上点击、滑动和输入。点屏幕上的「结束远控」可随时停止。', [
+      { text: '取消', style: 'cancel' },
+      { text: '前往设置', onPress: () => {
+        setOpeningSettings(true);
+        void Linking.sendIntent('android.settings.ACCESSIBILITY_SETTINGS').catch(() => {
+          setOpeningSettings(false);
+          setControlError('请在系统设置的无障碍服务中开启「Cove 远程协助」。');
+        });
+      } },
+    ]);
   };
   const startSharing = async () => {
-    if (await startScreenShare(includeAudio, screenCaptureScale)) {
+    if (allowControl && !(await phoneControlAvailable())) {
+      setAllowControl(false);
+      setControlError('远控服务已关闭，请重新开启或只共享画面。');
+      return;
+    }
+    const started = await startScreenShare(
+      includeAudio, screenCaptureScale, allowControl, !!canPreferSoftwareAvc && preferSoftwareAvc,
+    );
+    if (started) {
       setSettingsOpen(false);
+      setOpeningSettings(false);
+      setAllowControl(false);
     }
   };
 
@@ -58,7 +145,18 @@ export function ScreenShareControls({
     <>
       <View style={styles.ownScreenCard} testID="own-screen-sharing">
         <View style={styles.ownScreenCopy}>
-          <ScreenShare size={20} color={colors.amber} />
+          {sharingScreen && onDiagnostics ? (
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="共享诊断"
+              style={styles.volumeIconButton}
+              onPress={onDiagnostics}
+            >
+              <Activity size={20} color={colors.blue} />
+            </TouchableOpacity>
+          ) : (
+            <ScreenShare size={20} color={colors.amber} />
+          )}
           <View style={styles.ownScreenText}>
             <Text style={styles.sectionTitle}>
               {sharingScreen ? '正在共享手机屏幕' : '共享手机屏幕'}
@@ -91,6 +189,8 @@ export function ScreenShareControls({
             style={styles.startShareButton}
             onPress={() => {
               clearScreenSharingError();
+              setControlError('');
+              setAllowControl(false);
               setSettingsOpen(true);
             }}
           >
@@ -98,6 +198,30 @@ export function ScreenShareControls({
           </TouchableOpacity>
         )}
       </View>
+      {sharingScreen && phoneControl && (
+        <View style={styles.ownScreenCard}>
+          <View style={styles.ownScreenText}>
+            <Text style={styles.sectionTitle} numberOfLines={2}>
+              {phoneControl.phase === 'active' ? `${phoneControl.name} 正在控制手机`
+                : phoneControl.phase === 'pending' ? `${phoneControl.name} 申请远控`
+                : phoneControl.phase === 'starting' ? '正在开启远控…'
+                : phoneControl.phase === 'ready' ? '允许成员申请远控' : '远控已关闭'}
+            </Text>
+            {phoneControl.phase === 'off' && phoneControl.error && (
+              <Text style={styles.sectionSubtitle} accessibilityLiveRegion="polite">{phoneControl.error}</Text>
+            )}
+          </View>
+          <TouchableOpacity
+            accessibilityRole="button"
+            style={phoneControl.phase === 'off' ? styles.startShareButton : styles.stopShareButton}
+            onPress={phoneControl.phase === 'off' ? allowPhoneControl : stopPhoneControl}
+          >
+            <Text style={phoneControl.phase === 'off' ? styles.startShareText : styles.stopShareText}>
+              {phoneControl.phase === 'off' ? '允许申请' : phoneControl.phase === 'active' ? '结束远控' : '关闭远控'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
       {!settingsOpen && screenSharingError && (
         <Text style={styles.formError} accessibilityLiveRegion="polite">
           {screenSharingError}
@@ -169,6 +293,49 @@ export function ScreenShareControls({
                 onValueChange={setIncludeScreenAudio}
               />
             </View>
+            {supportsPhoneControl() && (
+              <View style={styles.screenShareOption}>
+                <View style={styles.ownScreenText}>
+                  <Text style={styles.sectionTitle}>允许申请远控</Text>
+                  <Text style={styles.sectionSubtitle}>仅限本次整屏共享，需逐次同意</Text>
+                </View>
+                <Switch
+                  accessibilityLabel="允许申请远控"
+                  value={allowControl}
+                  disabled={screenSharingBusy}
+                  onValueChange={toggleControl}
+                />
+              </View>
+            )}
+            {!!NativeModules.CoveRemoteReceiver?.systemTouchDots && (
+              <View style={styles.screenShareOption}>
+                <View style={styles.ownScreenText}>
+                  <Text style={styles.sectionTitle}>触摸提示</Text>
+                  <Text style={styles.sectionSubtitle}>
+                    {systemTaps ? '已开启系统触摸白点' : 'Cove 内点按和远控点击显示白点'}
+                  </Text>
+                </View>
+                <TouchableOpacity accessibilityRole="button" disabled={screenSharingBusy}
+                  style={[styles.toolbarAction, { flex: 0, minWidth: 80 }]} onPress={openTaps}>
+                  <Text style={styles.toolbarText}>{systemTaps ? '系统设置' : '其他应用'}</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {canPreferSoftwareAvc && (
+              <View style={styles.screenShareOption}>
+                <View style={styles.ownScreenText}>
+                  <Text style={styles.sectionTitle}>优先使用软件编码</Text>
+                  <Text style={styles.sectionSubtitle}>硬件编码卡顿时可尝试，可能更耗电</Text>
+                </View>
+                <Switch
+                  accessibilityLabel="优先使用软件编码"
+                  value={preferSoftwareAvc}
+                  disabled={screenSharingBusy}
+                  onValueChange={setPreferSoftwareAvc}
+                />
+              </View>
+            )}
+            {!!controlError && <Text style={styles.formError} accessibilityLiveRegion="polite">{controlError}</Text>}
             {screenSharingError && (
               <Text style={styles.formError} accessibilityLiveRegion="polite">
                 {screenSharingError}

@@ -6,12 +6,13 @@ import { acquireMicrophoneCandidate } from '../src/features/media/microphone/mic
 import { createMicrophoneConstraints } from '../src/features/media/audio/audioDevices';
 import type { ProcessedMicrophone } from '../src/features/media/microphone/microphoneProcessing';
 
-test('default capture uses RNNoise while retaining AEC/AGC and device identity', () => {
+test('default RNNoise disables native suppression while retaining AEC/AGC and device identity', () => {
   const system = createMicrophoneConstraints('usb', 'system');
   assert.equal(system.noiseSuppression, true);
   // 理想值而非硬约束：无法关闭原生 NS 的设备不应让整个 getUserMedia 失败，
   // 实际是否关闭由 microphoneCandidate 在拿到音轨后校验。
   assert.deepEqual(createMicrophoneConstraints('usb'), { ...system, noiseSuppression: false });
+  assert.deepEqual(createMicrophoneConstraints('usb'), createMicrophoneConstraints('usb', 'rnnoise'));
 });
 
 function stream(ns: boolean) {

@@ -144,6 +144,7 @@ export function useMobileMedia(
     deviceRef,
     inVoiceRef,
     iceRecovery,
+    roomId,
   );
   const { teardown } = useVoiceTeardown({
     mediaGeneration,
@@ -573,6 +574,7 @@ export function useMobileMedia(
         screenSend: await screenShare.collectScreenStats().catch(() => null),
       },
       screenEncoder: screenShare.collectScreenEncodingDiagnostics(),
+      screenSendHistory: await screenShare.collectScreenSendHistory?.().catch(() => undefined),
       server: null,
       ...(remoteScreen ? { screenReceive: {
         playback: remoteScreen.playback,

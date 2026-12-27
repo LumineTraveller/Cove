@@ -17,6 +17,17 @@ class ScreenViewerModule(private val context: ReactApplicationContext) : ReactCo
   override fun getName() = "CoveScreenViewer"
 
   @ReactMethod
+  fun attachSharingDialog(modalTag: Int) {
+    UiThreadUtil.runOnUiThread {
+      if (modalTag <= 0) return@runOnUiThread
+      val modal = runCatching {
+        UIManagerHelper.getUIManagerForReactTag(context, modalTag)?.resolveView(modalTag) as? ReactModalHostView
+      }.getOrNull()
+      modal?.dialog?.window?.let(ShareTouches::attach)
+    }
+  }
+
+  @ReactMethod
   fun setScreenViewerOrientation(enabled: Boolean) {
     UiThreadUtil.runOnUiThread {
       val activity = context.currentActivity ?: return@runOnUiThread

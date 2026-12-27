@@ -111,7 +111,20 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       .replace('private static bool InputDesktopIsActive() {', `private static bool InputDesktopIsActive() {
         var signal = Environment.GetEnvironmentVariable("COVE_FIXTURE_DESKTOP_SIGNAL");
         if (signal != null) return !System.IO.File.Exists(signal);`)
-      .replace('IsHigherIntegrityWindow(target)', 'false');
+      .replace('IsHigherIntegrityWindow(target)', 'false')
+      .replace('[DllImport("user32.dll", SetLastError = true)]\n    private static extern bool InitializeTouchInjection(uint count, uint mode);',
+        'private static bool InitializeTouchInjection(uint count, uint mode) { return count == 10 && Marshal.SizeOf(typeof(POINTER_TOUCH_INFO)) == 144; }')
+      .replace('[DllImport("user32.dll", SetLastError = true)]\n    private static extern bool InjectTouchInput(uint count, [In] POINTER_TOUCH_INFO[] contacts);',
+        `private static bool InjectTouchInput(uint count, POINTER_TOUCH_INFO[] contacts) {
+            var items = new List<object>();
+            foreach (var contact in contacts) {
+                var p = contact.pointerInfo;
+                items.Add(new { id = p.pointerId, flags = p.pointerFlags, x = p.ptPixelLocation.x, y = p.ptPixelLocation.y });
+            }
+            Console.WriteLine(new JavaScriptSerializer().Serialize(new { touches = items }));
+            return true;
+        }`);
+    assert.doesNotMatch(stubbed, /extern bool (InitializeTouchInjection|InjectTouchInput)/);
     const artifacts = fileURLToPath(new URL('../../../runtime/', import.meta.url));
     fs.mkdirSync(artifacts, { recursive: true });
     const temp = fs.mkdtempSync(path.join(artifacts, 'cove-native-input-fixture-'));
@@ -133,6 +146,31 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         return child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
       };
       assert.deepEqual(run([{ type: 'stop' }]), [{ ready: true }], 'readiness warmup must never inject a pointer/key');
+      const first = { id: 31, x: .25, y: .25 };
+      const second = { id: 3, x: .5, y: .5 };
+      const moved = { ...second, x: .75 };
+      const gesture = run([
+        { phase: 'move', contacts: [first] },
+        { phase: 'start', contacts: [first] },
+        { phase: 'start', contacts: [first, second] },
+        { phase: 'move', contacts: [moved, first] },
+        { phase: 'end', contacts: [first] },
+        { phase: 'end', contacts: [] },
+        { phase: 'start', contacts: [first] },
+        { phase: 'cancel', contacts: [] },
+        { phase: 'start', contacts: [second] },
+      ].map((data, i) => ({ ...data, type: 'touch', seq: i + 1 })));
+      assert.equal(gesture.some(row => row.injected || row.error), false);
+      const frames = gesture.filter(row => row.touches).map(row => row.touches);
+      const edges = frames.flat().filter((p: any) => p.flags !== 0x20006);
+      assert.deepEqual(edges.map((p: any) => [p.id, p.flags]), [
+        [32, 0x10006], [4, 0x10006], [4, 0x40000], [32, 0x40000],
+        [32, 0x10006], [32, 0x48000], [4, 0x10006], [4, 0x48000],
+      ]);
+      const up = frames.findIndex(f => f.some((p: any) => p.flags === 0x40000));
+      assert.equal(frames[up].length, 2);
+      assert.equal(frames[up - 1].find((p: any) => p.id === 4).x, edges[2].x);
+      assert.ok(edges[2].x > edges[1].x);
       const messages = [
         { type: 'pointer', x: .25, y: .5 },
         { type: 'button', button: 'left', down: true, x: .25, y: .5 },
@@ -164,13 +202,13 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       ].map((input, index) => ({ ...input, type: 'key', seq: index + 1 })));
       assert.deepEqual(keyboard.filter(row => row.injected).map(row => [row.injected.scan, row.injected.flags]),
         [[0x1D, 9], [0x11, 8], [0x11, 8], [0x11, 10], [0x1C, 8], [0x1C, 9], [0x1C, 10], [0x1C, 11], [0x1D, 11]]);
-      const edges: RemoteControlInput[] = [];
-      const sender = new RemoteKeyboardSender(input => edges.push(input));
+      const keyEdges: RemoteControlInput[] = [];
+      const sender = new RemoteKeyboardSender(input => keyEdges.push(input));
       sender.sendSystemShortcut('AltTab');
       sender.sendSystemShortcut('AltTabReleased');
       sender.sendSystemShortcut('WinDesktop');
       sender.sendSystemShortcut('TaskManager');
-      const shortcuts = run(edges.map((input, index) => ({ ...input, seq: index + 1 })));
+      const shortcuts = run(keyEdges.map((input, index) => ({ ...input, seq: index + 1 })));
       assert.deepEqual(shortcuts.filter(row => row.injected).map(row => [row.injected.vk, row.injected.scan, row.injected.flags]), [
         [0, 0x38, 8], [0, 0x0F, 8], [0, 0x0F, 10], [0, 0x38, 10],
         [0x5B, 0, 1], [0, 0x20, 8], [0, 0x20, 10], [0x5B, 0, 3],
@@ -253,6 +291,19 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         send({ type: 'key', code: 'Enter', down: true, seq: 3 });
         assert.equal((await read()).injected.scan, 0x1C);
         assert.deepEqual(await read(), { seq: 3 });
+        send({ type: 'touch', phase: 'start', contacts: [first], seq: 4 });
+        assert.equal((await read()).touches[0].flags, 0x10006);
+        assert.deepEqual(await read(), { seq: 4 });
+        let updates = 0;
+        for (;;) {
+          const flags = (await read()).touches[0].flags;
+          if (flags === 0x48000) break;
+          assert.equal(flags, 0x20006);
+          updates++;
+        }
+        assert.ok(updates > 0, 'press and hold must emit updates until the mobile heartbeat expires');
+        send({ type: 'touch', phase: 'move', contacts: [first], seq: 5 });
+        assert.deepEqual(await read(), { seq: 5 }, 'expired motion must never create another down');
         paused.stdin.end('{"type":"stop"}\n');
         assert.equal((await read()).injected.flags, 10);
         assert.deepEqual(await exited, [0, null]);

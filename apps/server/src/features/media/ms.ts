@@ -1,107 +1,6 @@
 /**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
- */
-/**
- * mediasoup SFU 核心
- *
- * 媒体流路径：
- *   客户端 A ──WebRTC──▶ 本服务器 (SFU) ──WebRTC──▶ 客户端 B
- *
- * 不需要 STUN/TURN，客户端只需要能连到本服务器即可。
- *
- * 环境变量（在 server/.env 里设置）：
- *   MEDIASOUP_IP   = 服务器对外的公网 IP（本地开发填 127.0.0.1，
- *                    SakuraFrp 远程访问填 frp 的公网 IP）
- *   MEDIASOUP_PORT = WebRTC 媒体端口（默认 40000，需在 frp 里额外转发这个端口）
+ * Cove SFU uses one UDP listener for all WebRTC media. Set MEDIASOUP_IP
+ * to the reachable address and forward MEDIASOUP_PORT unchanged over UDP.
  */
 
 import { readListenAddress } from '../../listenAddress';
@@ -173,7 +72,6 @@ export async function openMediaListener(
   const listen = (recvBufferSize?: number) => owner.createWebRtcServer({
     listenInfos: [
       { protocol: 'udp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT, recvBufferSize },
-      { protocol: 'tcp', ip: MS_LISTEN_IP, announcedIp: MS_IP, port: MS_PORT },
     ],
   });
   try {
@@ -202,13 +100,11 @@ export async function initMediasoup() {
     process.exit(1);
   });
 
-  // 单端口监听，TCP+UDP 复用——frp 只需要转发这一个端口。
-  // 公布端口 = 监听端口（本版本无 announcedPort），故 frp 公网端口须与之相同。
   try {
     webRtcServer = await openMediaListener(worker);
 
     router = await worker.createRouter({ mediaCodecs: CODECS });
-    console.log(`[mediasoup] 就绪  port=${MS_PORT}  announcedIp=${MS_IP}`);
+    console.log(`[mediasoup] 就绪  UDP port=${MS_PORT}  announcedIp=${MS_IP}`);
   } catch (error) {
     closeMediasoup();
     throw error;

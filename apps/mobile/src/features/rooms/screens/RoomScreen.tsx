@@ -15,7 +15,6 @@ import {
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   ScrollView,
   StatusBar,
@@ -27,6 +26,7 @@ import {
   type TextInputProps,
   type ViewStyle,
 } from 'react-native';
+import { SharingModal as Modal } from '../../../components/SharingModal';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Activity,
@@ -59,7 +59,8 @@ import { FullscreenScreenViewer } from './FullscreenScreenViewer';
 import { MobileDiagnostics } from '../../media/diagnostics/MobileDiagnosticsModal';
 import { ScreenShareControls } from './ScreenShareControls';
 import { useRemoteControlPolicy } from '../../remote-control/useRemoteControlPolicy';
-import type { AnnotationPoint } from '@cove/contracts';
+import { remoteTouchInteraction } from '../../remote-control/remoteTouchInteraction';
+import { hasControllerSurface, useControllerHardware } from '../../remote-control/AndroidControllerSurface';
 import { useMobileRemoteControl } from '../../remote-control/useMobileRemoteControl';
 import { Avatar } from '../../profiles/components/Avatar';
 import { ROOM_LIMIT_PRESETS } from '../roomSettings';
@@ -224,48 +225,51 @@ export function RoomScreen({
     const value = remoteTextRef.current;
     if ((await remote.typeText(value)) && remoteTextRef.current === value) setRemoteText('');
     };
-  const touchState = useRef<{ point: AnnotationPoint;
-    pressed: boolean }>({ point: { x: 0.5, y: 0.5 }, pressed: false });
-  const actions = useRef(remote);
-  actions.current = remote;
+  const cursor = useRef({ x: 0.5, y: 0.5 });
   const controlling = Boolean(remote.session);
   const setScreenRemoteControlActive = media.setScreenRemoteControlActive;
   useEffect(() => {
     setScreenRemoteControlActive?.(controlling);
   }, [controlling, setScreenRemoteControlActive]);
-  const setRemoteInputEnabled = remote.setInputEnabled;
+  const { setInputEnabled, button, pointer } = remote;
   useEffect(() => {
-    setRemoteInputEnabled(controlling && !fullscreen);
-    if (!controlling || fullscreen) setRemoteKeyboardOpen(false);
-  }, [controlling, fullscreen, setRemoteInputEnabled]);
+    setInputEnabled(controlling);
+    if (!controlling) {
+      setRemoteKeyboardOpen(false);
+      setRemoteText('');
+    }
+  }, [controlling, setInputEnabled]);
   useEffect(() => {
     setRemoteToolsOpen(false);
   }, [screenURL, fullscreen]);
+  const remoteTarget = members.find(member => member.socketId === watching?.socketId);
+  const remoteTargetSupported = remoteTarget?.canReceiveRemoteControl === true;
+  const targetIsPhone = remoteTarget?.platform === 'mobile';
+  const desktopControl = hasControllerSurface && !targetIsPhone && !!screenURL;
+  const hardware = useControllerHardware(desktopControl && (remoteToolsOpen || controlling), controlling);
+  const { session, fromSurface } = remote;
+  const { enabled: hardwareEnabled, setPaused: pauseHardware } = hardware;
   const interaction = useMemo(() => {
-    if (!controlling) return undefined;
-    const end = () => {
-      if (touchState.current.pressed)
-        actions.current.button('left', false, touchState.current.point);
-      touchState.current.pressed = false;
-    };
+    if (!session) return undefined;
+    const fallback = remoteTouchInteraction({ button, pointer }, cursor);
+    if (!desktopControl) return fallback;
     return {
-      onStart: (point: AnnotationPoint) => {
-        touchState.current.point = point;
-        touchState.current.pressed = true;
-        actions.current.button('left', true, point);
+      ...fallback,
+      controller: {
+        sessionId: session.sessionId,
+        nativeTouch: session.nativeTouch === 1,
+        hardware: hardwareEnabled,
+        fromSurface,
+        cursor,
+        onLocalExit: () => {
+          pauseHardware(true);
+          setFullscreen(false);
+          setRemoteToolsOpen(true);
+        },
       },
-      onMove: (point: AnnotationPoint | null) => {
-        if (point && touchState.current.pressed) {
-          touchState.current.point = point;
-          actions.current.pointer(point);
-        }
-      },
-      onEnd: end,
     };
-  }, [controlling]);
-  const remoteTargetSupported =
-    members.find(member => member.socketId === watching?.socketId)
-      ?.canReceiveRemoteControl === true;
+  }, [session, button, pointer, desktopControl, hardwareEnabled, fromSurface, pauseHardware, setFullscreen]);
+  useEffect(() => () => interaction?.onCancel(), [interaction]);
   const remoteAction = (
     label: string,
     action: () => void,
@@ -288,19 +292,21 @@ export function RoomScreen({
   );
   const screenTools = remoteToolsOpen ? (
     <View style={{ backgroundColor: colors.background, paddingHorizontal: 8 }}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.remoteTools}>
         {remote.session ? (
           <>
             {remoteAction('结束远控', remote.stop)}
+            {desktopControl && remoteAction(hardware.label, hardware.toggle)}
             {remoteAction('键盘输入', () => setRemoteKeyboardOpen(true))}
-            {remoteAction('右键', () =>
-              remote.click(touchState.current.point, 'right'),
+            {remoteAction(targetIsPhone ? '返回' : '右键', () =>
+              remote.click(cursor.current, 'right'),
             )}
+            {targetIsPhone && remoteAction('主屏幕', () => remote.shortcut(['Home']))}
             {remoteAction('向上滚动', () =>
-              remote.wheel(touchState.current.point, 0, -120),
+              remote.wheel(cursor.current, 0, -120),
             )}
             {remoteAction('向下滚动', () =>
-              remote.wheel(touchState.current.point, 0, 120),
+              remote.wheel(cursor.current, 0, 120),
             )}
             {[
               'Enter',
@@ -322,11 +328,14 @@ export function RoomScreen({
         ) : remote.pending ? (
           remoteAction('取消远控请求', remote.cancel)
         ) : (
-          remoteAction(
-            '申请远控',
-            remote.request,
-            !remoteTargetSupported || !remoteControlAllowed,
-          )
+          <>
+            {remoteAction(
+              '申请远控',
+              () => remote.request(),
+              !remoteTargetSupported || !remoteControlAllowed,
+            )}
+            {desktopControl && remoteTargetSupported && remoteAction(hardware.label, hardware.toggle)}
+          </>
         )}
       </ScrollView>
       {remote.error && (
@@ -334,6 +343,49 @@ export function RoomScreen({
           {remote.error}
         </Text>
       )}
+      {!remote.error && !remote.session && !remote.pending && !remoteTargetSupported && (
+        <Text style={styles.sectionSubtitle}>
+          {targetIsPhone ? '请让对方在手机共享设置中开启「允许申请远控」。' : '共享方当前未开启远控。'}
+        </Text>
+      )}
+    </View>
+  ) : null;
+
+  const watchActions = screenURL ? (
+    <View style={controlling ? styles.controlActions : styles.screenOverlay}>
+      <Text style={styles.sharer} numberOfLines={2}>
+        {controlling ? `远控中 · ${sharerName ?? '共享屏幕'}` : sharerName ?? '正在共享'}
+      </Text>
+      <View style={styles.screenActions}>
+        <TouchableOpacity
+          style={styles.expandButton}
+          onPress={() => setMediaDiagnosticsOpen(true)}
+          accessibilityLabel="媒体诊断"
+        >
+          <Activity size={18} color={colors.onVideo} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.expandButton}
+          onPress={() => setRemoteToolsOpen(value => !value)}
+          accessibilityLabel="远控操作"
+        >
+          <MousePointer2 size={18} color={controlling ? colors.amber : colors.onVideo} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.expandButton}
+          accessibilityLabel="全屏观看共享"
+          onPress={() => setFullscreen(true)}
+        >
+          <Expand size={18} color={colors.onVideo} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.expandButton}
+          onPress={media.stopWatchingScreen}
+          accessibilityLabel="停止观看共享"
+        >
+          <EyeOff size={18} color={colors.red} />
+        </TouchableOpacity>
+      </View>
     </View>
   ) : null;
 
@@ -341,7 +393,7 @@ export function RoomScreen({
     <ZoomableScreenVideo
       key={screenURL}
       streamURL={screenURL}
-      interaction={interaction}
+      interaction={fullscreen ? undefined : interaction}
       showVideo={!fullscreen}
     />
   ) : media.availableScreens.length > 0 ? (
@@ -562,46 +614,11 @@ export function RoomScreen({
             style={[styles.screenStage, screenURL && styles.screenStageVideo]}
           >
             {screenContent}
-            {screenURL && (
-              <View style={styles.screenOverlay}>
-                <Text style={styles.sharer} numberOfLines={2}>
-                  {sharerName ?? '正在共享'}
-                </Text>
-                <View style={styles.screenActions}>
-                  <TouchableOpacity
-                    style={styles.expandButton}
-                    onPress={() => setMediaDiagnosticsOpen(true)}
-                    accessibilityLabel="媒体诊断"
-                  >
-                    <Activity size={18} color={colors.onVideo} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.expandButton}
-                    onPress={() => setRemoteToolsOpen(value => !value)}
-                    accessibilityLabel="远控操作"
-                  >
-                    <MousePointer2 size={18} color={colors.onVideo} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.expandButton}
-                    accessibilityLabel="全屏观看共享"
-                    onPress={() => setFullscreen(true)}
-                  >
-                    <Expand size={18} color={colors.onVideo} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.expandButton}
-                    onPress={media.stopWatchingScreen}
-                    accessibilityLabel="停止观看共享"
-                  >
-                    <EyeOff size={18} color={colors.red} />
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
+            {!controlling && watchActions}
           </View>
         )}
 
+        {controlling && !fullscreen && watchActions}
         {screenURL && !fullscreen && screenTools}
 
         {screenURL && media.availableScreens.length > 1 && (
@@ -647,7 +664,7 @@ export function RoomScreen({
 
         {media.canShareScreen &&
           (roomReady || media.sharingScreen || media.screenSharingBusy) && (
-            <ScreenShareControls media={media} />
+            <ScreenShareControls media={media} onDiagnostics={() => setMediaDiagnosticsOpen(true)} />
           )}
 
         {media.inVoice &&
@@ -1039,6 +1056,9 @@ export function RoomScreen({
         <FullscreenScreenViewer
           streamURL={screenURL}
           volumeControls={screenVolumeControls}
+          interaction={interaction}
+          remoteTools={screenTools}
+          onToggleRemoteTools={() => setRemoteToolsOpen(value => !value)}
           onClose={() => setFullscreen(false)}
         />
       )}

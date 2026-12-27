@@ -129,6 +129,7 @@ interface PolicyMember {
 interface PolicyGroup {
   id: string;
   synchronized: boolean;
+  microphone: boolean;
   members: Map<string, PolicyMember>;
   managed: boolean;
   targetMs: number;
@@ -417,6 +418,7 @@ export class AudioPlayoutPolicy {
     groupId: string,
     kind: string,
     synchronizedGroup = false,
+    microphone = false,
   ): () => void {
     if (this.disposed || consumer.closed || consumer.track?.readyState === 'ended') return () => {};
     if (!synchronizedGroup && (kind !== 'audio' || this.mode === 'native')) return () => {};
@@ -432,11 +434,14 @@ export class AudioPlayoutPolicy {
       group = {
         id: groupId,
         synchronized: synchronizedGroup,
+        microphone: microphone && !synchronizedGroup,
         members: new Map(),
         managed: true,
         // Let WebRTC follow the measured network delay on an interactive share.
         // Smoothing and packet-loss recovery can still raise both tracks together.
-        targetMs: synchronizedGroup ? 0 : INITIAL_AUDIO_PLAYOUT_TARGET_MS,
+        // Conversational audio lets NetEQ absorb jitter without also
+        // imposing the application's 40–120 ms media buffer floor.
+        targetMs: synchronizedGroup || microphone ? 0 : INITIAL_AUDIO_PLAYOUT_TARGET_MS,
         stableWindows: 0,
         lastTargetChangeAt: Number.NEGATIVE_INFINITY,
       };
@@ -476,34 +481,27 @@ export class AudioPlayoutPolicy {
     return false;
   }
 
-  /** One check at the end of the silent device probe. Bursts queued
-   * behind video can reach the audio sink before NetEQ reports a loss.
-   * Require evidence from both tracks on this same live subscription. */
-  async screenOutputAvailable(groupId: string, audioId: string) {
+  /** Count new damage on the live pair, not a loss from the beginning of
+   * the call. The second sample runs only while the device is still silent. */
+  async screenOutputAvailable(groupId: string, audioId: string, retryStartup = false) {
     const group = this.groups.get(groupId);
     if (!group || !this.canFollowScreenOutput(groupId, audioId)) return false;
     const audio = group.members.get(audioId);
     const video = [...group.members.values()].find(m => m.kind === 'video');
-    if (!audio || audio.kind !== 'audio' || !video || group.targetMs >= 40) return false;
-    try {
+    if (!audio || audio.kind !== 'audio' || !video) return false;
+    const floor = group.targetMs;
+    const recovering = floor >= 40;
+    if (recovering && !retryStartup) return false;
+    const current = () => this.canFollowScreenOutput(groupId, audioId) &&
+      this.groups.get(groupId) === group && group.targetMs <= floor &&
+      [audio, video].every(m => !m.stopped && !m.consumer.closed && m.consumer.track?.readyState !== 'ended' &&
+        group.members.get(m.consumer.id) === m);
+    const observe = async () => {
       const [sound, picture] = await Promise.all([audio.consumer.getStats(), video.consumer.getStats()]);
-      if (!this.canFollowScreenOutput(groupId, audioId) || this.groups.get(groupId) !== group || group.targetMs >= 40 ||
-          [audio, video].some(m => m.stopped || m.consumer.closed || m.consumer.track?.readyState === 'ended' ||
-            group.members.get(m.consumer.id) !== m)) return false;
+      if (!current()) return;
       const samples = readAudioStats(sound);
-      if (!samples || samples.packetsReceived < 100 || samples.packetsLost > 0 ||
-          samples.totalSamplesReceived <= 0 || samples.jitterMs > 10) return false;
-      // NetEQ counters include initial pre-roll. A single stall before the
-      // first decoded frame must not veto a healthy endpoint indefinitely.
-      // Require two full clean windows and no new concealment since then.
-      const previous = audio.previous;
-      if (samples.concealedSamples > .01 * samples.totalSamplesReceived &&
-          (!previous || group.stableWindows < 2 || samples.timestamp < previous.timestamp ||
-            samples.timestamp - previous.timestamp > 1_250 ||
-            samples.packetsReceived < previous.packetsReceived ||
-            samples.totalSamplesReceived < previous.totalSamplesReceived ||
-            samples.concealmentEvents !== previous.concealmentEvents ||
-            samples.concealedSamples !== previous.concealedSamples)) return false;
+      if (!samples || samples.packetsReceived < 100 || samples.totalSamplesReceived <= 0 || samples.jitterMs > 10)
+        return;
       const inbound = Array.from(picture.values?.() ?? []).filter(row =>
         row.type === 'inbound-rtp' && (row.kind ?? row.mediaType) === 'video')
         .sort((a, b) => (finiteNumber(b.packetsReceived) ?? 0) - (finiteNumber(a.packetsReceived) ?? 0))[0];
@@ -511,11 +509,43 @@ export class AudioPlayoutPolicy {
       const nacks = finiteNumber(inbound?.nackCount);
       const jitter = finiteNumber(inbound?.jitter);
       const lost = finiteNumber(inbound?.packetsLost);
-      // A few reordered packets are normal. A train of repair requests
-      // while the first audio packets arrive calls for the warm browser path.
-      return received !== null && received >= 30 && nacks !== null && nacks >= 0 &&
-        nacks <= Math.max(3, received / 250) && jitter !== null && jitter <= .015 &&
-        lost !== null && lost <= 1;
+      if (received === null || received < 30 || nacks === null || nacks < 0 ||
+          jitter === null || jitter > .015 || lost === null) return;
+      return { samples, received, nacks, lost };
+    };
+    try {
+      const first = await observe();
+      if (!first) return false;
+      const { samples, received, nacks, lost } = first;
+      const previous = audio.previous;
+      const clean = samples.concealedSamples <= .01 * samples.totalSamplesReceived ||
+        (previous && group.stableWindows >= 2 && samples.timestamp >= previous.timestamp &&
+          samples.timestamp - previous.timestamp <= 1_250 && samples.packetsReceived >= previous.packetsReceived &&
+          samples.totalSamplesReceived >= previous.totalSamplesReceived &&
+          samples.concealmentEvents === previous.concealmentEvents && samples.concealedSamples === previous.concealedSamples);
+      if (!recovering && clean && samples.packetsLost <= 0 && lost <= 1 && nacks <= Math.max(3, received / 250)) return true;
+      if (!retryStartup) return false;
+      // A high recovery floor can outlive the loss that caused it. Require
+      // two fresh windows in that case and leave both jitter buffers intact.
+      let prior = first;
+      for (let pass = 0; pass < (recovering ? 2 : 1); pass++) {
+        await new Promise<void>(resolve => setTimeout(resolve, 1_250));
+        if (!current()) return false;
+        const next = await observe();
+        if (!next) return false;
+        const start = prior.samples, end = next.samples;
+        const duration = end.timestamp - start.timestamp;
+        const packets = next.received - prior.received;
+        if (duration < 1000 || duration > 1800 ||
+            end.packetsReceived - start.packetsReceived < 95 ||
+            end.totalSamplesReceived - start.totalSamplesReceived < 45_600 ||
+            end.packetsLost !== start.packetsLost || end.concealmentEvents !== start.concealmentEvents ||
+            end.concealedSamples !== start.concealedSamples || packets < 30 ||
+            next.lost !== prior.lost || next.nacks < prior.nacks ||
+            next.nacks - prior.nacks > Math.max(2, packets / 250)) return false;
+        prior = next;
+      }
+      return true;
     } catch { return false; }
   }
 
@@ -523,7 +553,7 @@ export class AudioPlayoutPolicy {
     if (this.disposed || this.sampling || this.mode !== 'adaptive') return;
     this.sampling = true;
     try {
-      const groups = [...this.groups.values()].filter((group) => group.managed && !this.isControlled(group));
+      const groups = [...this.groups.values()].filter((group) => group.managed && !group.microphone && !this.isControlled(group));
       await Promise.all(groups.map(async (group) => {
         const audioMembers = [...group.members.values()].filter((member) => member.kind === 'audio');
         if (!audioMembers.length || this.disposed) return;
@@ -694,7 +724,7 @@ export class AudioPlayoutPolicy {
   private syncTimer(): void {
     if (this.disposed) return;
     const needsTimer = this.mode === 'adaptive' && [...this.groups.values()].some((group) =>
-      group.managed && !this.isControlled(group) && [...group.members.values()].some((member) => member.kind === 'audio'),
+      group.managed && !group.microphone && !this.isControlled(group) && [...group.members.values()].some((member) => member.kind === 'audio'),
     );
     if (needsTimer && this.timer == null)
       this.timer = this.schedule(() => { void this.sampleNow(); }, this.intervalMs);

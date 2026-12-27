@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteScreen } from '../desktopMediaSupport';
 import { readAudioPlayoutMode } from '../transport/audioPlayoutPolicy';
 import { immediateScreens } from '../transport/screenPlayout';
-import { observeScreenVideoAge, ScreenDelayRecovery, ScreenTransit } from './screenFrameCadence';
+import { followPacedSound, observeScreenVideoAge, screenAudioTargetMs, ScreenDelayRecovery, ScreenTransit } from './screenFrameCadence';
 import { awaitingScreenRepair, screenOutputDelay, softwareScreenReceiver, startInteractivePlayback, startScreenResync, startScreenSound, withScreenRecovery, type ScreenSound } from './screenInteractivePlayback';
 
 type FrameSource = { readable: ReadableStream<VideoFrame> };
@@ -53,7 +53,10 @@ export function useScreenPresentation(
   // decoder. A video failure or control-mode switch must not restart sound.
   useEffect(() => {
     if (!source || !audio) return;
+    let grace: ReturnType<typeof setTimeout> | undefined;
     const clear = () => {
+      clearTimeout(grace);
+      grace = undefined;
       sound.current = null;
       setPlayingAudio(current => current === audio ? null : current);
       endCorrection.current?.();
@@ -61,6 +64,8 @@ export function useScreenPresentation(
     const release = withScreenRecovery([audio], 450, (ready, interrupted) => {
       if (audio.readyState !== 'live') return;
       return startScreenSound(audio, output => {
+        clearTimeout(grace);
+        grace = undefined;
         sound.current = output;
         output.select();
         setPlayingAudio(audio);
@@ -68,7 +73,13 @@ export function useScreenPresentation(
       }, () => {
         clear();
         interrupted();
-      }, true, clear);
+      }, true, () => {
+        // The worklet still plays the paired receiver during a 240–320 ms
+        // clock check. Keep the visible decoder and its last good clock for
+        // one check only. A failed decoder or an ended track clears at once.
+        if (!sound.current || audio.muted || audio.readyState !== 'live') return clear();
+        grace ??= setTimeout(clear, 360);
+      });
     });
     return () => { clear(); release(); };
   }, [source, audio]);
@@ -81,14 +92,17 @@ export function useScreenPresentation(
   const videoOnly = !audio && !expectsAudio;
   const repairOnly = !smooth && !floating && !controlling && !direct &&
     !!audio && audioReady && softwareScreenReceiver(track);
-  // A worklet re-prime takes 240–320 ms. Return to the original paired
-  // stream immediately, but keep a working video decoder during that gap.
-  // Restarting it needs another large keyframe on the same upload.
-  const recoveringVideo = !audioReady && !smooth && !direct && !floating &&
+  // A short sound interruption is not a video error. Keep the established
+  // decoder during the bounded retry on this exact stream and track pair.
+  // Starting it again would need a large keyframe on the same upload.
+  const recoveringVideo = !controlling && !audioReady && !smooth && !direct && !floating &&
     audio?.readyState === 'live' && track?.readyState === 'live' && presentation &&
     !presentation.smooth && presentation.source === source &&
     presentation.track === track && presentation.audio === audio ? presentation : undefined;
-  const canDecode = audioReady || !!recoveringVideo;
+  // Control already opts out of the smoothing delay. Its healthy decoder
+  // must outlive an audio restart, including a full retry backoff. The
+  // paired original remains connected for sound and video failover.
+  const canDecode = controlling || audioReady || !!recoveringVideo;
   useEffect(() => {
     if (!recoveringVideo) return;
     // Bound the warm decoder to one audio recovery attempt. A track,
@@ -101,9 +115,8 @@ export function useScreenPresentation(
 
   useEffect(() => {
     if (!source || !track || direct || floating || smooth || track.readyState !== 'live' || !canDecode) return;
-    // Do not advance a fast picture ahead of a slow, native-only audio path.
-    return withScreenRecovery([track, audio], audio ? 350 : 850, (ready, interrupted) => {
-      if (track.readyState !== 'live' || audio?.readyState === 'ended') return;
+    return withScreenRecovery([track], audio ? 350 : 850, (ready, interrupted) => {
+      if (track.readyState !== 'live') return;
       const stop = startInteractivePlayback(track, display => {
         if (display) ready();
         setPresentation(display ? { source, track, audio, display, smooth: false, onError: () => stop?.() } : null);
@@ -128,6 +141,8 @@ export function useScreenPresentation(
     let transferred = false;
     let disposed = false;
     const delay = new ScreenDelayRecovery();
+    let highRate = false;
+    let initialProbe = true;
     let stopCorrection: (() => void) | undefined;
     let watchOriginal: (() => void) | undefined;
 
@@ -155,18 +170,30 @@ export function useScreenPresentation(
       // The repair key frame can itself briefly look late. Allow the native
       // receiver to recover before requesting a second one to warm a decoder.
       if (direct || !original || stopCorrection || awaitingScreenRepair(inputTrack)) return;
+      // A confirmed high-rate display needs an independent cadence. Warm
+      // the hardware path once while the native layer still has its startup
+      // reserve. A late key request would compete with live sound and input.
+      const prime = initialProbe && smooth && highRate && !ordinary && !softwareScreenReceiver(inputTrack);
       const correct = repairOnly
         ? delay.needsSoftwareCorrection(receiverMs, goal, performance.now())
         : delay.needsCorrection(ageMs, goal, performance.now(), ordinary, receiverMs);
-      if (!correct) return;
+      if (!correct && !prime) return;
+      if (prime) delay.priming(performance.now());
+      initialProbe = false;
       const channel = new MessageChannel();
       try {
         stopCorrection = startScreenResync(inputTrack, channel.port1, () => restore('interrupted'), repairOnly);
         if (!stopCorrection) { channel.port1.close(); channel.port2.close(); restore('failed'); return; }
-        // Losing the sound clock is a failed correction, not a measured
-        // return to sync. Let the audio path settle before another key frame.
-        endCorrection.current = () => restore('failed');
         worker.postMessage({ paced: channel.port2, goalMs: goal }, [channel.port2]);
+        if (prime) {
+          // The hidden native decoder can be stalled or far behind. Drive
+          // the selected decoder from sound itself, independent of that layer.
+          watchOriginal = followPacedSound(goal, () => sound.current?.targetAge(),
+            () => screenAudioTargetMs(screenOutputDelay(audio)),
+            goalMs => { if (!disposed && stopCorrection) worker?.postMessage({ goalMs }); });
+          return;
+        }
+        endCorrection.current = () => restore('failed');
         watchOriginal = observeScreenVideoAge(original, nativeAge => {
           const target = sound.current?.targetAge();
           if (ordinary && !repairOnly) nativeSync?.(nativeAge, target);
@@ -208,6 +235,7 @@ export function useScreenPresentation(
       worker.onmessage = ({ data }) => {
         if (disposed) return;
         if (typeof data?.heldMs === 'number' && typeof data.sampledAt === 'number') {
+          highRate = data.highRate === true;
           delay.observeQueue(data.heldMs, data.sampledAt - performance.timeOrigin);
           return;
         }
@@ -242,8 +270,13 @@ export function useScreenPresentation(
     return dispose;
   }, [source, track, smooth, floating, setFramePacing, nativeClock, nativeSync, direct, directAudio, videoOnly, repairOnly]);
 
+  // Outside control, apply the bounded grace only to the same pair and
+  // only when the backup audio clock can still keep up.
+  const keepInteractive = recoveringVideo && !audio?.muted && !track?.muted &&
+    (screenOutputDelay(audio) ?? Infinity) <= 55;
   const layer = !floating && presentation?.smooth === smooth && presentation.source === source &&
-    presentation.track === track && (smooth || (audioReady && presentation.audio === audio)) ? presentation : undefined;
+    presentation.track === track && (smooth || controlling || ((audioReady || keepInteractive) && presentation.audio === audio))
+    ? presentation : undefined;
   useEffect(() => {
     if (follow) return () => follow();
   }, [follow, audio, track]);

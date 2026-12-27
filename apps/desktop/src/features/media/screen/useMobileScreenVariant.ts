@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { Device } from 'mediasoup-client';
+import { udpMediaOptions } from '@cove/client-core';
 import type { Socket } from 'socket.io-client';
 import {
   MOBILE_SCREEN_MAX_FPS,
@@ -172,7 +173,7 @@ async function createTransport(socket: Socket, device: Device, current: () => bo
   };
   try {
     if (!current()) throw new Error('Screen share ended');
-    const transport = device.createSendTransport(params as never);
+    const transport = device.createSendTransport(udpMediaOptions(params) as never);
     let retryWindow: ReturnType<typeof setTimeout> | undefined;
     const release = () => {
       transport.close();

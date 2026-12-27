@@ -59,11 +59,14 @@ test('send and receive transport RPCs are both outstanding before either ACK', a
   await flush();
   expect(Object.keys(replies)).toEqual(['send', 'recv']);
   expect(f.deps.sendTransport.current).toBeNull();
-  replies.recv({ id: 'recv' });
+  const iceCandidates = [{ protocol: 'tcp' }, { protocol: 'udp' }];
+  replies.recv({ id: 'recv', iceCandidates });
   await flush();
   expect(f.deps.recvTransport.current).not.toBe(receive);
-  replies.send({ id: 'send' });
+  replies.send({ id: 'send', iceCandidates });
   await setup;
+  expect(f.deps.deviceRef.current.createSendTransport).toHaveBeenCalledWith({ id: 'send', iceCandidates: [iceCandidates[1]] });
+  expect(f.deps.deviceRef.current.createRecvTransport).toHaveBeenCalledWith({ id: 'recv', iceCandidates: [iceCandidates[1]] });
   expect(f.deps.sendTransport.current).toBe(send);
   expect(f.deps.recvTransport.current).toBe(receive);
   await f.dispose();
@@ -81,7 +84,7 @@ test('ICE registrations retain resource ownership across operations and invalida
   } as any);
   request.mockImplementation((async (_socket: any, event: string, payload: any) => {
     if (event === 'ms:capabilities') return {};
-    return { id: payload.direction, iceRestart: { version: 1, sessionId: `owner-${payload.direction}` } };
+    return { id: payload.direction, iceCandidates: [{ protocol: 'udp' }], iceRestart: { version: 1, sessionId: `owner-${payload.direction}` } };
   }) as any);
   await f.api.setupDevice();
   f.deps.socket.id = 'later-session';

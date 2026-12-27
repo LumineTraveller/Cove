@@ -1,0 +1,14 @@
+[package]
+name = "cove-remote-webtransport"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wtransport = "=0.7.2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }
+time = "0.3"
+
+[profile.release]
+opt-level = 2
+strip = true

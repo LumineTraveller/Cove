@@ -8,7 +8,7 @@ const EMBEDDED_MANIFEST_PATH = 'resources/cove-integrity.json';
 const REQUIRED_FILES = [
   'Cove.exe', 'resources/app.asar',
   'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe',
-  'resources/remote-shortcut-helper.exe',
+  'resources/remote-shortcut-helper.exe', 'resources/voice-output-helper.exe',
   'resources/application-audio-helper.exe', 'resources/screen-audio-loopback.exe', 'resources/elevate.exe',
   'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node',
 ];
@@ -188,6 +188,7 @@ async function generateInstallationIntegrity({ appOutDir, outputDir, version, pl
     if (!entries.some(entry => entry.relative === required)) throw new Error(`Missing required version payload: ${required}`);
   }
   assertX64Executable(path.join(root, 'Cove.exe'));
+  assertX64Executable(path.join(root, 'resources', 'voice-output-helper.exe'));
   assertX64Executable(path.join(root, 'resources', 'screen-audio-loopback.exe'));
   assertX64Executable(path.join(root, 'resources', 'native-screen-capture-helper.exe'));
   assertX64Executable(path.join(root, 'resources', 'native-screen-handles.node'));

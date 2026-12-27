@@ -44,10 +44,11 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       if (data === 'stop') { this.stop(false); return; }
       if (Number.isFinite(data?.webClock)) {
         this.webClock = data.webClock;
-        if (!data.webClock) this.cover = null;
+        if (!data.webClock) { this.cover = null; this.packetOrigin = undefined; }
         else if (!this.cover) {
           this.cover = new Float32Array(960);
           this.coverIndex = 0;
+          this.coverValid = false;
         }
         return;
       }
@@ -69,9 +70,12 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
   receive(pcm) {
     if (this.failed) return;
     if (pcm.stereo) {
-      this.marker = pcm.stereo;
-      this.receivedAt = pcm.receivedAt;
-      this.packetIndex = pcm.packet;
+      if (Number.isFinite(pcm.receivedAt)) {
+        this.marker = pcm.stereo;
+        this.receivedAt = pcm.receivedAt;
+        this.packetIndex = pcm.packet;
+      }
+      if (Number.isSafeInteger(pcm.packet)) pcm.stereo.packet = pcm.packet;
       pcm = pcm.stereo;
     }
     const frames = pcm.length / 2;
@@ -120,6 +124,7 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       this.queue.length = 0;
       this.available = 0;
       this.marker = null;
+      this.packetOrigin = undefined;
       this.input?.postMessage?.(null);
       this.port.postMessage('recovering');
     } else if (!this.ready) {
@@ -167,7 +172,7 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     // A busy audio device can render four 128-sample quanta in one callback.
     // Bridge a scheduling slip with the warm, continuously decoded WebRTC
     // input. Actual loss is detected by the RTP clock in the receiver worker.
-    // A short TCP/worker stall can deliver several intact packets at
+    // A short network or worker stall can deliver several intact packets at
     // once. Stay on the connected input until the burst has caught up with
     // the output clock. Never add a waiting period to continuous playout.
     const catchingUp = this.dryFrames >= 1152 && this.available < this.dryFrames + 480;
@@ -177,6 +182,7 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     const lastL = this.lastL;
     const lastR = this.lastR;
     if (dry) {
+      this.packetOrigin = undefined;
       this.mix = 0;
       this.dryFrames += outL.length;
       // This is the maximum time on the native input before retiring the
@@ -217,6 +223,8 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
       // audio which was already heard through the native path.
       const head = this.queue[0];
       const length = head.length / 2;
+      if (this.cursor === 0 && this.selected)
+        this.packetOrigin = length === 480 && Number.isSafeInteger(head.packet) ? currentFrame + i - head.packet * 480 : undefined;
       if (this.marker === head) {
         // Report the actual sample position, independent of UI message delay.
         if (this.selected && this.cursor === 0) {
@@ -247,16 +255,24 @@ class ScreenAudioPlayback extends AudioWorkletProcessor {
     // the optional endpoint is audible. No look-ahead or extra playout
     // queue. The browser can bridge a late packet at the same deadline.
     if (this.cover && !this.failed) {
+      // Keep an exact position on the decoded 48 kHz timeline. Concealment
+      // or a new device generation invalidates it until the next real stamp.
+      const continuous = fast && this.selected && this.mix === 1 && this.packetOrigin !== undefined;
+      if (!continuous) this.coverValid = false;
       for (let i = 0; i < outL.length; ++i) {
+        if (!this.coverIndex) this.coverValid = continuous;
         this.cover[this.coverIndex] = outL[i];
         this.cover[480 + this.coverIndex] = outR[i];
         if (++this.coverIndex === 480) {
-          try { this.input.postMessage({ cover: this.cover, at: this.webClock + (currentFrame + i - 479) / 48 }); }
+          const through = this.coverValid
+            ? currentFrame + i + 1 - this.packetOrigin + (i === outL.length - 1 ? slip : 0) : 0;
+          try { this.input.postMessage({ cover: this.cover, through, at: this.webClock + (currentFrame + i - 479) / 48 }); }
           catch { this.cover = null; break; }
           this.coverIndex = 0;
         }
       }
     }
+    if (this.packetOrigin !== undefined) this.packetOrigin -= slip;
     this.lastL = outL[outL.length - 1];
     this.lastR = outR[outR.length - 1];
     return !this.failed;

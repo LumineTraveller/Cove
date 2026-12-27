@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { SharingModal as Modal } from '../../../components/SharingModal';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { CoveButton } from '../../../components/CoveUi';
 import { useCoveTheme, useThemedStyles } from '../../settings/ThemeProvider';
@@ -16,6 +16,8 @@ import {
   normalizeMobileDiagnostics,
   mobileRoundTripTimeMs,
   videoBitrate,
+  recentScreenSend,
+  screenSendLimit,
   videoDiagnosticSample,
   videoEncodingPerformance,
   type MobileDiagnosticsInput,
@@ -136,7 +138,9 @@ export function MobileDiagnostics({
     video?.values.framesPerSecond ??
     encodingPerformance.framesPerSecond ??
     undefined;
+  const recent = sending ? recentScreenSend(report ?? undefined) : undefined;
   const ready = sending ? report?.screenEncoder?.ready : undefined;
+  const software = /^(?:libaom|libvpx|openh264|libx264)\b/i.test(video?.encoderImplementation ?? '');
   const viewing = report?.screenReceive;
   const receive = viewing?.current;
   const display = (value: number | null | undefined, unit = '') =>
@@ -206,6 +210,19 @@ export function MobileDiagnostics({
                   </Text>
                   {sending && (
                     <>
+                      {recent && (
+                        <>
+                          <Text style={styles.metric}>
+                            近 {recent.seconds} 秒平均帧率
+                          </Text>
+                          <Text style={styles.metric}>
+                            输入 {display(recent.source)}　编码 {display(recent.encoded)}　发送 {display(recent.sent)}
+                          </Text>
+                          <Text style={styles.metric}>
+                            每帧编码 {display(recent.encodeMs, ' ms')}　每包排队 {display(recent.queueMs, ' ms')}
+                          </Text>
+                        </>
+                      )}
                       <Text style={styles.metric}>
                         实际编码器　
                         {video?.encoderImplementation ??
@@ -214,7 +231,7 @@ export function MobileDiagnostics({
                       </Text>
                       <Text style={styles.metric}>
                         原生硬件加速　
-                        {ready
+                        {software ? '否' : ready
                           ? ready.hardwareAccelerated
                             ? '是（已初始化）'
                             : '否'
@@ -241,15 +258,7 @@ export function MobileDiagnostics({
                             )} ms／帧`}
                       </Text>
                       <Text style={styles.metric}>
-                        质量限制原因　
-                        {video?.qualityLimitationReason
-                          ? {
-                              none: '无',
-                              cpu: 'CPU',
-                              bandwidth: '带宽',
-                              other: '其他',
-                            }[video.qualityLimitationReason]
-                          : '未提供'}
+                        帧率影响因素　{screenSendLimit(video?.qualityLimitationReason, recent)}
                       </Text>
                       {!!report.screenEncoder?.attempts.length && (
                         <Text style={styles.metric}>

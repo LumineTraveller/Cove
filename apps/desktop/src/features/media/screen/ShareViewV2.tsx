@@ -35,6 +35,9 @@ export function ShareViewV2({
   debug: boolean;
   onToggleDebug: () => void;
   remoteControl: {
+    inputTransport?: 'QUIC' | 'Socket.IO';
+    phone?: boolean;
+    textInput?: boolean;
     state: 'available' | 'pending' | 'active' | 'unsupported';
     sharerActive?: boolean;
     controllerName?: string;
@@ -113,6 +116,8 @@ export function ShareViewV2({
               displayed={displayed}
               diagnosticsEnabled={rtc.statsEnabled}
               controlling={remoteControl.state === 'active' && !annotations.localActive && !floating}
+              touchTarget={remoteControl.phone}
+              textInput={remoteControl.textInput}
               onInput={onInput}
               onSize={onRemoteVideoSize}
             />
@@ -142,6 +147,7 @@ export function ShareViewV2({
         {debug && (
           <DiagnosticsOverlayV2
             rtc={rtc}
+            remoteInputTransport={remoteControl.inputTransport}
             compact={diagnosticsCompact}
             onToggleCompact={onToggleDiagnosticsCompact}
           />
@@ -201,6 +207,8 @@ export function ShareViewV2({
         onMute={toggleVolumeMute}
         onRemote={onRequestRemote}
         remoteState={remoteControl.state}
+        remotePhone={remoteControl.phone}
+        beingControlled={remoteControl.sharerActive}
         remoteCooldownSeconds={remoteControl.cooldownSeconds ?? 0}
         onStopRemote={onStopRemote}
         onFull={toggleNativeFullscreen}

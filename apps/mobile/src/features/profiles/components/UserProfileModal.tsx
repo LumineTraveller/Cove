@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Modal,
   ScrollView,
   KeyboardAvoidingView,
   Platform,
@@ -10,6 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SharingModal as Modal } from '../../../components/SharingModal';
 import {
   Check,
   Hash,

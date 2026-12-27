@@ -53,15 +53,21 @@ public final class CoveScreenModule extends ReactContextBaseJavaModule {
             }
         });
     }
+    @ReactMethod public void getScreenSendHistory(String sessionId, Promise promise) {
+        ThreadUtils.runOnExecutor(() -> {
+            try { promise.resolve(CoveScreenRuntime.screenHistory(sessionId)); }
+            catch (RuntimeException error) { promise.reject("SCREEN_HISTORY", error.getMessage(), error); }
+        });
+    }
     @ReactMethod public void getScreenEncoderCapabilities(Promise promise) {
         ThreadUtils.runOnExecutor(() -> {
             try { promise.resolve(CoveScreenRuntime.encoderCapabilities(getReactApplicationContext())); }
             catch (Exception error) { promise.reject("SCREEN_ENCODER", error.getMessage(), error); }
         });
     }
-    @ReactMethod public void prepareScreenVideo(Promise promise) {
+    @ReactMethod public void prepareScreenVideo(int width, int height, boolean preferSoftwareAvc, Promise promise) {
         ThreadUtils.runOnExecutor(() -> {
-            try { promise.resolve(CoveScreenRuntime.prepareVideo(getReactApplicationContext())); }
+            try { promise.resolve(CoveScreenRuntime.prepareVideo(getReactApplicationContext(), width, height, preferSoftwareAvc)); }
             catch (Exception error) { promise.reject("SCREEN_VIDEO", error.getMessage(), error); }
         });
     }

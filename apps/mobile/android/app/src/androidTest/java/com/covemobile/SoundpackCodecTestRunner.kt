@@ -28,6 +28,12 @@ class SoundpackCodecTestRunner : Instrumentation() {
     var directory: File? = null
     try {
       check(targetContext.packageName == "com.cove.mobile.refactor") { "Codec tests require the isolated debug package" }
+      if (suite == "remoteInput") {
+        result.putString("stream", ControllerInputNativeTest.run())
+        result.putInt("passed", 1)
+        finish(0, result)
+        return
+      }
       if (suite == "screenSource") {
         result.putString("stream", com.oney.WebRTCModule.CoveScreenVideoSourceNativeTest.run(targetContext))
         result.putInt("passed", 1)

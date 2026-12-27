@@ -1,4 +1,5 @@
-import { isScreenAudioPreroll, opusPacketSamples, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoRefresh } from './screenRtpTiming';
+import { isScreenAudioPreroll, opusPacketSamples, ScreenOpusContinuity, ScreenRtpFlow, ScreenRtpReorder, ScreenRtpTiming, ScreenVideoDecodeBudget, ScreenVideoRefresh } from './screenRtpTiming';
+import { avcScreenCodec, av1ScreenCodec, MobileFramePacer } from './screenVideoCodec';
 import { ScreenTransit } from './screenFrameCadence';
 
 type Frame = RTCEncodedAudioFrame | RTCEncodedVideoFrame;
@@ -22,26 +23,27 @@ function copyPayload(frame: Payload): Payload {
   return { timestamp: frame.timestamp, data, sequenceNumber, receiveTime };
 }
 type Start = { id: number; output?: WritableStream<VideoFrame>; audio?: MessagePort; measure?: boolean;
-  paced?: MessagePort; speaker?: MessagePort; softwareVideo?: boolean };
+  paced?: MessagePort; speaker?: MessagePort; softwareVideo?: boolean; mobileCodec?: string };
 type Pipe = {
   readable: ReadableStream<Frame>;
   writable: WritableStream<Frame>;
-  options?: { forwardOnly?: boolean; kind: string; softwareVideo?: boolean };
+  options?: { forwardOnly?: boolean; kind: string; softwareVideo?: boolean; android?: boolean };
   sendKeyFrameRequest?(): Promise<void>;
 };
 const scope = globalThis as unknown as {
   onrtctransform: (event: { transformer: Pipe }) => void;
-  onmessage: (event: MessageEvent<Start | 'stop'>) => void;
+  onmessage: (event: MessageEvent<Start | 'stop' | { id: number; replaceSpeaker: MessagePort }>) => void;
   postMessage(message: 'ready' | 'error' | 'flow' | 'audio-running' | { id: number; type: 'video' | 'unavailable' }): void;
 };
 
 const videoConfig: VideoDecoderConfig = {
-  codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true,
+  codec: av1ScreenCodec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true,
 };
 const audioConfig: AudioDecoderConfig = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 };
 
 let observe: ((frame: Frame) => void) | undefined;
 let cancel: (() => void) | undefined;
+let replaceSpeaker: ((generation: number, port: MessagePort) => void) | undefined;
 let receiver: Pipe | undefined;
 let audioFlow: ScreenRtpFlow | undefined;
 let lastAudioTimestamp: number | undefined;
@@ -60,7 +62,9 @@ scope.onrtctransform = ({ transformer }) => {
   const flow = new ScreenRtpFlow();
   const audio = transformer.options?.kind === 'audio';
   audioFlow = audio ? flow : undefined;
-  const refresh = !audio && !transformer.options?.softwareVideo && transformer.sendKeyFrameRequest
+  // Variable-rate MediaProjection pauses are not reference loss. A synthetic
+  // refresh can itself queue a full-size IDR for several frame intervals.
+  const refresh = !audio && !transformer.options?.android && !transformer.options?.softwareVideo && transformer.sendKeyFrameRequest
     ? new ScreenVideoRefresh() : undefined;
   const pass = new TransformStream<Frame, Frame>({
     transform(frame, controller) {
@@ -94,10 +98,18 @@ scope.onrtctransform = ({ transformer }) => {
 };
 
 scope.onmessage = ({ data }) => {
+  if (data !== 'stop' && 'replaceSpeaker' in data) {
+    if (replaceSpeaker) replaceSpeaker(data.id, data.replaceSpeaker);
+    else data.replaceSpeaker.close();
+    return;
+  }
   cancel?.();
   if (data === 'stop') return;
-  const { id, audio, output, paced, measure, softwareVideo } = data;
-  let speaker = data.speaker;
+  const { id, audio, output, paced, measure, softwareVideo, mobileCodec } = data;
+  let lastVideoInput = -Infinity;
+  const mobilePacer = mobileCodec && output ? new MobileFramePacer() : undefined;
+  let delivery = Promise.resolve();
+  let speaker: MessagePort | undefined;
   const packetTimes = new Map<number, number>();
   let listening = false;
   let outputIndex = 0;
@@ -107,17 +119,26 @@ scope.onmessage = ({ data }) => {
     listening = false;
     packetTimes.clear();
   };
-  if (speaker) {
-    speaker.onmessage = event => {
-      if (event.data === 'ready') listening = true;
-      else detachSpeaker();
+  if (audio && measure) {
+    replaceSpeaker = (generation, port) => {
+      if (generation !== id) { port.close(); return; }
+      detachSpeaker();
+      outputIndex = 0;
+      speaker = port;
+      port.onmessage = event => {
+        if (speaker !== port) return;
+        if (event.data === 'ready') listening = true;
+        else detachSpeaker();
+      };
+      port.onmessageerror = () => { if (speaker === port) detachSpeaker(); };
     };
-    speaker.onmessageerror = detachSpeaker;
+    if (data.speaker) replaceSpeaker(id, data.speaker);
   }
   let stamp: { sampleTimeUs: number; receivedAt: number } | undefined;
   let lastStamp = -Infinity;
   let lastPlayed = -Infinity;
   const arrivals = paced ? new Map<number, number>() : undefined;
+  const videoBudget = paced && !softwareVideo && !mobileCodec ? new ScreenVideoDecodeBudget() : undefined;
   const newClock = () => new ScreenRtpTiming(audio ? 48 : 90);
   let timing = newClock();
   let decoder: VideoDecoder | AudioDecoder | undefined;
@@ -159,6 +180,7 @@ scope.onmessage = ({ data }) => {
     if (stopped) return;
     stopped = true;
     observe = cancel = undefined;
+    replaceSpeaker = undefined;
     order.close();
     clearInterval(timer);
     if (decoder && decoder.state !== 'closed') decoder.close();
@@ -184,10 +206,25 @@ scope.onmessage = ({ data }) => {
         writes++;
         paced.postMessage({ frame, receivedAt }, [frame]);
       } else if (writer) {
-        const current = new VideoFrame(frame, { timestamp: Math.round(performance.now() * 1_000) });
         writes++;
-        try { await writer.write(current); }
-        finally { current.close(); writes--; }
+        try {
+          if (mobilePacer) {
+            const now = performance.now();
+            const due = now + mobilePacer.wait(frame.timestamp, now);
+            // Serialize deadlines, not decoding or RTP. A timer that woke late
+            // must not let a subsequent frame overtake this one.
+            delivery = delivery.then(() => {
+              const delay = due - performance.now();
+              if (!stopped && delay > 1)
+                return new Promise<void>(resolve => setTimeout(resolve, Math.ceil(delay)));
+            });
+            await delivery;
+            if (stopped) return;
+          }
+          const current = new VideoFrame(frame, { timestamp: Math.round(performance.now() * 1_000) });
+          try { await writer.write(current); }
+          finally { current.close(); }
+        } finally { writes--; }
       }
       if (stopped) return;
       lastOutput = performance.now();
@@ -229,6 +266,10 @@ scope.onmessage = ({ data }) => {
       if (stamp && Math.abs(stamp.sampleTimeUs - samples.timestamp) <= 1) {
         audio.postMessage({ stereo, receivedAt: stamp.receivedAt, packet }, [stereo.buffer]);
         stamp = undefined;
+      } else if (packet !== undefined) {
+        // A short dropout may end between periodic playout reports. The
+        // standby copy can re-anchor on the very next decoded packet.
+        audio.postMessage({ stereo, packet }, [stereo.buffer]);
       } else audio.postMessage(stereo, [stereo.buffer]);
     } catch { stop(); }
     finally { samples.close(); }
@@ -263,7 +304,11 @@ scope.onmessage = ({ data }) => {
       decoder.configure(audioConfig);
     }
     timer = setInterval(() => {
-      if (performance.now() - lastOutput > (announced || audio ? 500 : 2_300)) stop();
+      const now = performance.now();
+      // MediaProjection emits nothing on a static screen. Keep a verified
+      // decoder through reading pauses, but never mask a live decoder stall.
+      if (mobileCodec && announced && now - lastVideoInput >= 450 && now - lastOutput < 10_000) return;
+      if (now - lastOutput > (announced || audio ? 500 : 2_300)) stop();
     }, 150);
     observe = frame => {
       // Reject pre-roll before it can establish the initial pair or change
@@ -295,6 +340,13 @@ scope.onmessage = ({ data }) => {
         void receiver?.sendKeyFrameRequest?.().catch(() => {});
       }
       return;
+    }
+    if (mobileCodec) {
+      if (announced && now - lastVideoInput >= 500) {
+        timing = newClock();
+        lastOutput = now;
+      }
+      lastVideoInput = now;
     }
     if (!audio && !announced && decoder && 'type' in frame && frame.type === 'key') {
       timing = newClock();
@@ -328,7 +380,10 @@ scope.onmessage = ({ data }) => {
     }
     // A 90 ms scheduling gap can release nine 10 ms packets in one turn.
     // Bound outstanding Opus work by duration, even as packet size changes.
-    if (!sample || (audio ? queued >= (sample.ticks === 480 ? 12 : 6) : queued > 20)) { stop(); return; }
+    if (!sample) { stop(); return; }
+    const overloaded = audio ? queued >= (sample.ticks === 480 ? 12 : 6)
+      : videoBudget && announced ? !videoBudget.accepts(now, queued, sample.ticks) : queued > 20;
+    if (overloaded) { stop(); return; }
     if (audio) {
       if ('type' in frame || !frame.data.byteLength) { stop(); return; }
       const toc = new Uint8Array(frame.data, 0, 1)[0];
@@ -369,16 +424,24 @@ scope.onmessage = ({ data }) => {
     }
     if (!('type' in frame) || frame.type === 'empty') { stop(); return; }
     if (!decoder) {
+      const codec = mobileCodec?.startsWith('avc1.')
+        ? avcScreenCodec(frame.data) : mobileCodec ?? videoConfig.codec;
+      if (!codec) { stop(); return; }
       const video = new VideoDecoder({ output: draw, error: stop });
       decoder = video;
-      video.configure(softwareVideo
-        ? { ...videoConfig, hardwareAcceleration: 'prefer-software' } : videoConfig);
+      video.configure({ ...videoConfig, codec,
+        ...(softwareVideo && { hardwareAcceleration: 'prefer-software' as const }) });
     }
     if (arrivals) {
       // Use the same RTP timeline from before the recovery. Anchoring to
       // the late key frame alone would preserve its entire transmission delay.
       const metadata = (frame as RTCEncodedVideoFrame).getMetadata?.() as { receiveTime?: number } | undefined;
-      if (arrivals.size >= 32) arrivals.clear();
+      if (arrivals.size >= 32) {
+        // Old references can still be inside the hardware decoder.
+        // Evict only the oldest timestamp, never a whole live burst.
+        const oldest = arrivals.keys().next().value;
+        if (oldest !== undefined) arrivals.delete(oldest);
+      }
       const received = Math.min(metadata?.receiveTime ?? now, transit.reference(frame.timestamp) ?? now);
       arrivals.set(sample.timestampUs, performance.timeOrigin + received);
     }

@@ -134,6 +134,16 @@ test('the screen worker re-primes only untouched Opus pre-roll and always forwar
   assert.equal(blocks.length, count + 1);
   assert.equal(decoder.state, 'configured');
   assert.deepEqual(forwarded, Array.from({ length: next }, (_, i) => i));
+  const stale: any = { close() { this.closed = true; } };
+  host.onmessage({ data: { id: 4, replaceSpeaker: stale } });
+  assert.equal(stale.closed, true);
+  const second: any = { postMessage(block: unknown) { standby.push(block); }, close() {} };
+  host.onmessage({ data: { id: 5, replaceSpeaker: second } });
+  second.onmessage({ data: 'ready' });
+  speaker.onmessage({ data: 'stop' });
+  audio.onmessage({ data });
+  assert.equal(standby.at(-1), data);
+  assert.equal(decoder.state, 'configured', 'device recovery leaves the decoder alone');
   // Replay two trains observed after a queued AV1 key frame. Even the
   // delayed packets reach native WebRTC immediately in their wire order.
   t.mock.timers.enable({ apis: ['setTimeout'] });

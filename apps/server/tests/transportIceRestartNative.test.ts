@@ -49,6 +49,8 @@ test('loopback Socket.IO/native worker ICE restart keeps RTP identities and reje
   const request = (event: string, data: unknown) => client.timeout(3000).emitWithAck(event, data);
   const send = await request('ms:create-transport', { direction: 'send' });
   const receive = await request('ms:create-transport', { direction: 'recv' });
+  for (const params of [send, receive])
+    assert.deepEqual(params.iceCandidates.map((c: { protocol: string }) => c.protocol), ['udp']);
   assert.equal(send.iceRestart?.version, 1);
   assert.equal(receive.iceRestart?.version, 1);
   const outgoing = peer.sendTransport!;
@@ -73,6 +75,7 @@ test('loopback Socket.IO/native worker ICE restart keeps RTP identities and reje
     const duplicate = await request('ms:restart-ice', payload);
     assert.ok(duplicate.iceParameters.usernameFragment === result.iceParameters.usernameFragment);
     assert.equal(rotations, 1);
+    assert.deepEqual(outgoing.iceCandidates.map(c => c.protocol), ['udp']);
     assert.equal(peer.sendTransport, outgoing);
     assert.equal(peer.recvTransport, incoming);
     assert.equal(peer.producers.get(producer.id), producer);

@@ -138,6 +138,26 @@ test('only the selected session accepts fresh stereo standby blocks on the priva
   } finally { f.close(); }
 });
 
+test('a cover cursor cannot advance beyond published PCM or cross into an old output generation', async t => {
+  const f = pipe();
+  t.after(f.close);
+  const port = f.open(42);
+  const child = f.children[0];
+  const stereo = new Float32Array(960);
+  child.stdout.write('0 0.000 0\n1 35.000 0\n');
+  for (let i = 0; i < 40; ++i) {
+    port.emit('message', { data: { stereo, receivedAt: Date.now() } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  f.command(42, 'enable', .8, Date.now() + 120, { packet: 30, playedAt: Date.now() + 30 });
+  for (const through of [39 * 480 + 29, 1, -1, 41 * 480, 12345.6]) {
+    port.emit('message', { data: { cover: stereo, at: Date.now() + 40, through } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(child.packets.filter(b => b.readUInt32LE() === 5).map(b => b.readUInt32LE(4)),
+    [39 * 480 + 29, 0, 0, 0, 0]);
+});
+
 test('queued standby writes cannot displace a recovered primary packet in a Windows burst', async () => {
   const f = pipe();
   try {
@@ -185,6 +205,47 @@ test('drained standby audio does not extend the pipe limit while its callbacks a
   } finally { f.close(); }
 });
 
+test('a returning Opus burst has one bounded callback to pass a previously drained pipe', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const f = pipe();
+  try {
+    for (const id of [1, 2, 3]) {
+      const port = f.open(id);
+      const child = f.children[id - 1];
+      const stereo = new Float32Array(960);
+      const send = () => port.emit('message', { data: { stereo, receivedAt: now } });
+      child.stdout.write('0 0.000 0\n1 35.000 0\n');
+      for (let i = 0; i < 30; ++i) { now += 10; send(); }
+      await new Promise<void>(r => setImmediate(r));
+      child.stdin.cork();
+      if (id === 3) { send(); send(); }
+      now += 80;
+      if (id === 3) {
+        for (let i = 0; i < 3; ++i) send();
+        assert.equal(child.killed, true, 'already blocked before the interruption');
+        continue;
+      }
+      for (let i = 0; i < 8; ++i) send();
+      assert.equal(child.killed, false);
+      if (id === 1) {
+        child.stdin.uncork();
+        await new Promise<void>(r => setImmediate(r));
+        assert.deepEqual(child.packets.slice(-8).map(p => p.readUInt32LE(4)), [30, 31, 32, 33, 34, 35, 36, 37]);
+        child.stdin.cork();
+        now += 10;
+        for (let i = 0; i < 4; ++i) send();
+        assert.equal(child.killed, false);
+      } else {
+        for (let i = 0; i < 3; ++i) send();
+        assert.equal(child.killed, false);
+      }
+      send();
+      assert.equal(child.killed, true, 'bounded even within the first task');
+    }
+  } finally { f.close(); }
+});
+
 test('a blocked pipe cannot accumulate primary blocks behind standby audio', async () => {
   const f = pipe();
   try {
@@ -225,6 +286,10 @@ test('arrival pressure warns once before starvation and keeps supplying every PC
       f.command(id, 'enable', 1, now + 125, { packet: 0, playedAt: now + 28 });
       for (let i = 1; i < 400; ++i) send(i % 80 === 27 ? 30 : 3 * (i % 3));
       assert.equal(warnings(), 0, 'an isolated scheduling or ordering spike has no effect');
+      // Eight real 10 ms slots released together after a network stall.
+      for (const lag of [74, 65, 55, 46, 37, 28, 19, 10, 1]) send(lag);
+      assert.equal(warnings(), 0, 'a burst catching up must not evict a verified endpoint');
+      for (let i = 0; i < 24; ++i) send(0);
       const ramp = [
         [6, 7, 9, 10, 14, 12, 19, 21, 26],
         [9, 10, 12, 13, 16, 17, 19, 20],
@@ -309,8 +374,8 @@ function fakeOutput(t: import('node:test').TestContext) {
     else Reflect.deleteProperty(globalThis, 'window');
   });
   return { context, output, track, gates, calls,
-    open(web: () => number | undefined = () => 78) {
-      const speaker = openScreenSpeaker(track as never, output as never, web);
+    open(web: () => number | undefined = () => 78, lost?: (stable: boolean) => void) {
+      const speaker = openScreenSpeaker(track as never, output as never, web, undefined, lost && { lost });
       opened.push(speaker);
       return speaker;
     },
@@ -360,6 +425,20 @@ test('a measured handoff follows screen gain, master gain, and mute and restores
   assert.deepEqual(f.gates, [1]);
   f.lose();
   assert.equal(speaker.targetAge(), undefined);
+});
+
+test('a long measured browser queue reserves a future fade instead of abandoning the faster device', async t => {
+  const f = fakeOutput(t);
+  f.context.outputLatency = .165;
+  f.context.getOutputTimestamp = () => ({ contextTime: 4.82, performanceTime: performance.now() });
+  const speaker = f.open(() => 196)!;
+  speaker.stamp(75, performance.timeOrigin + performance.now() + 150);
+  f.probe(26);
+  await Promise.resolve();
+  f.probe(26, 1);
+  assert.deepEqual(f.calls, [['enable', .4]]);
+  f.lose();
+  assert.equal(f.gates.at(-1), 1);
 });
 
 test('a bursty screen subscription cannot switch output even if the device is faster', async t => {
@@ -550,6 +629,72 @@ test('a worklet re-prime during a silent device probe requires a fresh clock but
   speaker.stamp(80, current());
   f.probe(35, 1);
   assert.deepEqual(f.calls, [['enable', .4]]);
+});
+
+test('a worklet re-prime after device verification keeps the silent sink and requires a fresh sample', async t => {
+  const f = fakeOutput(t);
+  const speaker = f.open()!;
+  const now = () => performance.timeOrigin + performance.now();
+  speaker.stamp(7, now());
+  f.probe(35, 3);
+  await Promise.resolve();
+  assert.equal(speaker.coverWebRecovery(() => assert.fail()), false);
+  speaker.webReady();
+  f.probe(35, 5);
+  assert.deepEqual(f.calls, []);
+  speaker.stamp(88, now());
+  f.probe(35, 1);
+  assert.deepEqual(f.calls, [['enable', .4]]);
+});
+
+test('a measured eight millisecond saving is useful on a low latency endpoint', async t => {
+  const f = fakeOutput(t);
+  f.context.outputLatency = .024;
+  const speaker = f.open(() => 55)!;
+  assert.ok(speaker);
+  speaker.stamp(3, performance.timeOrigin + performance.now());
+  f.probe(38, 5);
+  await Promise.resolve();
+  f.probe(38, 2);
+  assert.deepEqual(f.calls, []);
+  f.probe(37, 3);
+  assert.deepEqual(f.calls, [['enable', .4]]);
+});
+
+test('a verified silent probe can retry after an interrupted handoff, but not after a valid slow result', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fakeOutput(t);
+  const lost: boolean[] = [];
+  const first = f.open(() => 76, value => lost.push(value))!;
+  first.stamp(3, performance.timeOrigin + performance.now());
+  f.probe(35, 2);
+  await Promise.resolve();
+  first.coverWebRecovery(() => assert.fail());
+  t.mock.timers.tick(6000);
+  assert.deepEqual(lost, [false]);
+  const second = f.open(() => 55, value => lost.push(value))!;
+  second.stamp(3, performance.timeOrigin + performance.now());
+  f.probe(45, 4);
+  await Promise.resolve();
+  f.probe(45, 1);
+  t.mock.timers.tick(6000);
+  assert.deepEqual(lost, [false]);
+  assert.deepEqual(f.calls, [['close'], ['close']]);
+});
+
+test('a stalled cold helper can retry after timeout only on a slow eligible graph', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fakeOutput(t);
+  const loss: boolean[] = [];
+  f.open(() => 155, stable => loss.push(stable));
+  t.mock.timers.tick(6000);
+  assert.deepEqual(loss, [false]);
+  f.open(() => 58, stable => loss.push(stable));
+  t.mock.timers.tick(6000);
+  f.output.deviceOutput.canFollow = () => false;
+  f.open(() => 155, stable => loss.push(stable));
+  t.mock.timers.tick(6000);
+  assert.deepEqual(loss, [false]);
 });
 
 test('a cold standby restart cannot extend the silent device probe deadline', t => {

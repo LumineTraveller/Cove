@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { CaretUp, Cursor, GearSix, PaintBrush, CircleNotch, PictureInPicture } from '@phosphor-icons/react';
 import type { useScreenAnnotations } from './useScreenAnnotations';
+import { WindowsAccessAction } from '../../remote-control/WindowsAccess';
 import './annotationUI.css';
 
 export interface SharePictureInPictureAction {
@@ -12,10 +13,12 @@ export interface SharePictureInPictureAction {
   close(): Promise<void>;
 }
 
-export function ShareOperationsMenu({ self, annotations, remoteState, cooldownSeconds, onRemote, onStopRemote, pictureInPicture }: {
+export function ShareOperationsMenu({ self, annotations, remoteState, remotePhone, beingControlled, cooldownSeconds, onRemote, onStopRemote, pictureInPicture }: {
   self: boolean;
   annotations: ReturnType<typeof useScreenAnnotations>;
   remoteState: 'available' | 'pending' | 'active' | 'unsupported';
+  remotePhone?: boolean;
+  beingControlled?: boolean;
   cooldownSeconds: number;
   onRemote: () => void;
   onStopRemote: () => void;
@@ -39,8 +42,11 @@ export function ShareOperationsMenu({ self, annotations, remoteState, cooldownSe
   const remoteDisabled = !remoteBusy && (remoteState === 'unsupported' || cooldownSeconds > 0 || !annotations.remoteControlAllowed);
   const annotationDisabled = !annotations.ready || annotations.pendingAction || annotations.isRequestPending ||
     !annotations.state?.enabled || (!self && annotations.permission === 'sharer');
-  const remoteTitle = remoteState === 'unsupported' ? '双方都需要支持远控的 Windows 客户端' :
-    !annotations.remoteControlAllowed ? '共享者已禁止远控' : cooldownSeconds > 0 ? `请等待 ${cooldownSeconds} 秒后再申请` : undefined;
+  const remoteTitle = remoteState === 'unsupported'
+    ? remotePhone ? '请让对方在手机共享设置中开启「允许申请远控」' : '当前设备不支持远控，或共享者未开启远控'
+    : !annotations.remoteControlAllowed ? '共享者已禁止远控'
+    : cooldownSeconds > 0 ? `请等待 ${cooldownSeconds} 秒后再申请`
+    : remotePhone ? '左键点击或滑动，右键返回，中键回到主屏幕' : undefined;
   const remote = () => {
     setOpen(false);
     if (remoteBusy) onStopRemote();
@@ -91,8 +97,9 @@ export function ShareOperationsMenu({ self, annotations, remoteState, cooldownSe
       </button> : <button className={remoteState === 'pending' ? 'remote-pending' : ''}
         disabled={remoteDisabled} title={remoteTitle} onClick={remote}>
         {remoteState === 'pending' ? <CircleNotch size={18} /> : <Cursor size={18} />}
-        {remoteState === 'active' ? '停止远程控制' : remoteState === 'pending' ? '取消请求' : cooldownSeconds > 0 ? `${cooldownSeconds} 秒后可申请` : '远程控制'}
+        {remoteState === 'active' ? '停止远程控制' : remoteState === 'pending' ? '取消请求' : cooldownSeconds > 0 ? `${cooldownSeconds} 秒后可申请` : remotePhone ? '控制手机' : '远程控制'}
       </button>}
+      {self && <WindowsAccessAction variant="menu" controlled={beingControlled} />}
       {self && <button aria-label="允许批注" aria-pressed={annotations.annotationsAllowed}
         disabled={!annotations.ready || Boolean(annotations.pendingAction)}
         title="允许时，同频道观看者可直接批注；关闭会撤销绘画输入"

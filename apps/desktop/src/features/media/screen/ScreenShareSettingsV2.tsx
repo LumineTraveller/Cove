@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { CaretDown, SlidersHorizontal, X } from '@phosphor-icons/react';
 import { SCREEN_FPS_OPTIONS, SCREEN_PRESETS, type ScreenFps, type ScreenPreset } from './screenCapture';
+import { WindowsAccessAction } from '../../remote-control/WindowsAccess';
 
 const resolutionPresets = Object.keys(SCREEN_PRESETS) as ScreenPreset[];
 const resolutionLabels = [...resolutionPresets, '原生分辨率'];
@@ -248,6 +249,7 @@ export function ScreenShareSettingsV2({
                 onChange={(event) => onSmoothPlayback(event.target.checked)}
               />
             </label>
+            <WindowsAccessAction variant="settings" controlled={remoteControlActive} disabled={busy} />
           </div>
         </div>
         <button className="primary-wide yellow" disabled={busy} aria-busy={busy} onClick={onConfirm}>

@@ -39,7 +39,7 @@ export function getServerURL(): string {
 }
 
 // socket 在模块加载时创建，login 后 reload 页面使新 URL 生效
-const socketServerURL = getServerURL();
+export const socketServerURL = getServerURL();
 export const socket = io(socketServerURL, {
   autoConnect: false,
   auth: serverSocketAuth(socketServerURL),

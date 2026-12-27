@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { Socket } from 'socket.io-client';
 import { Device } from 'mediasoup-client';
-import type { IceRecoveryRegistration } from '@cove/client-core';
+import { udpMediaOptions, UdpMediaUnavailable, type IceRecoveryRegistration } from '@cove/client-core';
 
 import {
   applyAudioElementOutput,
@@ -24,6 +24,8 @@ import { immediateScreenAccepted, immediateScreens, repairingScreenVideo, screen
 import { checkAv1ScreenPublication } from '../screen/createAv1ScreenSender';
 import { prepareScreenReceiver } from '../screen/screenInteractivePlayback';
 import { AudioPlayoutPolicy, readAudioPlayoutMode } from './audioPlayoutPolicy';
+import type { createVoiceReceiver } from '../voice/voiceReceiver';
+import { isMicrophone, isOpusMicrophone } from '../voice/voiceLatency';
 
 export interface useMediaTransportsDependencies {
   readonly deviceRef: import('react').MutableRefObject<Device | null>;
@@ -150,7 +152,9 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         }),
       ]);
       ensureCurrent();
-      const st = device.createSendTransport(sendParams as never);
+      const sendOptions = udpMediaOptions(sendParams);
+      const recvOptions = udpMediaOptions(recvParams);
+      const st = device.createSendTransport(sendOptions as never);
 
       const bindSend = (outgoing: Transport) => {
         outgoing.on('connect', ({ dtlsParameters }, ok, err) => {
@@ -204,7 +208,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
             const selected = await profile;
             if (!current() || typeof params.id !== 'string' || !params.id || params.id === st.id || params.purpose !== 'screen')
               throw new Error('共享通道不可用');
-            const upload = selected.createSendTransport(params as never);
+            const upload = selected.createSendTransport(udpMediaOptions(params) as never);
             try { bindSend(upload); } catch (error) { upload.close(); throw error; }
             const context = {
               transport: upload, capability: params.iceRestart, ownerSocketId,
@@ -232,7 +236,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           console.log('%c[ms-client] [OK] 发送通道已连通，麦克风/屏幕可以上行', 'color:#22c55e');
         if (state === 'failed')
           console.error(
-            '[ms-client] [ERROR] 发送通道连接失败 - 连接层问题，检查 frp 端口/公网IP 配置',
+            '[ms-client] [ERROR] 发送通道连接失败，请检查公网 IP 和媒体端口的 UDP 转发',
           );
         if (state === 'disconnected') console.warn('[ms-client] [WARN] 发送通道断开（网络抖动？）');
       });
@@ -241,7 +245,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
 
       // ── 接收 transport ───────────────────────────────────────────────────
       ensureCurrent();
-      const rt = device.createRecvTransport(recvParams as never);
+      const rt = device.createRecvTransport(recvOptions as never);
 
       const bindReceive = (incoming: Transport) => {
         incoming.on('connect', ({ dtlsParameters }, ok, err) => {
@@ -267,7 +271,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           try {
             if (!valid() || typeof params.id !== 'string' || !params.id || params.id === rt.id ||
                 params.id === st.id || params.purpose !== 'screen-view') throw new Error('共享接收通道不可用');
-            const view = device.createRecvTransport(params as never);
+            const view = device.createRecvTransport(udpMediaOptions(params) as never);
             try { bindReceive(view); } catch (error) { view.close(); throw error; }
             const context = {
               transport: view, capability: params.iceRestart, ownerSocketId,
@@ -295,7 +299,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           console.log('%c[ms-client] [OK] 接收通道已连通，可以收到别人的音视频', 'color:#22c55e');
         if (state === 'failed')
           console.error(
-            '[ms-client] [ERROR] 接收通道连接失败 - 连接层问题，检查 frp 端口/公网IP 配置',
+            '[ms-client] [ERROR] 接收通道连接失败，请检查公网 IP 和媒体端口的 UDP 转发',
           );
         if (state === 'disconnected') console.warn('[ms-client] [WARN] 接收通道断开（网络抖动？）');
       });
@@ -311,6 +315,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         deps.deviceRef.current = null;
       }
       console.error('[mediasoup] 初始化失败:', e);
+      if (e instanceof UdpMediaUnavailable) throw e;
       return false;
     }
   }, [deps.socket, deps.checkTransport]);
@@ -340,6 +345,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
       let createdConsumer: Consumer | undefined;
       let createdStream: MediaStream | undefined;
       let presentation: Awaited<ReturnType<typeof prepareScreenReceiver>>;
+      let microphoneReceiver: ReturnType<typeof createVoiceReceiver>;
       let stopAudioPlayout = () => {};
       const detachScreenTrack = () => {
         presentation?.dispose();
@@ -354,6 +360,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           deps.setRemoteScreen(current => current?.stream === createdStream ? null : current);
       };
       const cleanup = () => {
+        microphoneReceiver?.dispose();
         presentation?.dispose();
         const consumer = createdConsumer;
         if (consumer) {
@@ -393,7 +400,8 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
 
       try {
         const adaptive = isScreenMedia && receiverMode !== 'native' && readAudioPlayoutMode() === 'adaptive';
-        const immediate = adaptive && !receiverMode && appData?.type === 'screen' && kind === 'video' &&
+        const androidScreen = appData?.client === 'android' && appData?.type === 'screen';
+        const immediate = adaptive && !androidScreen && !receiverMode && appData?.type === 'screen' && kind === 'video' &&
           supportsImmediateScreen(deps.ensureAudioCtx);
         const request = emitAsync<Record<string, unknown>>(deps.socket, 'ms:consume', {
           producerId,
@@ -405,7 +413,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
         // The normal GPU route bypasses the transform. Do not start a
         // redundant decoder there, or bind a worker to a stale consumer.
         const preparing = adaptive && !immediate
-          ? prepareScreenReceiver(kind, request.then(p => p?.rtpParameters, () => undefined))
+          ? prepareScreenReceiver(kind, request.then(p => p?.rtpParameters, () => undefined), androidScreen)
           : undefined;
         const params = await request;
         serverConsumerId = typeof params.id === 'string' ? params.id : undefined;
@@ -424,7 +432,17 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
             : 'mic';
         const direct = immediateScreenAccepted(immediate, params);
         if (adaptive && !direct) {
-          presentation = await (preparing ?? prepareScreenReceiver(kind, params.rtpParameters));
+          presentation = await (preparing ?? prepareScreenReceiver(kind, params.rtpParameters, androidScreen));
+          if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
+            cleanup();
+            return false;
+          }
+        }
+        const mic = isMicrophone(kind, sourceType);
+        if (isOpusMicrophone(kind, sourceType, params.rtpParameters) &&
+            readAudioPlayoutMode() === 'adaptive' && typeof RTCRtpScriptTransform === 'function') {
+          microphoneReceiver = await import('../voice/voiceReceiver')
+            .then(module => module.createVoiceReceiver()).catch(() => undefined);
           if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
             cleanup();
             return false;
@@ -434,8 +452,10 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           ...params,
           streamId: `${streamGroup}-${peerId}`,
           ...(presentation ? { onRtpReceiver: presentation.bind } : {}),
+          ...(microphoneReceiver ? { onRtpReceiver: microphoneReceiver.bind } : {}),
         } as never);
         createdConsumer = consumer;
+        if (microphoneReceiver) consumer.observer.on('close', microphoneReceiver.dispose);
         if (rt !== voice && kind === 'video') await waitForScreenTransport(rt);
         if (generation !== deps.mediaGeneration.current || rt.closed || !isCurrent()) {
           cleanup();
@@ -456,6 +476,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
           `${streamGroup}-${peerId}`,
           kind,
           streamGroup === 'screen',
+          mic,
         );
 
         consumer.on('trackended', () => {
@@ -504,7 +525,7 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
                     return deps.selectedAudioOutputRef.current === 'default' &&
                       (!mic || microphoneEchoMode(mic) === 'all');
                   },
-                  verify: () => policy.screenOutputAvailable(`screen-${peerId}`, consumer.id),
+                  verify: () => policy.screenOutputAvailable(`screen-${peerId}`, consumer.id, true),
                   canFollow: () => policy.canFollowScreenOutput(`screen-${peerId}`, consumer.id),
                 },
               );
@@ -546,6 +567,12 @@ export function useMediaTransports(deps: useMediaTransportsDependencies) {
               );
               deps.remoteAudioOutputs.current.set(consumer.id, output);
               usesGainOutput = true;
+              void microphoneReceiver?.start(output, sink => {
+                const input = deps.rawAudioRef?.current;
+                // System echo cancellation covers audio outside the browser.
+                return !!input && microphoneEchoMode(input) === 'all' &&
+                  (deps.selectedAudioOutputRef.current === 'default' ? '' : deps.selectedAudioOutputRef.current) === sink;
+              });
               void output.resume().catch((error) => {
                 console.warn('[audio] 恢复远端音频输出失败，等待下一次点击重试', error);
                 document.addEventListener(

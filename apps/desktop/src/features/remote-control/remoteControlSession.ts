@@ -1,7 +1,20 @@
 import type { RemoteControlInput } from './remoteControl';
 import type { RemoteControlActivation } from '../../../electron/remote-control-activation';
+import { RemoteInputRoute, type RemoteInputOffer, type RemoteInputSwitch } from '@cove/client-core';
+import { openRemoteInputWire, remoteInputHost } from './remoteInputWire';
+
+export interface ApprovedController {
+  requestId: string;
+  controllerSocketId: string;
+  controllerUserId?: string;
+}
 
 export interface RemoteControlSession {
+  requestId?: string;
+  controllerSocketId?: string;
+  nativeTouch?: 1;
+  textInput?: 1;
+  quic?: 1;
   sessionId: string;
   roomId: string;
   role: 'controller' | 'sharer';
@@ -20,6 +33,7 @@ interface InputEngine {
 }
 interface SessionSocket {
   connected: boolean;
+  readonly volatile?: Pick<SessionSocket, 'emit'>;
   on(event: string, listener: Listener): unknown;
   off(event: string, listener: Listener): unknown;
   emit(event: string, ...args: any[]): unknown;
@@ -35,20 +49,26 @@ interface InputBridge {
 export class RemoteControlLifecycle {
   private current: RemoteControlSession | null = null;
   private pending: RemoteControlSession | null = null;
-  private expected: { role: RemoteControlSession['role']; sharerSocketId?: string } | null = null;
+  private expected: {
+    role: RemoteControlSession['role']; sharerSocketId?: string; approval?: ApprovedController;
+  } | null = null;
   private generation = 0;
   private connected: boolean;
   private disposed = false;
   private pendingMove: { sessionId: string; input: Extract<RemoteControlInput, { type: 'pointer' }> } | null = null;
   private waitingEngine: InputEngine | null = null;
+  private inputRoute: RemoteInputRoute | null = null;
+  private closeWire?: () => void;
   private readonly removeEmergencyListener: (() => void) | undefined;
 
   constructor(
     private readonly options: {
       roomId: string;
       socket: SessionSocket;
+      serverURL?: string;
       bridge?: InputBridge;
       onSession: (session: RemoteControlSession | null) => void;
+      onInputTransport?: (transport: 'QUIC' | 'Socket.IO') => void;
       onPlaybackPeer?: (sharerSocketId: string | null) => void;
       onNotice: (reason: string) => void;
     },
@@ -56,6 +76,7 @@ export class RemoteControlLifecycle {
     this.connected = options.socket.connected;
     options.socket.on('remote-control:started', this.onStarted);
     options.socket.on('remote-control:input', this.onInput);
+    options.socket.on('remote-control:quic-state', this.onRouteSignal);
     options.socket.on('remote-control:stopped', this.onStopped);
     options.socket.on('disconnect', this.onDisconnect);
     options.socket.on('connect', this.onConnect);
@@ -65,11 +86,14 @@ export class RemoteControlLifecycle {
     });
   }
 
-  expectStart(role: RemoteControlSession['role'], sharerSocketId?: string): boolean {
+  expectStart(role: RemoteControlSession['role'], peer?: string | ApprovedController): boolean {
     if (!this.canUseConnection() || this.current || this.pending) return false;
     const previous = this.expected?.sharerSocketId;
-    const target = role === 'controller' ? sharerSocketId : undefined;
-    this.expected = { role, sharerSocketId: target };
+    const target = role === 'controller' && typeof peer === 'string' ? peer : undefined;
+    const approval = role === 'sharer' && peer && typeof peer === 'object' ? peer : undefined;
+    if (role === 'sharer' && (!approval || typeof approval.requestId !== 'string' || !approval.requestId ||
+        typeof approval.controllerSocketId !== 'string' || !approval.controllerSocketId)) return false;
+    this.expected = { role, sharerSocketId: target, approval: approval && { ...approval } };
     // Let the receiver release extra buffering while the sharer decides.
     if (previous !== target) this.options.onPlaybackPeer?.(target ?? null);
     return true;
@@ -99,7 +123,11 @@ export class RemoteControlLifecycle {
   private readonly onStarted = async (session: RemoteControlSession) => {
     if (session.roomId !== this.options.roomId || !this.canUseConnection()) return;
     const expected = this.expected;
+    const approval = expected?.approval;
     if (expected?.role !== session.role ||
+        (session.role === 'sharer' && (!approval || approval.requestId !== session.requestId ||
+          approval.controllerSocketId !== session.controllerSocketId ||
+          (approval.controllerUserId && approval.controllerUserId !== session.controllerUserId))) ||
         (expected.sharerSocketId && session.sharerSocketId && expected.sharerSocketId !== session.sharerSocketId)) {
       // A start arriving after a local cancellation must not re-enable input.
       if (
@@ -132,8 +160,45 @@ export class RemoteControlLifecycle {
     this.current = session;
     if (session.role === 'controller' && !expected.sharerSocketId)
       this.options.onPlaybackPeer?.(session.sharerSocketId ?? null);
+    this.options.onInputTransport?.('Socket.IO');
     this.options.onSession(session);
+    if (session.quic === 1 && this.current === session) this.openRoute(session);
   };
+
+  private readonly onRouteSignal = (data: { sessionId: string; message: RemoteInputSwitch }) => {
+    if (this.canUseConnection() && this.current && data?.sessionId === this.current.sessionId)
+      this.inputRoute?.signal(data.message);
+  };
+
+  private openRoute(session: RemoteControlSession) {
+    const { serverURL, socket } = this.options;
+    if (!serverURL || !globalThis.isSecureContext || typeof WebTransport !== 'function' ||
+        !remoteInputHost(serverURL)) return;
+    const { sessionId } = session;
+    const current = () => this.current === session && this.canUseConnection();
+    const route = this.inputRoute = new RemoteInputRoute({
+      sending: session.role === 'controller',
+      beforeSwitch: () => this.flushPendingMove(true),
+      signal: message => {
+        if (!current()) return;
+        const target = message.kind === 'repair' ? socket.volatile : socket;
+        target?.emit('remote-control:quic-state', { sessionId, message });
+      },
+      deliver: input => { if (current()) this.onInput({ sessionId, input }); },
+      unsafe: () => { if (current()) this.stop(true, '输入连接中断，请重新申请远程控制'); },
+      onActive: active => {
+        if (!current()) return;
+        this.options.onInputTransport?.(active ? 'QUIC' : 'Socket.IO');
+        console.info('[remote-input]', session.role, active ? 'WebTransport' : 'Socket.IO');
+      },
+    });
+    socket.emit('remote-control:quic-ticket', { sessionId, probes: 1 }, (offer?: RemoteInputOffer | null) => {
+      if (!offer || !current() || route.closed || this.inputRoute !== route) return;
+      if (offer.probes === 1) route.enableProbes();
+      try { this.closeWire = openRemoteInputWire(serverURL, offer, route); }
+      catch { route.fail(); }
+    });
+  }
 
   private readonly onInput = ({
     sessionId,
@@ -145,6 +210,7 @@ export class RemoteControlLifecycle {
     const session = this.current ?? this.pending;
     if (!this.canUseConnection() || session?.role !== 'sharer' || session.sessionId !== sessionId)
       return;
+    if (input?.type === 'text' || (input?.type === 'touch' && session.nativeTouch !== 1)) return;
     // While the helper starts it accepts input only into its bounded ready queue.
     void this.options.bridge?.sendInput(sessionId, input).then(
       (accepted) => {
@@ -166,7 +232,10 @@ export class RemoteControlLifecycle {
 
   send(input: RemoteControlInput) {
     if (!this.canUseConnection() || this.current?.role !== 'controller') return;
+    if (input.type === 'touch' || (input.type === 'text' && this.current.textInput !== 1)) return;
     const sessionId = this.current.sessionId;
+    if (this.inputRoute?.send(input)) return;
+    if (!this.canUseConnection() || this.current?.sessionId !== sessionId) return;
     if (input.type === 'pointer') {
       // Socket.IO's reliable write buffer otherwise retains every old position
       // during polling, transport upgrades or backpressure. Keep the newest
@@ -223,6 +292,10 @@ export class RemoteControlLifecycle {
     this.clearTransportWait();
     this.current = null;
     this.pending = null;
+    this.inputRoute?.close();
+    this.inputRoute = null;
+    this.closeWire?.();
+    this.closeWire = undefined;
     if (session?.role === 'controller') this.options.onPlaybackPeer?.(null);
     if (session?.role === 'sharer') void this.options.bridge?.setActive(null).catch(() => {});
     if (session && notifyServer && this.canUseConnection())
@@ -239,6 +312,7 @@ export class RemoteControlLifecycle {
     const socket = this.options.socket;
     socket.off('remote-control:started', this.onStarted);
     socket.off('remote-control:input', this.onInput);
+    socket.off('remote-control:quic-state', this.onRouteSignal);
     socket.off('remote-control:stopped', this.onStopped);
     socket.off('disconnect', this.onDisconnect);
     socket.off('connect', this.onConnect);

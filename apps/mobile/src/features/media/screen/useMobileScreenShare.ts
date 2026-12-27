@@ -7,13 +7,23 @@ import {
 } from 'react';
 import type { Socket } from 'socket.io-client';
 import type { Device, types as MsTypes } from 'mediasoup-client';
-import type { TransportIceRecovery } from '@cove/client-core';
+import { udpMediaOptions, type TransportIceRecovery } from '@cove/client-core';
 import { mediaDevices, type MediaStream } from 'react-native-webrtc';
+import {
+  canUseScreenAvc,
+  configureScreenSender,
+  routerSupportsScreenAvc,
+  screenSenderCodecs,
+  mobileScreenBitrates,
+  screenCodecOrder,
+} from './mobileScreenEncoding';
+import { usePhoneControl } from '../../remote-control/usePhoneControl';
 import {
   canShareMobileScreen,
   canShareScreenAudio,
   createPlaybackAudio,
   getScreenEncoderCapabilities,
+  getScreenSendHistory,
   prepareScreenVideo,
   releaseScreenVideo,
   waitForScreenTransportClosed,
@@ -72,10 +82,15 @@ type VideoCodec = MsTypes.RtpCodecCapability;
 export function screenCodecCandidates(
   codecs: VideoCodec[],
   capability: ScreenEncoderCapabilities | null,
+  size: { width?: number; height?: number } = {},
+  surfaceCodecs: string[] = [],
+  preferSoftwareAvc = false,
 ) {
   const hardwareProfiles = capability?.h264HardwareProfiles ?? [];
-  const h264 =
-    capability?.h264Hardware === true
+  const softwareAvc = capability?.h264Software ? codecs.find(canUseScreenAvc) : undefined;
+  const softwareFirst = preferSoftwareAvc && !!softwareAvc;
+  const hardwareAvc =
+    !softwareFirst && capability?.h264Hardware === true
       ? codecs.find(codec => {
           if (codec.mimeType.toLowerCase() !== 'video/h264') return false;
           const profile = String(
@@ -91,7 +106,7 @@ export function screenCodecCandidates(
           );
         })
       : undefined;
-  const software = ['vp8', 'av1', 'vp9'].flatMap(name => {
+  const alternatives = screenCodecOrder(size, surfaceCodecs).flatMap(name => {
     if (
       capability &&
       !capability.codecs.some(value => value.toLowerCase() === name)
@@ -102,12 +117,25 @@ export function screenCodecCandidates(
     );
     return codec ? [codec] : [];
   });
+  const accelerated = (codec: VideoCodec) =>
+    surfaceCodecs.includes(codec.mimeType.slice(6).toLowerCase());
+  const primary = softwareFirst ? softwareAvc : hardwareAvc;
+  const choices = [
+    ...(primary ? [primary] : []),
+    ...alternatives.filter(accelerated),
+    ...(!primary && softwareAvc ? [softwareAvc] : []),
+    ...alternatives.filter(codec => !accelerated(codec)),
+  ];
   return {
-    codecs: h264 ? [h264, ...software] : software,
+    codecs: choices,
     reason: !capability
       ? ('capability-unavailable' as const)
-      : h264
+      : hardwareAvc
       ? ('hardware-h264' as const)
+      : choices[0] && accelerated(choices[0])
+      ? ('hardware-alternative' as const)
+      : softwareAvc
+      ? ('software-h264' as const)
       : capability.h264Hardware
       ? ('hardware-profile-incompatible' as const)
       : ('hardware-unavailable' as const),
@@ -159,7 +187,10 @@ export function useMobileScreenShare(
   device: RefObject<Device | null>,
   inVoice: RefObject<boolean>,
   iceRecovery?: RefObject<TransportIceRecovery | null>,
+  roomId?: string,
 ) {
+  const { phoneControl, clearPhoneControl, offerPhoneControl, stopPhoneControl, allowPhoneControl } =
+    usePhoneControl(socket, roomId);
   const [sharingScreen, setSharingScreen] = useState(false);
   const [screenSharingBusy, setBusy] = useState(false);
   const [sharingScreenAudio, setSharingAudio] = useState(false);
@@ -207,6 +238,7 @@ export function useMobileScreenShare(
       for (const producer of attempt.producers) {
         if (!producer.closed) producer.close();
         if (video.current === producer) {
+          clearPhoneControl();
           video.current = null;
           setScreenProducerId(null);
         }
@@ -221,10 +253,11 @@ export function useMobileScreenShare(
         attempt.serverTransportClosed = true;
       }
     },
-    [socket, iceRecovery],
+    [socket, iceRecovery, clearPhoneControl],
   );
 
   const stopScreenShare = useCallback(() => {
+    clearPhoneControl();
     ++operation.current;
     const active = publication.current;
     publication.current = null;
@@ -251,12 +284,14 @@ export function useMobileScreenShare(
     setSharingAudio(false);
     setViewerCount(0);
     // Keep the start lock until any outstanding system authorization resolves.
-  }, [closeAttempt]);
+  }, [closeAttempt, clearPhoneControl]);
 
   const startScreenShare = useCallback(
     async (
       includeAudio: boolean,
       resolutionScale: ScreenCaptureScale = 1,
+      allowControl = false,
+      preferSoftwareAvc = false,
     ): Promise<boolean> => {
       if (busy.current || video.current) return false;
       if (!inVoice.current || !device.current || !canShareMobileScreen) {
@@ -297,20 +332,12 @@ export function useMobileScreenShare(
           () => null,
         );
         ensureCurrent();
-        const candidates = screenCodecCandidates(
-          device.current!.rtpCapabilities?.codecs ?? [],
-          nativeCapability,
-        );
-        encoding.current = {
-          sequence: generation,
-          selectionReason: candidates.reason,
-          hardwareProbe: nativeCapability?.h264Hardware ?? null,
-          attempts: [],
-        };
-        if (!candidates.codecs.length)
+        const codecs = screenSenderCodecs(device.current!, nativeCapability?.h264Software);
+        if (!screenCodecCandidates(codecs, nativeCapability).codecs.length)
           throw new Error('手机与服务器没有可用的屏幕视频编码');
         const stream = await mediaDevices.getDisplayMedia({
           android: {
+            ...(allowControl && { createConfigForDefaultDisplay: true }),
             resolutionScale: normalizeScreenCaptureScale(resolutionScale),
           },
         });
@@ -323,7 +350,8 @@ export function useMobileScreenShare(
         if (!screenTrack || screenTrack.readyState === 'ended')
           throw new Error('没有可用的屏幕画面');
         screenTrack.onended = stopScreenShare;
-        const prepared = await prepareScreenVideo();
+        const initialSize = screenTrack.getSettings?.() ?? {};
+        const prepared = await prepareScreenVideo(initialSize.width, initialSize.height, preferSoftwareAvc);
         if (!current()) {
           await releaseScreenVideo(prepared.sessionId);
           return false;
@@ -343,6 +371,22 @@ export function useMobileScreenShare(
           await creating;
         }
         ensureCurrent();
+        // The factory knows the actual MediaProjection dimensions only after consent.
+        const supported = nativeCapability && prepared.softwareAvc === false
+          ? { ...nativeCapability, h264Software: false }
+          : nativeCapability;
+        const candidates = screenCodecCandidates(
+          prepared.softwareAvc === false ? screenSenderCodecs(device.current!) : codecs,
+          supported, initialSize, prepared.surfaceCodecs, preferSoftwareAvc,
+        );
+        if (!candidates.codecs.length)
+          throw new Error('当前画面尺寸没有可用的屏幕视频编码');
+        encoding.current = {
+          sequence: generation,
+          selectionReason: candidates.reason,
+          hardwareProbe: nativeCapability?.h264Hardware ?? null,
+          attempts: [],
+        };
         const syncGroup = `screen-${socket.id}-${generation}`;
         let nextIndex = 0;
         const context: Publication = {
@@ -411,7 +455,7 @@ export function useMobileScreenShare(
               if (params.purpose !== 'screen')
                 throw new Error('服务器未创建独立共享通道');
               const outgoing = device.current!.createSendTransport({
-                ...params,
+                ...udpMediaOptions(params),
                 additionalSettings: {
                   coveScreenVideo: prepared.sessionId,
                   coveScreenVideoAttempt: attempt.id,
@@ -479,11 +523,13 @@ export function useMobileScreenShare(
                 setError('共享通道连接失败，语音通话仍保留');
                 stopScreenShare();
               });
+              const videoOptions = mobileScreenBitrates(initialSize, codec.mimeType);
               const producer = registerProducer(
                 await outgoing.produce({
                   track: screenTrack as never,
                   streamId: syncGroup,
                   codec,
+                  codecOptions: videoOptions,
                   stopTracks: false,
                   zeroRtpOnPause: true,
                   disableTrackOnPause: false,
@@ -491,6 +537,9 @@ export function useMobileScreenShare(
                     ...(attempt.shareSessionId ? { shareSessionId: attempt.shareSessionId, publicationAttempt: attempt.id } : {}) },
                 }),
               );
+              await configureScreenSender(producer.rtpSender, videoOptions.videoGoogleMaxBitrate)
+                .catch(error => console.warn('[screen] sender parameters', String(error)));
+              ensureActive();
               video.current = producer;
               setScreenProducerId(producer.id);
               producer.on('trackended', stopScreenShare);
@@ -603,8 +652,10 @@ export function useMobileScreenShare(
         context.running = false;
         if (context.attempt?.failure) {
           await context.retry();
-          return current() && !!video.current;
         }
+        const published = video.current as MsTypes.Producer | null;
+        if (!current() || !published || published.closed) return false;
+        if (allowControl) offerPhoneControl(prepared.sessionId, published.id);
         return true;
       } catch (error) {
         finishFailure(error);
@@ -614,7 +665,7 @@ export function useMobileScreenShare(
         setBusy(false);
       }
     },
-    [device, inVoice, socket, iceRecovery, stopScreenShare, closeAttempt],
+    [device, inVoice, socket, iceRecovery, stopScreenShare, closeAttempt, offerPhoneControl],
   );
 
   useEffect(() => {
@@ -728,10 +779,15 @@ export function useMobileScreenShare(
     screenSharingError,
     screenViewerCount,
     screenProducerId,
+    phoneControl,
+    allowPhoneControl,
+    stopPhoneControl,
     sharedScreenSize,
     collectScreenStats,
+    collectScreenSendHistory: () => getScreenSendHistory(session.current),
     collectScreenEncodingDiagnostics,
     canShareScreenAudio,
+    canPreferSoftwareAvc: canShareMobileScreen && routerSupportsScreenAvc(device.current),
     canShareScreen: canShareMobileScreen,
     startScreenShare,
     stopScreenShare,

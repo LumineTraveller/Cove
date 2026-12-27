@@ -15,8 +15,8 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Volume2, X } from 'lucide-react-native';
-import { ZoomableScreenVideo } from '../../media/screen/components/ZoomableScreenVideo';
+import { MousePointer2, Volume2, X } from 'lucide-react-native';
+import { ZoomableScreenVideo, type ScreenTouchInteraction } from '../../media/screen/components/ZoomableScreenVideo';
 import { useCoveTheme } from '../../settings/ThemeProvider';
 import { useRoomStyles } from './roomStyles';
 
@@ -25,6 +25,7 @@ const CONTROLS_IDLE_MS = 3000;
 type ViewerBridge = {
   setScreenViewerOrientation?(enabled: boolean): void;
   setScreenViewerImmersive?(modalTag: number, enabled: boolean): void;
+  attachSharingDialog?(modalTag: number): void;
 };
 const viewerBridge = (): ViewerBridge | undefined =>
   Platform.OS === 'android' ? NativeModules.CoveScreenViewer : undefined;
@@ -32,10 +33,16 @@ const viewerBridge = (): ViewerBridge | undefined =>
 export function FullscreenScreenViewer({
   streamURL,
   volumeControls,
+  interaction,
+  remoteTools,
+  onToggleRemoteTools,
   onClose,
 }: {
   streamURL: string;
   volumeControls: ReactNode;
+  interaction?: ScreenTouchInteraction;
+  remoteTools?: ReactNode;
+  onToggleRemoteTools?: () => void;
   onClose: () => void;
 }) {
   const styles = useRoomStyles();
@@ -46,6 +53,7 @@ export function FullscreenScreenViewer({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [immersive, setImmersive] = useState(false);
   const [volumeOpen, setVolumeOpen] = useState(false);
+  const controlling = !!interaction;
 
   const stopIdle = useCallback(() => {
     clearTimeout(idle.current);
@@ -53,21 +61,27 @@ export function FullscreenScreenViewer({
   const scheduleIdle = useCallback(() => {
     stopIdle();
     idle.current = setTimeout(() => {
-      setControlsVisible(false);
-      setVolumeOpen(false);
+      // With active control a tap belongs to the remote device. Keep a local
+      // exit and tool handle reachable without sending a click to the host.
+      setControlsVisible(controlling);
+      if (!controlling) setVolumeOpen(false);
       setImmersive(true);
     }, CONTROLS_IDLE_MS);
-  }, [stopIdle]);
+  }, [stopIdle, controlling]);
 
   useEffect(() => {
     const bridge = viewerBridge();
     bridge?.setScreenViewerOrientation?.(true);
-    scheduleIdle();
     return () => {
       stopIdle();
       bridge?.setScreenViewerImmersive?.(modalTag.current, false);
       bridge?.setScreenViewerOrientation?.(false);
     };
+  }, [stopIdle]);
+  useEffect(() => {
+    setControlsVisible(true);
+    scheduleIdle();
+    return stopIdle;
   }, [scheduleIdle, stopIdle]);
 
   useEffect(() => {
@@ -94,6 +108,7 @@ export function FullscreenScreenViewer({
         if (!bridge) return;
         modalTag.current =
           findNodeHandle(modal.current) ?? event?.nativeEvent?.target ?? 0;
+        bridge?.attachSharingDialog?.(modalTag.current);
         if (immersive)
           bridge.setScreenViewerImmersive?.(modalTag.current, true);
       }}
@@ -115,17 +130,18 @@ export function FullscreenScreenViewer({
         <ZoomableScreenVideo
           key={streamURL}
           streamURL={streamURL}
-          onTap={revealControls}
+          interaction={interaction}
+          onTap={controlling ? undefined : revealControls}
           showZoomControl={controlsVisible}
         />
         {controlsVisible && (
           <>
-            {volumeOpen && (
+            {(volumeOpen || (controlling && remoteTools)) && (
               <SafeAreaView
                 style={styles.fullscreenVolume}
                 edges={['bottom', 'left', 'right']}
               >
-                {volumeControls}
+                {volumeOpen ? volumeControls : remoteTools}
               </SafeAreaView>
             )}
             <SafeAreaView
@@ -151,6 +167,20 @@ export function FullscreenScreenViewer({
               >
                 <Volume2 size={22} color={colors.onVideo} />
               </TouchableOpacity>
+              {controlling && (
+                <TouchableOpacity
+                  style={[styles.closeFullscreen, styles.fullscreenVolumeButton]}
+                  accessibilityRole="button"
+                  accessibilityLabel="全屏远控操作"
+                  accessibilityState={{ expanded: !!remoteTools && !volumeOpen }}
+                  onPress={() => {
+                    setVolumeOpen(false);
+                    if (!volumeOpen || !remoteTools) onToggleRemoteTools?.();
+                  }}
+                >
+                  <MousePointer2 size={21} color={colors.amber} />
+                </TouchableOpacity>
+              )}
             </SafeAreaView>
           </>
         )}

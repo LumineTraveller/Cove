@@ -11,7 +11,7 @@ const active = new WeakMap<AudioContext, () => void>();
 function usable(context: AudioContext, output: Output, probing = true) {
   return !output.closed && context.state === 'running' && context.sampleRate === 48_000 &&
     (context as AudioContext & { sinkId?: unknown }).sinkId === '' &&
-    (!probing || context.baseLatency + context.outputLatency >= 0.038) &&
+    (!probing || context.baseLatency + context.outputLatency >= 0.030) &&
     typeof context.getOutputTimestamp === 'function' && output.deviceOutput?.allowed() === true;
 }
 
@@ -30,12 +30,14 @@ function renderAt(context: AudioContext, at: number) {
 export function openScreenSpeaker(
   track: MediaStreamTrack, output: Output, webTarget: () => number | undefined,
   setWebClock?: (origin?: number) => void,
+  recovery?: { gate?: GainNode; measured?: boolean; lost: (wasStable: boolean) => void },
 ) {
   const open = globalThis.window?.coveScreenShareActivity?.openScreenOutput;
   if (!open) return;
   const context = output.source.context as AudioContext;
-  if (!usable(context, output) || active.has(context)) return;
-  const gate = context.createGain();
+  const slowClock = recovery?.measured && (webTarget() ?? 0) >= 50;
+  if (!usable(context, output, !slowClock) || active.has(context)) return;
+  const gate = recovery?.gate ?? context.createGain();
   const channel = new MessageChannel();
   const input = channel.port1;
   const master = output.destination === context.destination ? undefined : output.destination as GainNode;
@@ -48,8 +50,10 @@ export function openScreenSpeaker(
   let disposed = false;
   let webRecovery: (() => void) | undefined;
   let releasing = false;
+  let interrupted = false;
   let enabledAt = Infinity;
   let goal: number | undefined;
+  let handoffLimit = 120;
   let reference: { packet: number; playedAt: number; sampleTime?: number } | undefined;
   let late = 0;
   let waitingForClock = 0;
@@ -57,7 +61,7 @@ export function openScreenSpeaker(
   let gaps = 0;
   let lastReport = now();
   const watchdog = setInterval(() => {
-    if (selected && now() - lastReport > 600) close();
+    if (selected && now() - lastReport > 600) { interrupted = true; close(); }
   }, 150);
   const ages: number[] = [];
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -86,20 +90,29 @@ export function openScreenSpeaker(
     const notify = webRecovery;
     webRecovery = undefined;
     notify?.();
+    if (interrupted) recovery?.lost(selected && now() - enabledAt > 15_000);
   }
 
   function update(switching = false) {
     if (disposed) return;
     try {
-      if (switching || !usable(context, output, !selected) || track.readyState !== 'live' || !track.enabled) return close();
+      if (switching || !usable(context, output, false) || track.readyState !== 'live' || !track.enabled) return close();
       const value = level();
       if (selected && value !== volume) bridge?.gain(volume = value);
     } catch { close(); }
   }
 
+  function handoffLead() {
+    // Muting Web Audio earlier than its already rendered device queue
+    // cannot work. Keep the fade ahead of that queue on slow endpoints.
+    return Math.max(lead, Math.min(275, (webTarget() ?? 0) + 48));
+  }
+
   function retire(congested = false) {
+    interrupted ||= congested;
     if (!selected || releasing || now() < enabledAt + fade) return close();
-    let at = now() + lead;
+    const duration = handoffLead();
+    let at = now() + duration;
     let release: number | undefined;
     if (congested) {
       // Map the earliest safely schedulable web quantum back to the
@@ -109,7 +122,7 @@ export function openScreenSpeaker(
         const time = context.currentTime + .008;
         const switchAt = performance.timeOrigin + performanceTime + (time - contextTime) * 1_000;
         const ahead = switchAt - now();
-        if (ahead >= 35 && ahead < lead) {
+        if (ahead >= 35 && ahead < duration) {
           at = switchAt;
           release = time;
         }
@@ -121,13 +134,13 @@ export function openScreenSpeaker(
     bridge?.retire(at + fade);
     gate.gain.setValueAtTime(0, release);
     gate.gain.linearRampToValueAtTime(1, release + fade / 1000);
-    deadline = setTimeout(close, lead + fade + 40);
+    deadline = setTimeout(close, duration + fade + 40);
   }
 
   function report(data: Report) {
     if (disposed || releasing) return;
     try {
-      if (!data) return close();
+      if (!data) { interrupted = true; return close(); }
       if (data === 'congestion') return retire(true);
       update();
       if (disposed) return;
@@ -138,7 +151,11 @@ export function openScreenSpeaker(
         const following = output.deviceOutput?.canFollow() === true;
         if (selected ? !keepScreenAudioClock(track, following) : !following) return retire();
       }
-      if (!data.ready || data.gaps !== gaps || !(data.age > 0 && data.age <= 120)) {
+      // An already queued web stream can be substantially longer than
+      // the muted device probe. Keep the verified web deadline until the
+      // helper reports the first *audible* packet on the aligned cursor.
+      if (selected && data.ready && data.gaps === gaps && lastReport < enabledAt + 15) return;
+      if (!data.ready || data.gaps !== gaps || !(data.age > 0 && data.age <= handoffLimit)) {
         if (selected) return retire(data.gaps !== gaps);
         ages.length = 0;
         gaps = data.gaps;
@@ -150,7 +167,7 @@ export function openScreenSpeaker(
         if (!output.deviceOutput.canFollow()) return;
         checking = true;
         void output.deviceOutput.verify().then(ok => {
-          if (!ok) close();
+          if (!ok) { interrupted = true; close(); }
           else verified = true;
         }, close);
       }
@@ -175,13 +192,17 @@ export function openScreenSpeaker(
           if (webRecovery) waitingForClock = 0;
           else {
             waitingForClock ||= lastReport;
-            if (lastReport - waitingForClock > 2_000) return retire();
+            if (lastReport - waitingForClock > 2_000) {
+              interrupted = true;
+              return retire();
+            }
           }
           goal = target;
           late = 0;
           return;
         }
         waitingForClock = 0;
+        if (target < 105) handoffLimit = 120;
         const tolerance = lastReport - enabledAt < 30_000 ? 8 : -4;
         late = target > web + tolerance ? late + 1 : 0;
         if (late >= 3) return retire();
@@ -190,10 +211,10 @@ export function openScreenSpeaker(
       }
       // A fast Web Audio device needs no alternative. Demand sustained
       // headroom, without trading a warm web graph for an unknown sink.
-      if (!verified || !bridge || !reference || web === undefined || target > web - 12 ||
+      if (!verified || !bridge || !reference || web === undefined || target > web - 8 ||
           lastReport - reference.playedAt > 300 ||
           Math.max(...ages) - Math.min(...ages) > 15 || track.muted) return;
-      const at = now() + lead;
+      const at = now() + handoffLead();
       const mute = renderAt(context, at);
       if (!mute) return;
       bridge.enable(volume = level(), at, reference.packet, reference.playedAt);
@@ -202,6 +223,7 @@ export function openScreenSpeaker(
       gate.gain.setValueAtTime(1, mute);
       gate.gain.linearRampToValueAtTime(0, mute + fade / 1000);
       enabledAt = at;
+      handoffLimit = Math.min(235, Math.max(120, web + 15));
       goal = web;
       ages.length = 0;
       selected = true;
@@ -218,7 +240,17 @@ export function openScreenSpeaker(
     devices?.addEventListener('devicechange', close);
     unsubscribe = watchPlaybackOutput(context, update);
     // A single port belongs to this receiver generation only.
-    deadline = setTimeout(close, 6_000);
+    deadline = setTimeout(() => {
+      // A re-priming worklet or an interrupted verification can miss the
+      // silent window. Keep the six-second limit and use the receiver's
+      // bounded retry budget only if the alternate path is still useful.
+      const web = webTarget();
+      const incomplete = !verified || ages.length < 5 || !reference || now() - reference.playedAt > 300;
+      interrupted = (checking ? web === undefined || (incomplete && web >= 50) :
+        (web ?? 0) >= 90 && output.deviceOutput?.canFollow() === true) &&
+        !output.closed && track.readyState === 'live' && !track.muted;
+      close();
+    }, 6_000);
     bridge = open(report);
     if (disposed) { bridge.close(); return; }
     const target = window.origin === 'null' || window.location.protocol === 'file:' ? '*' : window.origin;
@@ -231,7 +263,7 @@ export function openScreenSpeaker(
         // A startup burst can briefly re-prime the worklet while the
         // independent endpoint is still silent. Keep the original probe
         // deadline and require a new reference before any handoff.
-        if (!disposed && !selected && !checking) {
+        if (!disposed && !selected) {
           ages.length = 0;
           reference = undefined;
           return false;

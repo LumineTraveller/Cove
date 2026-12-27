@@ -1,14 +1,5 @@
-export type RemoteControlInput =
-  | { type: 'pointer'; x: number; y: number }
-  | {
-      type: 'button';
-      button: RemoteMouseButton;
-      down: boolean;
-      x: number;
-      y: number;
-    }
-  | { type: 'wheel'; deltaX: number; deltaY: number; x: number; y: number }
-  | { type: 'key'; code: string; down: boolean };
+import type { RemoteControlInput } from '@cove/client-core';
+export type { RemoteControlInput };
 export type RemoteMouseButton = 'left' | 'right' | 'middle';
 export interface RemotePoint {
   x: number;

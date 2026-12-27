@@ -33,6 +33,8 @@ import { ControlBallV2 } from '../media/components/ControlBallV2';
 import { AudioShareMenuV2 } from '../media/application-audio/AudioShareMenuV2';
 import { RoomAppearanceSettings } from './components/RoomAppearanceSettings';
 import { ScreenShareSettingsV2 } from '../media/screen/ScreenShareSettingsV2';
+import { useWindowsAccess, WindowsAccessAction } from '../remote-control/WindowsAccess';
+import { HIGHER_INTEGRITY_NOTICE } from '../../../electron/remote-control-activation';
 import '../../styles/ui-v2.css';
 export type { RoomWithAppearance } from './appearance';
 export { RoomAppearanceSettings } from './components/RoomAppearanceSettings';
@@ -64,6 +66,7 @@ export default function ChatRoomV2({
     retryJoin,
     rtc,
     remoteSession,
+    remoteInputTransport,
     pendingRemoteRequest,
     roomMembers,
     profileRemarks,
@@ -197,6 +200,7 @@ export default function ChatRoomV2({
     [roomMembers],
   );
   const dismissImageError = useCallback(() => setImageError(null), [setImageError]);
+  const { access: windowsAccess, retry: retryWindowsAccess } = useWindowsAccess();
   const chatSlotRef = useRef<HTMLDivElement>(null);
   const chatToggleRef = useRef<HTMLButtonElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -616,6 +620,9 @@ export default function ChatRoomV2({
                   }}
                   remoteControl={{
                     state: remoteState,
+                    phone: remoteSharer?.platform === 'mobile',
+                    textInput: remoteSession?.role === 'controller' && remoteSession.textInput === 1,
+                    inputTransport: remoteSession ? remoteInputTransport : undefined,
                     sharerActive: remoteSession?.role === 'sharer',
                     controllerName: remoteSession?.controllerName
                       ? getProfileDisplayName(
@@ -915,7 +922,12 @@ export default function ChatRoomV2({
           >
             <MousePointer2 size={25} />
             <h2 id="remote-notice-title">远程控制</h2>
-            <p>{remoteNotice}</p>
+            <p>{remoteNotice === HIGHER_INTEGRITY_NOTICE && windowsAccess === 'administrator'
+              ? 'Windows 拒绝操作此窗口，远控已停止。请在被控电脑上处理。'
+              : remoteNotice}</p>
+            {rtc.localScreen && remoteNotice === HIGHER_INTEGRITY_NOTICE && (
+              <WindowsAccessAction variant="notice" controlled={remoteSession?.role === 'sharer'} />
+            )}
             <button className="primary-wide" onClick={() => setRemoteNotice('')}>
               知道了
             </button>
@@ -975,10 +987,21 @@ export default function ChatRoomV2({
                 profileRemarks,
               )} 请求控制你正在共享的屏幕。`}
             </p>
+            {windowsAccess === 'administrator' && (
+              <p className="administrator-request-warning">
+                Cove 正以管理员身份运行。对方也能操作管理员窗口。按 Ctrl + Alt + Shift + X 可停止远控。
+              </p>
+            )}
+            {windowsAccess === 'unavailable' && (
+              <p className="administrator-request-warning" role="alert">
+                无法确认 Cove 的 Windows 权限，请重新检测后再允许控制。
+              </p>
+            )}
             <div>
               <button onClick={() => respondRemote(false)}>拒绝</button>
-              <button className="primary-wide" onClick={() => respondRemote(true)}>
-                允许本次控制
+              <button className="primary-wide" disabled={windowsAccess === 'checking'}
+                onClick={windowsAccess === 'unavailable' ? retryWindowsAccess : () => respondRemote(true)}>
+                {windowsAccess === 'unavailable' ? '重新检测权限' : windowsAccess === 'checking' ? '正在检测权限…' : '允许本次控制'}
               </button>
             </div>
           </section>

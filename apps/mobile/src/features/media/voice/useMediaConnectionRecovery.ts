@@ -88,7 +88,7 @@ export function useMediaConnectionRecovery({
         onFailure: () => {
           teardown(true);
           setConnectionState('failed');
-          setError('媒体连接恢复失败，可重新加入语音。');
+          setError('媒体连接恢复失败，请检查网络和服务器的 UDP 媒体端口后重新加入语音。');
         },
       }, state)) {
         connectionGrace.current.recover(key);
@@ -113,7 +113,7 @@ export function useMediaConnectionRecovery({
           teardown(true);
           setConnectionState('failed');
           setError(
-            '媒体连接中断超过 7.5 秒，可直接重新加入语音，无需重连服务器',
+            '媒体连接中断超过 7.5 秒，请检查 UDP 网络后重新加入语音。',
           );
         });
       }

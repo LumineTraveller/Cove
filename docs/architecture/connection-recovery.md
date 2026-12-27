@@ -95,11 +95,10 @@ Promises. Local Socket.IO recovery and native SFU tests use loopback synthetic
 clients/media. Electron renderer checks use an isolated test profile and a fake
 signaling fixture; they do not establish an end-to-end production connection.
 
-The additional real Chromium/SFU ICE regression uses synthetic capture and a local
-TCP forwarding proxy: the browser detects a real media-path stall, ICE credentials
-change and decoded media must advance again. It does not simulate a state event
-as a substitute for the packet-path interruption. See the ICE document for exact
-audio/video evidence and limitations.
+The Chromium/SFU ICE regression uses synthetic capture and a local UDP proxy.
+After a datagram interruption the browser must detect the stall, rotate ICE
+credentials and resume audio and video on UDP. See the ICE document for the
+audio and video checks.
 
 Real Android audio routing, Wi-Fi/cellular handoff, OS suspend/resume, long calls
 and mixed installed client/server versions still require device/network acceptance

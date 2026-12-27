@@ -38,7 +38,7 @@ async function main() {
   process.once('SIGTERM', () => { void stop(); });
   const port = await startServer(smoke ? 0 : config.httpPort);
   console.log(`Cove Acceptance Server ${config.sourceVersion} (${config.sourceCommit})`);
-  console.log(`HTTP http://${config.listenHost}:${port}; media ${config.announceAddress}:${config.mediaPort} (TCP/UDP)`);
+  console.log(`HTTP http://${config.listenHost}:${port}; media ${config.announceAddress}:${config.mediaPort} (UDP)`);
   console.log(`Isolated test data: ${process.env.COVE_DATA_DIR}`);
   if (smoke) {
     try {

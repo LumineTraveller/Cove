@@ -183,12 +183,14 @@ export interface RemoteScreen {
 }
 
 export interface ScreenPlaybackSettings {
+  androidSender?: true;
   smoothPlayback: boolean;
   remoteControlActive: boolean;
 }
 
 export function readScreenPlaybackSettings(appData: Record<string, unknown>): ScreenPlaybackSettings {
   return {
+    ...(appData.client === 'android' ? { androidSender: true } : {}),
     smoothPlayback: appData.smoothPlayback === true,
     remoteControlActive: appData.remoteControlActive === true,
   };

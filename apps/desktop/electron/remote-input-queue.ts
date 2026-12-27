@@ -16,6 +16,8 @@ export class RemoteInputQueue {
   private timeout: ReturnType<typeof setTimeout> | null = null;
   private ready = false;
   private desktopPaused = false;
+  private touching = false;
+  private ignoreGesture = false;
   private readonly heldInputs = new Set<string>();
   private readonly ignoredInputs = new Set<string>();
   private blocked = false;
@@ -37,6 +39,16 @@ export class RemoteInputQueue {
 
   enqueue(input: RemoteControlInput): boolean {
     if (this.closed) return false;
+    if (input.type === 'touch') {
+      // A lost desktop invalidates the entire gesture. Wait for all fingers
+      // to lift before accepting a new initial press.
+      if (this.desktopPaused || this.ignoreGesture) {
+        this.ignoreGesture = input.contacts.length !== 0;
+        return true;
+      }
+      if (!this.touching && (input.phase !== 'start' || input.contacts.length !== 1)) return true;
+      this.touching = input.contacts.length !== 0;
+    }
     if (input.type === 'key' || input.type === 'button') {
       const id = input.type === 'key' ? input.code : input.button;
       if (!input.down) {
@@ -51,7 +63,9 @@ export class RemoteInputQueue {
     }
     if (this.desktopPaused) return true;
     const last = this.pending[this.pending.length - 1];
-    if (input.type === 'pointer' && last?.input.type === 'pointer') {
+    if ((input.type === 'pointer' && last?.input.type === 'pointer') ||
+        (input.type === 'touch' && input.phase === 'move' &&
+         last?.input.type === 'touch' && last.input.phase === 'move')) {
       last.input = input;
       last.at = this.now();
     } else {
@@ -70,6 +84,8 @@ export class RemoteInputQueue {
     this.desktopPaused = paused;
     if (paused) {
       this.pending = [];
+      this.ignoreGesture ||= this.touching;
+      this.touching = false;
       for (const id of this.heldInputs) this.ignoredInputs.add(id);
       this.heldInputs.clear();
     } else {

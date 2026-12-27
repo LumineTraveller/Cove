@@ -54,7 +54,7 @@ test('actual main-window permission handlers allow fullscreen only for the Cove 
   };
   const source = fs.readFileSync(require.resolve('../dist-electron/main.js'), 'utf8');
   vm.runInNewContext(source + '\ncreateWindow();', {
-    exports: {}, __dirname, process: { platform: 'win32', arch: 'x64', resourcesPath: 'C:\\cove-test-resources',
+    exports: {}, __dirname, process: { platform: 'win32', arch: 'x64', execPath: 'C:\\Cove.exe', resourcesPath: 'C:\\cove-test-resources',
       env: {}, versions: { chrome: '152.0.0.0', electron: '44.0.0' } },
     require: id => {
       if (id === 'electron') return electron;
@@ -64,6 +64,7 @@ test('actual main-window permission handlers allow fullscreen only for the Cove 
       if (id === './native-screen-capture-policy') return require('../dist-electron/native-screen-capture-policy.js');
       if (id === './native-screen-capture') return { NativeScreenCaptureController: class {} };
       if (id === './application-audio') return { ApplicationAudioCaptureController: class {} };
+      if (id === './remote-administrator') return require('../dist-electron/remote-administrator.js');
       if (id === './remote-control') return { RemoteInputController: class { stop() {} setActive() { return true; } send() { return true; } } };
       if (id === './remote-shortcut-capture') return { RemoteShortcutCapture: class {} };
       if (id === './annotation-overlay') return { AnnotationOverlayController: class {} };

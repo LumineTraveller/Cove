@@ -305,7 +305,7 @@ fake.emit = (event: string, ...args: unknown[]) => {
       ack({
         id: `${data?.direction ?? "media"}-qa-transport`,
         iceParameters: {},
-        iceCandidates: [],
+        iceCandidates: [{ protocol: 'udp' }],
         dtlsParameters: {},
       });
       break;

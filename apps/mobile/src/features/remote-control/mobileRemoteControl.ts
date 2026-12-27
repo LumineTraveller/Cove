@@ -1,3 +1,4 @@
+import { nextTouchMask, sanitizeRemoteControlInput } from '@cove/client-core';
 import {
   isRemoteKeyCode,
   isRemotePoint,
@@ -27,6 +28,7 @@ export interface MobileRemoteSocket {
   io?: { engine?: InputEngine };
 }
 export interface MobileRemoteSession {
+  nativeTouch?: 1;
   sessionId: string;
   roomId: string;
   role: 'controller';
@@ -47,7 +49,7 @@ export interface MobileRemoteState {
 }
 
 /** Synchronous controller authorization: React renders cannot revive a cancelled
- * request or leave an input pressed. Android never activates a receiver bridge. */
+ * request or leave an input pressed. Incoming phone grants have a separate owner. */
 export class MobileRemoteControl {
   private state: MobileRemoteState = {
     session: null,
@@ -64,7 +66,8 @@ export class MobileRemoteControl {
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingMove: Extract<RemoteControlInput, { type: 'pointer' }> | null =
+  private touchMask = 0;
+  private pendingMove: Extract<RemoteControlInput, { type: 'pointer' | 'touch' }> | null =
     null;
   private lastMoveAt = -Infinity;
   private waitingEngine: InputEngine | null = null;
@@ -125,6 +128,10 @@ export class MobileRemoteControl {
     if (!enabled) this.releaseHeldInputs();
   }
   private releaseHeldInputs() {
+    if (this.touchMask) {
+      this.touchMask = 0;
+      this.emitInput({ type: 'touch', phase: 'cancel', contacts: [] });
+    }
     for (const edge of [...this.heldEdges].reverse()) {
       if (edge.type === 'key') {
         if (this.keys.has(edge.code))
@@ -236,6 +243,7 @@ export class MobileRemoteControl {
     )
       return;
     if (!this.canConnect()) return;
+    if (raw.role === 'sharer' && typeof raw.producerId === 'string') return;
     if (
       raw.role !== 'controller' ||
       typeof raw.requestId !== 'string' ||
@@ -249,7 +257,7 @@ export class MobileRemoteControl {
       });
       if (raw.role !== 'controller') {
         this.stop();
-        this.publish({ error: '手机仅支持作为远控控制端' });
+        this.publish({ error: '请在手机共享设置中开启远控后重新申请' });
       }
       return;
     }
@@ -325,7 +333,27 @@ export class MobileRemoteControl {
     });
     return true;
   }
+  // Native events can be queued across a change of view or a socket reconnect.
+  // Never apply them to the next approved desktop.
+  fromSurface(sessionId: string, data: unknown, repeat = false): boolean {
+    if (!this.inputEnabled || !this.state.session || this.state.session.sessionId !== sessionId) return false;
+    if (data === null) {
+      this.clearMoveWait();
+      this.pendingMove = null;
+      this.releaseHeldInputs();
+      return true;
+    }
+    const input = sanitizeRemoteControlInput(data);
+    if (!input) return false;
+    if (repeat) {
+      if (input.type !== 'key' || !input.down || !this.keys.has(input.code)) return false;
+      this.flushMove(true);
+      return this.emitInput(input);
+    }
+    return this.send(input);
+  }
   send(input: RemoteControlInput): boolean {
+    if (input.type === 'text') return false;
     if (
       !this.inputEnabled ||
       !this.canConnect() ||
@@ -333,6 +361,26 @@ export class MobileRemoteControl {
       !this.state.session
     )
       return false;
+    if (input.type === 'touch') {
+      if (this.state.session.nativeTouch !== 1) return false;
+      const clean = sanitizeRemoteControlInput(input);
+      if (clean?.type !== 'touch') return false;
+      const next = nextTouchMask(this.touchMask, clean);
+      if (next === null) return false;
+      if (clean.phase === 'move') {
+        if (this.pendingMove?.type === 'pointer') this.flushMove(true);
+        this.pendingMove = clean;
+        this.flushMove();
+        return true;
+      }
+      if (clean.phase === 'cancel') {
+        this.clearMoveWait();
+        this.pendingMove = null;
+      } else this.flushMove(true);
+      if (!this.emitInput(clean)) return false;
+      this.touchMask = next;
+      return true;
+    }
     if (input.type === 'key') {
       if (!isRemoteKeyCode(input.code) || typeof input.down !== 'boolean')
         return false;
@@ -359,6 +407,7 @@ export class MobileRemoteControl {
         return false;
     }
     if (input.type === 'pointer') {
+      if (this.pendingMove?.type === 'touch') this.flushMove(true);
       for (const button of this.buttons.keys())
         this.buttons.set(button, { x: input.x, y: input.y });
       this.pendingMove = input;
@@ -537,6 +586,7 @@ export class MobileRemoteControl {
         sessionId: this.earlyStart.sessionId,
       });
     this.earlyStart = null;
+    this.touchMask = 0;
     this.keys.clear();
     this.buttons.clear();
     this.heldEdges.length = 0;

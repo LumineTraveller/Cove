@@ -107,16 +107,17 @@ node tooling/verify-media-recovery.cjs --repeat 3 --output runtime/recovery-ice-
 ```
 
 The browser command starts its own Vite on loopback 55193, a temporary SFU backend
-on media port 41020, hidden Chromium peers and a loopback TCP proxy. Occupied ports
-fail; it never stops other applications by port/name. Existing dependencies are
-required and no installation occurs. A 120-second external watchdog bounds the
+on UDP port 41020, hidden Chromium peers and a loopback UDP proxy. Occupied ports
+fail without stopping other applications. Existing dependencies are
+required and no installation occurs. A 240-second external watchdog bounds the
 run. It uses public mediasoup APIs and test-only candidate routing; no production
 hook reaches private PeerConnection internals or test fault controls.
 
-The proxy stalls actual RTP/STUN forwarding until the browser naturally reports
-disconnected/failed and the recovery applies new credentials; this is a controlled
-ICE/TCP path fault, not an OS network switch. UDP-only routing was not established
-in the initial fixture and is not counted as validated. Chrome synthetic input
+The SFU listens on UDP only. Clients filter out TCP candidates from older
+servers before creating voice and screen transports. ICE restarts change
+credentials and keep the same UDP candidates. The proxy drops RTP/STUN
+datagrams until the browser reports a disconnection and recovery applies new
+credentials. The test checks the selected protocol and decoded media. Chrome synthetic input
 and muted windows isolate the test from hardware capture and audible output.
 The fixture initially reported zero `totalAudioEnergy` even before fault injection.
 Diagnosis with deterministic synthetic WAV input and independent capture/producer/
@@ -128,9 +129,9 @@ Audio PCM recovery and video decoded-frame recovery are separate assertions.
 `speakerAudibilityMeasured` remains false, and no acoustic/speaker claim or
 end-to-end latency measurement follows.
 
-`runtime/ice-restart-integration-result.json` starts with a fresh runId and
+`runtime/ice-restart-udp-result.json` starts with a fresh runId and
 passed:false, and records completed/passed only after owned backend cleanup.
-`runtime/ice-restart-browser.log` contains bounded test decision event names.
+`runtime/ice-restart-udp-browser.log` contains bounded test decision event names.
 The existing media export now includes a bounded anonymous recovery timeline,
 with request/native-apply stages, attempts, relative timing and terminal outcomes;
 see [recovery diagnostics](recovery-diagnostics.md). Normal connection/cleanup

@@ -1,6 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
+import { RemoteQuicHub } from '../src/features/remote-control/remoteQuicHub';
 import { RemoteControlRegistry, sanitizeRemoteControlInput } from '../src/features/remote-control/remoteControl';
+
+test('a missing or disabled WebTransport helper keeps the ordinary input path', () => {
+  assert.equal(new RemoteQuicHub('127.0.0.1', 0).enabled, false);
+  assert.equal(new RemoteQuicHub('127.0.0.1', 40300, 'absent-helper').enabled, false);
+});
+
+test('a compiled helper issues one private ticket per approved endpoint and no ticket after revocation',
+  { timeout: 10000 }, async t => {
+    const socket = createSocket('udp4');
+    socket.bind(0, '127.0.0.1');
+    await once(socket, 'listening');
+    const port = socket.address().port;
+    socket.close();
+    await once(socket, 'close');
+    const hub = new RemoteQuicHub('127.0.0.1', port);
+    if (!hub.enabled) {
+      assert.notEqual(process.env.COVE_REQUIRE_REMOTE_QUIC, '1');
+      return t.skip('optional native WebTransport helper not built');
+    }
+    t.after(() => hub.close());
+    const registry = new RemoteControlRegistry();
+    const request = registry.createRequest('room', 'viewer', 'sharer');
+    assert.ok(request.ok);
+    const approved = registry.respond(request.value.requestId, 'sharer', true);
+    assert.ok(approved.ok && approved.value.session);
+    const grant = approved.value.session;
+    const hooks = {
+      current: () => registry.getSession(grant.sessionId) === grant,
+      signal() {}, deliver() { assert.fail('unexpected input'); }, unsafe() {},
+    };
+    assert.equal(await hub.offer(grant, 'other', hooks), undefined);
+    const [a, b] = await Promise.all([hub.offer(grant, 'viewer', hooks, true), hub.offer(grant, 'sharer', hooks)]);
+    assert.ok(a && b);
+    assert.equal(a.probes, 1);
+    assert.equal(b.probes, undefined);
+    assert.equal(a.port, port);
+    assert.match(a.fingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(b.fingerprint, a.fingerprint);
+    assert.notEqual(a.ticket, b.ticket);
+    assert.equal(await hub.offer(grant, 'viewer', hooks), undefined);
+    registry.stop(grant.sessionId, 'sharer');
+    hub.end(grant);
+    assert.equal(await hub.offer(grant, 'viewer', hooks), undefined);
+    assert.equal(hub.send(grant, { type: 'pointer', x: 0, y: 0 }), false);
+  });
 
 test('remote control requires the sharer to accept a short-lived request', () => {
   const ids = ['request-1', 'session-1'];

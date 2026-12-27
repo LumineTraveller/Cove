@@ -19,6 +19,8 @@ export function ShareStatusBarV2({
   onMute,
   onRemote,
   remoteState,
+  remotePhone,
+  beingControlled,
   remoteCooldownSeconds,
   onStopRemote,
   onFull,
@@ -37,6 +39,8 @@ export function ShareStatusBarV2({
   onMute: () => void;
   onRemote: () => void;
   remoteState: 'available' | 'pending' | 'active' | 'unsupported';
+  remotePhone?: boolean;
+  beingControlled?: boolean;
   remoteCooldownSeconds: number;
   onStopRemote: () => void;
   onFull: () => void;
@@ -52,7 +56,9 @@ export function ShareStatusBarV2({
   return (
     <div className="share-status-bar">
       <div className="share-status-left">
-        <b>{self ? '你的共享' : `${sharer}的共享`}</b>
+        <b title={remotePhone && remoteState === 'active' ? '左键点击或滑动，右键返回，中键回到主屏幕' : undefined}>
+          {self ? '你的共享' : remotePhone && remoteState === 'active' ? `正在控制 ${sharer} 的手机` : `${sharer}的共享`}
+        </b>
         {hasAudio && (
           <VolumeControl
             value={volume}
@@ -65,6 +71,8 @@ export function ShareStatusBarV2({
       </div>
       <div className="share-status-actions">
         <ShareOperationsMenu self={self} annotations={annotations} remoteState={remoteState}
+          remotePhone={remotePhone}
+          beingControlled={beingControlled}
           cooldownSeconds={remoteCooldownSeconds} onRemote={onRemote} onStopRemote={onStopRemote}
           pictureInPicture={pictureInPicture} />
         <div className="fullscreen-stack">

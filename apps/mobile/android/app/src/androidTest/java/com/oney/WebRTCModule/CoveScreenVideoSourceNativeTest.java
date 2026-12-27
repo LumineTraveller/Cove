@@ -64,7 +64,8 @@ public final class CoveScreenVideoSourceNativeTest {
             }
             screen.verify(INPUT_FRAMES / 2 - 3, INPUT_FRAMES / 2 + 3);
             camera.verify(INPUT_FRAMES, INPUT_FRAMES);
-            return "PASS: real WebRTC 124 source: screen " + screen.count() + "/120, camera " + camera.count()
+            CoveScreenAvcNativeTest.run();
+            return "PASS: AVC keyframes, rotation and retained bytes; real WebRTC 124 source: screen " + screen.count() + "/120, camera " + camera.count()
                 + "/120 at 60fps input; six scale/orientation formats preserved; synthetic pixels only.\n";
         } finally {
             if (screenObserver != null) screenObserver.onCapturerStopped();

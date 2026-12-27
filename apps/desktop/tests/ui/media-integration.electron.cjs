@@ -5,7 +5,7 @@ const {runRecoverySoak}=require(path.join(root,'tooling/recovery-soak-scenarios.
 const {runRecoveryBrowserScenarios}=require(path.join(root,'tooling/recovery-browser-scenarios.cjs'));
 const testIce=process.argv.includes('--ice-restart');
 const testScreenSound=process.argv.includes('--screen-sound');
-const protocol=process.env.COVE_QA_PROTOCOL==='udp'?'udp':'tcp';const soakSeconds=Number(process.env.COVE_QA_SOAK_SECONDS||0);
+const protocol='udp';const soakSeconds=Number(process.env.COVE_QA_SOAK_SECONDS||0);
 if(!Number.isInteger(soakSeconds)||soakSeconds<0||soakSeconds>3600)throw new Error('Invalid bounded soak duration');
 if(process.env.COVE_QA_RESULT_PATH){const relative=path.relative(path.join(root,'runtime'),path.resolve(process.env.COVE_QA_RESULT_PATH));if(!relative||path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))throw new Error('Acceptance results must stay inside this checkout runtime directory');}
 const {createLoopbackMediaProxy}=require(path.join(root,'tooling/loopback-media-proxy.cjs'));
@@ -28,7 +28,7 @@ wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(sampleRate,24)
 wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(pcm.length,40);
 const fakeAudioFile=path.join(temp,'microphone.wav');fs.writeFileSync(fakeAudioFile,Buffer.concat([wav,pcm]));
 const syntheticAudioInput={type:'generated PCM WAV',sampleRate,channels:1,seconds:4,rms:Math.sqrt(squared/sampleCount),peak};
-const resultPath=process.env.COVE_QA_RESULT_PATH||path.join(root,'runtime',testIce?'ice-restart-integration-result.json':'media-integration-result.json');
+const resultPath=process.env.COVE_QA_RESULT_PATH||path.join(root,'runtime',testIce?'ice-restart-udp-result.json':'media-integration-result.json');
 const runId=require('node:crypto').randomUUID();const startedAt=new Date().toISOString();
 fs.writeFileSync(resultPath,JSON.stringify({passed:false,status:'running',runId,startedAt},null,2));
 // Keep the process alive until owned backend cleanup and result persistence finish.
@@ -36,7 +36,7 @@ app.on('window-all-closed',()=>{});
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
 app.commandLine.appendSwitch('use-file-for-fake-audio-capture',fakeAudioFile);
 app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
-if(protocol==='udp')app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
+app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 const backend=spawn(process.env.COVE_TEST_NODE,[process.env.COVE_QA_BACKEND_MODULE||path.join(root,'tooling/runtime-smoke.cjs'),'--hold'],{cwd:root,stdio:['ignore','inherit','inherit','ipc'],windowsHide:true});
 const ready=new Promise((resolve,reject)=>{backend.on('message',message=>{if(message?.type==='ready')resolve(message);});backend.once('error',reject);backend.once('exit',code=>reject(new Error('Backend exited '+code)));});
 const windows=[];let finished=false;let failure=null;let proxy=null;let iceEvidence=null;let soakEvidence=null;let extraEvidence=null;const audioEvidence={syntheticAudioInput};
@@ -87,7 +87,7 @@ app.whenReady().then(async()=>{
       win.webContents.on('console-message',(_event,_level,message)=>{if(message.includes('Error')||message.includes('error')||message.includes('[media-recovery]')||message.includes('[mic-uplink]'))console.log('[renderer]',message);});
       const query=new URLSearchParams({base:info.base,room:info.roomId,token:info.accounts[index].token,index:String(index)});
       if(testScreenSound)query.set('screenSound','1');
-      if(testIce&&index===1){query.set('iceProxy',String(proxy.port));query.set('iceProtocol',protocol);}
+      if(testIce&&index===1)query.set('iceProxy',String(proxy.port));
       await win.loadURL(renderer.origin+'/tests/ui/media-integration.html?'+query);
       await waitFor(win,'Boolean(window.coveMediaQA?.ready)');
       // The fixture checks transport recovery rather than RNNoise's response to
@@ -147,10 +147,16 @@ app.whenReady().then(async()=>{
     }
     if(testIce){
       const before=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.snapshot()');
-      const recv=before.find(t=>t.direction==='recv');
-      const selectedProtocols=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.selectedProtocols()');
-      assert.ok(selectedProtocols.some(p=>p.direction==='recv'&&p.protocol===protocol),'actual selected receive candidate must use requested proxy protocol');
-      assert.ok(recv&&recv.consumers.length>=2,'viewer receives voice and screen');
+      const receivers=before.filter(t=>t.direction==='recv'&&t.consumers.length);
+      const kinds=receivers.flatMap(t=>t.consumerKinds);
+      assert.ok(kinds.includes('audio')&&kinds.includes('video'),'viewer receives voice and screen');
+      const checkProtocols=async()=>{
+        const selected=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.selectedProtocols()');
+        assert.ok(selected.every(p=>p.protocol===protocol),'all selected media paths must use UDP');
+        assert.ok(receivers.every(t=>selected.some(p=>p.id===t.id)),'all active receivers must have a selected UDP pair');
+        return selected.map(({direction,protocol})=>({direction,protocol}));
+      };
+      const selectedProtocols=await checkProtocols();
       await waitFor(viewer,'window.coveMediaQA.ice.audioProgress().then(a=>a.packets>5)');
       const audioBefore=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.audioProgress()');
       audioEvidence.before={sender:await sender.webContents.executeJavaScript('window.coveMediaQA.ice.audioDiagnostics()'),viewer:await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.audioDiagnostics()'),progress:audioBefore};
@@ -168,9 +174,10 @@ app.whenReady().then(async()=>{
       const blockedFrames=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.decodedFrames()');
       const blockedAudio=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.audioProgress()');
       audioEvidence.blocked=blockedAudio;
-      await waitFor(viewer,'window.coveMediaQA.ice.snapshot().some(t=>t.direction==="recv"&&t.restartCalls>0)');
+      const everyReceiver=condition=>`${JSON.stringify(receivers.map(t=>t.id))}.every(id=>window.coveMediaQA.ice.snapshot().some(t=>t.id===id&&${condition}))`;
+      await waitFor(viewer,everyReceiver('t.restartCalls>0'));
       proxy.setBlocked(false);
-      await waitFor(viewer,'window.coveMediaQA.ice.snapshot().some(t=>t.direction==="recv"&&t.state==="connected")');
+      await waitFor(viewer,everyReceiver('t.state==="connected"'));
       await waitFor(viewer,`window.coveMediaQA.ice.decodedFrames().then(n=>n>${blockedFrames}+2)`);
       await waitFor(viewer,`window.coveMediaQA.ice.audioProgress().then(a=>a.packets>${blockedAudio.packets}+2&&a.samples>${blockedAudio.samples}&&a.nonConcealedSamples>${blockedAudio.nonConcealedSamples}+960)`);
       const audioAfter=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.audioProgress()');
@@ -185,15 +192,20 @@ app.whenReady().then(async()=>{
       console.log('[audio-resumed]',JSON.stringify(audioEvidence.after));
       assert.ok(nonSilent(firstDecode)&&nonSilent(secondDecode),'decoded audio must remain non-silent across separate post-recovery render windows');
       const after=await viewer.webContents.executeJavaScript('window.coveMediaQA.ice.snapshot()');
-      const restarted=after.find(t=>t.id===recv.id);
-      assert.ok(restarted?.credentialsChanged,'real SFU restart must change the ICE username fragment');
-      assert.deepEqual(restarted.consumers,recv.consumers,'restart must retain consumers');
+      const resumedProtocols=await checkProtocols();
+      let restartCalls=0;
+      for(const recv of receivers){
+        const restarted=after.find(t=>t.id===recv.id);
+        assert.ok(restarted?.credentialsChanged,'real SFU restart must change the ICE username fragment');
+        assert.deepEqual(restarted.consumers,recv.consumers,'restart must retain consumers');
+        restartCalls+=restarted.restartCalls;
+      }
       assert.deepEqual(after.flatMap(t=>t.producers.map(p=>p.id)),before.flatMap(t=>t.producers.map(p=>p.id)),'restart must retain producers');
       assert.equal(await viewer.webContents.executeJavaScript('window.coveMediaQA.rtc.inVoice&&window.coveMediaQA.rtc.isMuted&&Boolean(window.coveMediaQA.rtc.remoteScreen)'),true);
       await waitFor(viewer,'!window.coveMediaQA.control.active&&window.coveMediaQA.control.stopped>0');
       assert.equal(await viewer.webContents.executeJavaScript('window.coveMediaQA.control.started'),controlStarts,'ICE recovery must not restore remote-control authorization');
       iceEvidence={fault:`owned loopback ${protocol.toUpperCase()} proxy interrupts actual RTP/STUN forwarding`,protocol,selectedProtocols,interruptedConnections:proxy.counts().interruptedConnections,
-        restartCalls:restarted.restartCalls,credentialsChanged:true,transportRetained:true,consumersRetained:true,
+        restartCalls,resumedProtocols,credentialsChanged:true,transportRetained:true,consumersRetained:true,
         producersRetained:true,muteRetained:true,watchRetained:true,decodedFramesResumed:true,
         syntheticAudioPacketsAndSamplesResumed:true,
         nonConcealedAudioSamplesResumed:true,

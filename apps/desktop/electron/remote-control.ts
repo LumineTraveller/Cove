@@ -4,14 +4,12 @@ import fs from 'fs';
 import path from 'path';
 import { RemoteInputQueue } from './remote-input-queue';
 import { isRemoteKeyCode } from './remote-control-keys';
+import { HIGHER_INTEGRITY_NOTICE } from './remote-control-activation';
+import type { RemoteControlInput } from '@cove/client-core';
 
 export type { RemoteControlActivation } from './remote-control-activation';
 
-export type RemoteControlInput =
-  | { type: 'pointer'; x: number; y: number }
-  | { type: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
-  | { type: 'wheel'; deltaX: number; deltaY: number; x: number; y: number }
-  | { type: 'key'; code: string; down: boolean };
+export type { RemoteControlInput };
 
 const finiteUnit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
@@ -19,6 +17,20 @@ const finiteUnit = (value: unknown): value is number =>
 export function isRemoteControlInput(value: unknown): value is RemoteControlInput {
   if (!value || typeof value !== 'object') return false;
   const input = value as Record<string, unknown>;
+  if (input.type === 'touch') {
+    const { contacts, phase } = input;
+    if (!Array.isArray(contacts) || contacts.length > 10 ||
+        typeof phase !== 'string' || !['start', 'move', 'end', 'cancel'].includes(phase) ||
+        (phase === 'cancel' && contacts.length !== 0) ||
+        (!contacts.length && (phase === 'start' || phase === 'move'))) return false;
+    let seen = 0;
+    for (const point of contacts) {
+      if (!point || !Number.isInteger(point.id) || point.id < 0 || point.id > 31 ||
+          (seen & (1 << point.id)) || !finiteUnit(point.x) || !finiteUnit(point.y)) return false;
+      seen |= 1 << point.id;
+    }
+    return true;
+  }
   if (input.type === 'pointer') return finiteUnit(input.x) && finiteUnit(input.y);
   if (input.type === 'button') return (input.button === 'left' || input.button === 'right' || input.button === 'middle')
     && typeof input.down === 'boolean' && finiteUnit(input.x) && finiteUnit(input.y);
@@ -40,6 +52,8 @@ export class RemoteInputController {
   constructor(private readonly onFailure: (reason: string) => void = () => {}) {}
 
   get supported(): boolean { return process.platform === 'win32'; }
+  get active(): boolean { return this.helper !== null; }
+  waitForStop(): Promise<void> { return this.stopped; }
 
   setActive(sessionId: string | null): Promise<boolean> {
     if (!this.supported) return Promise.resolve(false);
@@ -80,7 +94,7 @@ export class RemoteInputController {
             };
             if (message.error) {
               this.fail(helper, message.reason === 'higher_integrity_window'
-                ? '当前界面需要管理员权限。请由被控方以管理员身份重新打开 Cove，再开始共享。'
+                ? HIGHER_INTEGRITY_NOTICE
                 : 'Windows 拒绝了远程输入，控制已终止。');
               return;
             }
@@ -113,6 +127,12 @@ export class RemoteInputController {
 
   send(sessionId: string, input: RemoteControlInput): boolean {
     if (!this.supported || sessionId !== this.sessionId || !isRemoteControlInput(input)) return false;
+    if (input.type === 'touch') {
+      return this.queue?.enqueue({
+        type: 'touch', phase: input.phase,
+        contacts: input.contacts.map(({ id, x, y }) => ({ id, x, y })),
+      }) ?? false;
+    }
     // true means accepted by the bounded local queue, not Windows injection success.
     return this.queue?.enqueue(input) ?? false;
   }

@@ -22,6 +22,7 @@ test('fixture cache paths reject external IDs and invalid layouts',()=>{
  assert.throws(()=>createIceRestartRunLayout(runtime,'udp',600,'../../outside'));
  assert.throws(()=>createIceRestartRunLayout('relative-runtime','udp',600));
  assert.throws(()=>createIceRestartRunLayout(runtime,'http',600));
+ assert.throws(()=>createIceRestartRunLayout(runtime,'tcp',600));
  assert.throws(()=>createIceRestartRunLayout(runtime,'udp',-1));
  assert.throws(()=>createIceRestartRunLayout(runtime,'udp',3601));
  assert.throws(()=>createIceRestartRunLayout(runtime,'udp',NaN));

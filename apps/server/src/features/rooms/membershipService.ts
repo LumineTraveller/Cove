@@ -3,6 +3,7 @@ import type * as BetterSqlite3 from 'better-sqlite3';
 import { Server, type Socket } from 'socket.io';
 
 import { peers } from '../media/ms';
+import { mobileReceiver } from '../remote-control/mobileReceiver';
 import { type ClientPlatform } from '../sessions/presence';
 
 import { PrivateRoom, RoomMember } from '../../models';
@@ -50,7 +51,8 @@ export function createMembershipService(deps: CreateMembershipServiceDependencie
         isSharingScreen: hasProducerType('screen'),
         isSharingApplicationAudio: hasProducerType('application-audio'),
         platform: deps.userPlatforms.get(id) ?? null,
-        canReceiveRemoteControl: deps.remoteControlCapabilities.has(id),
+        canReceiveRemoteControl: deps.remoteControlCapabilities.has(id) ||
+          !!mobileReceiver(deps.io.sockets.sockets.get(id), roomId),
       };
     });
 

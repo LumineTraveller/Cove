@@ -29,3 +29,5 @@ target_link_libraries(cove_rnnoise ${log-lib})
 add_library(cove_screen_playout SHARED cove_screen_playout.cpp)
 target_compile_features(cove_screen_playout PRIVATE cxx_std_17)
 target_compile_options(cove_screen_playout PRIVATE -fvisibility=hidden)
+
+include(screen_avc.cmake)

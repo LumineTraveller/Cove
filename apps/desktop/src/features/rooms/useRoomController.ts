@@ -1,7 +1,7 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { socket } from '../connection/socket';
+import { socket, socketServerURL } from '../connection/socket';
 import { useWebRTC, type Fps } from '../media/useWebRTC';
 
 import { UPDATE_CENTER_DETAILS_EVENT } from '../updates/update';
@@ -49,6 +49,7 @@ export interface ChatRoomProps {
 }
 export interface RemoteControlRequest {
   requestId: string;
+  controllerSocketId: string;
   roomId: string;
   controllerName: string;
   controllerUserId?: string;
@@ -158,6 +159,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
   const [pendingRemoteRequestId, setPendingRemoteRequestId] = useState<string | null>(null);
   const [remoteRequestCooldownSeconds, setRemoteRequestCooldownSeconds] = useState(0);
   const [remoteSession, setRemoteSession] = useState<RemoteControlSession | null>(null);
+  const [remoteInputTransport, setRemoteInputTransport] = useState<'QUIC' | 'Socket.IO'>('Socket.IO');
   const [remoteNotice, setRemoteNotice] = useState('');
   const [memberMenu, setMemberMenu] = useState<{
     socketId: string;
@@ -635,6 +637,8 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       roomId: roomId ?? '',
       socket,
       bridge,
+      serverURL: socketServerURL,
+      onInputTransport: setRemoteInputTransport,
       onPlaybackPeer: rtc.setScreenRemoteControl,
       onSession: (session) => {
         setRemoteSession(session);
@@ -856,7 +860,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
   const respondRemote = (accepted: boolean) => {
     if (!pendingRemote) return;
     if (accepted) {
-      if (!remoteLifecycleRef.current?.expectStart('sharer')) {
+      if (!remoteLifecycleRef.current?.expectStart('sharer', pendingRemote)) {
         setPendingRemote(null);
         setRemoteNotice('连接已断开，远程控制未启动');
         return;
@@ -864,6 +868,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       socket.emit('remote-control:respond', {
         requestId: pendingRemote.requestId,
         accepted: true,
+        nativeTouch: 1,
       });
       setPendingRemote(null);
       return;
@@ -996,6 +1001,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
     retryJoin,
     rtc,
     remoteSession,
+    remoteInputTransport,
     pendingRemoteRequest,
     roomMembers,
     profileRemarks,

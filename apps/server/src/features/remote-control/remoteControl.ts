@@ -1,13 +1,9 @@
 import { randomUUID } from 'crypto';
+import { nextTouchMask, type RemoteControlInput } from '@cove/client-core';
+export { sanitizeRemoteControlInput, type RemoteControlInput } from '@cove/client-core';
 
 export const REMOTE_CONTROL_REQUEST_TTL_MS = 30_000;
 const MAX_INPUTS_PER_SECOND = 240;
-
-export type RemoteControlInput =
-  | { type: 'pointer'; x: number; y: number }
-  | { type: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
-  | { type: 'wheel'; deltaX: number; deltaY: number; x: number; y: number }
-  | { type: 'key'; code: string; down: boolean };
 
 export interface RemoteControlRequest {
   requestId: string;
@@ -18,6 +14,8 @@ export interface RemoteControlRequest {
 }
 
 export interface RemoteControlSession {
+  nativeTouch?: 1;
+  textInput?: 1;
   sessionId: string;
   roomId: string;
   controllerSocketId: string;
@@ -27,52 +25,12 @@ export interface RemoteControlSession {
 
 type RegistryResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-const finiteUnit = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-
-const SAFE_KEY_CODE =
-  /^(?:Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Enter|Escape|Backspace|Tab|Space|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Backquote)$/;
-
-export function sanitizeRemoteControlInput(value: unknown): RemoteControlInput | null {
-  if (!value || typeof value !== 'object') return null;
-  const input = value as Record<string, unknown>;
-  if (input.type === 'pointer' && finiteUnit(input.x) && finiteUnit(input.y))
-    return { type: 'pointer', x: input.x, y: input.y };
-  if (
-    input.type === 'button' &&
-    (input.button === 'left' || input.button === 'right' || input.button === 'middle') &&
-    typeof input.down === 'boolean' &&
-    finiteUnit(input.x) &&
-    finiteUnit(input.y)
-  )
-    return { type: 'button', button: input.button, down: input.down, x: input.x, y: input.y };
-  if (
-    input.type === 'wheel' &&
-    typeof input.deltaX === 'number' &&
-    Number.isFinite(input.deltaX) &&
-    Math.abs(input.deltaX) <= 1200 &&
-    typeof input.deltaY === 'number' &&
-    Number.isFinite(input.deltaY) &&
-    Math.abs(input.deltaY) <= 1200 &&
-    finiteUnit(input.x) &&
-    finiteUnit(input.y)
-  )
-    return { type: 'wheel', deltaX: input.deltaX, deltaY: input.deltaY, x: input.x, y: input.y };
-  if (
-    input.type === 'key' &&
-    typeof input.code === 'string' &&
-    SAFE_KEY_CODE.test(input.code) &&
-    typeof input.down === 'boolean'
-  )
-    return { type: 'key', code: input.code, down: input.down };
-  return null;
-}
-
 export class RemoteControlRegistry {
   private readonly requests = new Map<string, RemoteControlRequest>();
   private readonly sessions = new Map<string, RemoteControlSession>();
   private readonly inputWindows = new Map<string, { startedAt: number; count: number }>();
   private readonly pressedInputs = new Map<string, Set<string>>();
+  private readonly touches = new WeakMap<RemoteControlSession, number>();
 
   constructor(private readonly createId: () => string = randomUUID) {}
 
@@ -185,6 +143,18 @@ export class RemoteControlRegistry {
   ): RemoteControlSession | null {
     const session = this.sessions.get(sessionId);
     if (!session || session.controllerSocketId !== controllerSocketId) return null;
+    if (input?.type === 'text' && session.textInput !== 1) return null;
+    let nextContacts: number | null = null;
+    if (input?.type === 'touch') {
+      if (session.nativeTouch !== 1) return null;
+      nextContacts = nextTouchMask(this.touches.get(session) ?? 0, input);
+      if (nextContacts === null) return null;
+      // Only shrinking a previously admitted set can bypass the rate limit.
+      if (input.phase === 'end' || input.phase === 'cancel') {
+        this.touches.set(session, nextContacts);
+        return session;
+      }
+    }
     const edge =
       input?.type === 'key'
         ? `key:${input.code}`
@@ -203,6 +173,7 @@ export class RemoteControlRegistry {
       if (window.count >= MAX_INPUTS_PER_SECOND) return null;
       window.count += 1;
     }
+    if (nextContacts !== null) this.touches.set(session, nextContacts);
     if (edge) {
       let pressed = this.pressedInputs.get(sessionId);
       if (!pressed) this.pressedInputs.set(sessionId, (pressed = new Set()));
@@ -225,19 +196,19 @@ export class RemoteControlRegistry {
     return { ok: true, value: session };
   }
 
-  clearSocket(socketId: string): {
+  clearSocket(socketId: string, role: 'either' | 'sharer' = 'either'): {
     requests: RemoteControlRequest[];
     sessions: RemoteControlSession[];
   } {
     const requests: RemoteControlRequest[] = [];
     const sessions: RemoteControlSession[] = [];
     for (const [requestId, request] of this.requests) {
-      if (request.controllerSocketId !== socketId && request.sharerSocketId !== socketId) continue;
+      if (request.sharerSocketId !== socketId && (role === 'sharer' || request.controllerSocketId !== socketId)) continue;
       this.requests.delete(requestId);
       requests.push(request);
     }
     for (const [sessionId, session] of this.sessions) {
-      if (session.controllerSocketId !== socketId && session.sharerSocketId !== socketId) continue;
+      if (session.sharerSocketId !== socketId && (role === 'sharer' || session.controllerSocketId !== socketId)) continue;
       this.sessions.delete(sessionId);
       this.inputWindows.delete(sessionId);
       this.pressedInputs.delete(sessionId);

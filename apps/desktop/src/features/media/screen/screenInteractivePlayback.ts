@@ -1,5 +1,6 @@
 import { ScreenOutputClock } from './screenFrameCadence';
 import { openScreenSpeaker } from './screenAudioOutput';
+import { av1ScreenCodec, screenVideoCodec } from './screenVideoCodec';
 import type { createRemoteAudioOutput } from '../audio/audioDevices';
 
 type SoundOutput = ReturnType<typeof createRemoteAudioOutput>;
@@ -14,8 +15,27 @@ interface Receiver {
   resumed: Set<(audioRunning?: boolean) => void>;
   flowingAt?: number;
   hasVideoOutput: () => boolean;
+  reconnectSpeaker?(port: MessagePort): boolean;
   softwareVideo?: boolean;
 }
+
+// A decoder restart creates a fresh worklet. Keep the Windows endpoint
+// attempts on the track so sustained loss cannot repeatedly spend a cold-start
+// allowance. One quick retry remains available after a device wake-up.
+export class ScreenSpeakerProbes {
+  private last = -Infinity;
+  private previous = -Infinity;
+
+  opened(now: number) {
+    this.previous = this.last;
+    this.last = now;
+  }
+
+  needsCheck(now: number) { return now - this.previous < 15_000; }
+
+  wait(now: number) { return this.needsCheck(now) ? Math.max(0, this.last + 4_000 - now) : 0; }
+}
+const speakerProbes = new WeakMap<MediaStreamTrack, ScreenSpeakerProbes>();
 
 const tracks = new WeakMap<MediaStreamTrack, Receiver>();
 
@@ -139,17 +159,17 @@ function generator(): Generator | undefined {
 }
 
 // A blocked GPU process must never hold up creation of the WebRTC consumer.
-async function supportsInteractiveVideo() {
+async function supportsInteractiveVideo(codec: string) {
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       VideoDecoder.isConfigSupported({
-        codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true,
+        codec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true,
       }).then(async result => {
         if (result.supported) return true;
         if (result.supported !== false) return false;
         const fallback = await VideoDecoder.isConfigSupported({
-          codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-software', optimizeForLatency: true,
+          codec, hardwareAcceleration: 'prefer-software', optimizeForLatency: true,
         });
         return fallback.supported === true ? 'software' as const : false;
       }),
@@ -162,15 +182,15 @@ async function supportsInteractiveVideo() {
 
 /** Install only on supported screen consumers, before the first RTP packet.
  * The receiver and its original track remain the authoritative stream. */
-export async function prepareScreenReceiver(kind: string, parameters: unknown) {
+export async function prepareScreenReceiver(kind: string, parameters: unknown, android = false) {
   if (!generator() || typeof RTCRtpScriptTransform !== 'function' ||
       typeof Worker !== 'function' || typeof VideoDecoder !== 'function') return;
   if (kind === 'audio' && (typeof AudioDecoder !== 'function' || typeof AudioWorkletNode !== 'function')) return;
   const accepts = (params: unknown) => {
     const codec = (params as { codecs?: RTCRtpCodec[] } | undefined)?.codecs?.[0];
     const mime = typeof codec?.mimeType === 'string' ? codec.mimeType.toLowerCase() : undefined;
-    return kind === 'video' ? mime === 'video/av1'
-      : kind === 'audio' && mime === 'audio/opus' && codec?.clockRate === 48_000;
+    return kind === 'video' ? screenVideoCodec(mime, android)
+      : kind === 'audio' && mime === 'audio/opus' && codec?.clockRate === 48_000 ? 'opus' : undefined;
   };
   if (!(parameters instanceof Promise) && !accepts(parameters)) return;
 
@@ -190,12 +210,15 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
     });
     // Worker startup, codec capability and the SFU reply are independent.
     // Never attach a transform until all three agree on the received format.
-    const capability = kind === 'video' ? supportsInteractiveVideo().catch(() => false) : true;
-    if (!accepts(await parameters)) {
+    const av1 = kind === 'video' && !android
+      ? supportsInteractiveVideo(av1ScreenCodec).catch(() => false) : undefined;
+    const format = accepts(await parameters);
+    if (!format) {
       clearTimeout(timer);
       worker.terminate();
       return;
     }
+    const capability = kind === 'video' ? av1 ?? supportsInteractiveVideo(format).catch(() => false) : true;
     const [ready, supported] = await Promise.all([loading, capability]);
     if (failed || !ready || !supported) { worker.terminate(); return; }
 
@@ -211,6 +234,13 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
       resumed: new Set(),
       hasVideoOutput: () => delivering && !failed,
       softwareVideo: supported === 'software',
+      reconnectSpeaker(port) {
+        if (kind !== 'audio' || disposed || failed || !observer) return false;
+        try {
+          endpoint.postMessage({ id: generation, replaceSpeaker: port }, [port]);
+          return true;
+        } catch { return false; }
+      },
       start(options, onEvent) {
         if (disposed || failed || !attached || observer) throw new Error('Screen receiver unavailable');
         const id = ++generation;
@@ -218,7 +248,11 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
         const transfer = 'output' in options ? options.output : 'audio' in options ? options.audio : options.paced;
         const ports = 'audio' in options && options.speaker ? [transfer, options.speaker] : [transfer];
         try {
-          endpoint.postMessage({ id, ...options, ...(supported === 'software' && { softwareVideo: true }) }, ports);
+          endpoint.postMessage({
+            id, ...options,
+            ...(android && kind === 'video' && { mobileCodec: format }),
+            ...(supported === 'software' && { softwareVideo: true }),
+          }, ports);
         }
         catch (error) { observer = undefined; throw error; }
         return () => {
@@ -275,7 +309,7 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown) {
         if (disposed || failed || rtp.transform) return;
         try {
           transform = new RTCRtpScriptTransform(endpoint, {
-            kind, ...(supported === 'software' && { softwareVideo: true }),
+            kind, ...(android && { android: true }), ...(supported === 'software' && { softwareVideo: true }),
           });
           rtp.transform = transform;
           attached = rtp;
@@ -347,6 +381,8 @@ export function startScreenSound(
   let stopDecoder: (() => void) | undefined;
   let releaseClock: (() => void) | undefined;
   let speaker: ReturnType<typeof openScreenSpeaker>;
+  let speakerTimer: ReturnType<typeof setTimeout> | undefined;
+  let attempts = 0;
   const webTarget = () => clock.target(context as AudioContext, outputDelay(context));
   // A device estimate can prime video, but cannot prove a faster audio
   // route. Only a selected worklet emits the five measured packet stamps.
@@ -357,6 +393,7 @@ export function startScreenSound(
     if (!active) return;
     active = false;
     clearTimeout(timeout);
+    clearTimeout(speakerTimer);
     try { releaseClock?.(); } catch { /* Playback cleanup is independent of Windows timers. */ }
     speaker?.close();
     restore?.();
@@ -393,6 +430,11 @@ export function startScreenSound(
       if (measure && data?.type === 'played') {
         const at = clock.observe(data, context as AudioContext, outputDelay(context));
         if (at !== undefined && Number.isSafeInteger(data.packet)) speaker?.stamp(data.packet, at, data.sampleTime);
+        if (!speaker && gate && attempts === 0 && (verifiedTarget() ?? 0) >= 50 &&
+            output.deviceOutput?.canFollow() && !track.muted) {
+          attempts++;
+          reconnect();
+        }
         return;
       }
       if (data === 'recovering') {
@@ -409,19 +451,65 @@ export function startScreenSound(
         targetAge: () => active ? speaker?.targetAge() ?? webTarget() : undefined,
       });
     };
-    if (measure) {
-      try {
-        speaker = openScreenSpeaker(track, output, verifiedTarget, webClock => {
-          try { node?.port.postMessage({ webClock: webClock ?? 0 }); }
-          catch { /* Keep the selected route alive if a standby port closes. */ }
-        });
-      }
-      catch { /* Optional output not supported by this device. */ }
+    // Windows can report the endpoint latency as zero before its first
+    // callbacks. Reserve one transparent gate so a measured slow graph can
+    // still qualify later, without rewiring the audio node or the decoder.
+    const canProbe = measure && globalThis.window?.coveScreenShareActivity?.openScreenOutput &&
+      output.deviceOutput && typeof context.createGain === 'function';
+    let gate = canProbe ? context.createGain() : undefined;
+    const history = speakerProbes.get(track) ?? new ScreenSpeakerProbes();
+    const retryDelays = [750, 3_000, 12_000];
+    let checking = false;
+    function retry(stable = false) {
+      if (stable) attempts = 0;
+      if (!active || attempts >= retryDelays.length || speakerTimer) return;
+      const delay = Math.max(retryDelays[attempts++], history.wait(performance.now()));
+      speakerTimer = setTimeout(() => {
+        speakerTimer = undefined;
+        reconnect();
+      }, delay);
     }
-    restore = output.insertProcessor(node, speaker?.gate);
-    if (!restore && speaker) {
-      speaker.close();
-      speaker = undefined;
+    const probe = (measured = false) => {
+      if (!gate || !active || output.closed || track.readyState !== 'live' || track.muted) return;
+      try {
+        const next = openScreenSpeaker(track, output, verifiedTarget, webClock => {
+          try { node?.port.postMessage({ webClock: webClock ?? 0 }); }
+          catch { /* Standby already stopped. */ }
+        }, { gate, measured, lost: retry });
+        if (next) {
+          history.opened(performance.now());
+          speakerProbes.set(track, history);
+        }
+        return next;
+      } catch { return; }
+    };
+    const attach = () => {
+      if (!active || !gate || output.closed || !output.deviceOutput?.canFollow()) return;
+      const next = probe(true);
+      if (!next) return;
+      if (!receiver.reconnectSpeaker?.(next.port)) { next.close(); next.port.close(); return; }
+      speaker = next;
+    };
+    const reconnect = () => {
+      if (!active || !gate || checking || !output.deviceOutput?.canFollow()) return;
+      const now = performance.now();
+      if (!history.needsCheck(now)) return attach();
+      if (history.wait(now)) return retry();
+      // Only this slower retry path checks the live pair before spawning.
+      // The normal handoff still revalidates it after the endpoint is ready.
+      checking = true;
+      void output.deviceOutput.verify().then(ok => {
+        checking = false;
+        if (!active) return;
+        if (ok) attach();
+        else retry();
+      }, () => { checking = false; retry(); });
+    };
+    if (canProbe && !history.needsCheck(performance.now())) speaker = probe();
+    restore = output.insertProcessor(node, gate);
+    if (!restore && gate) {
+      speaker?.close();
+      gate = speaker = undefined;
       restore = output.insertProcessor(node);
     }
     if (!restore) { fail(); return; }

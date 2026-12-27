@@ -197,12 +197,13 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
   }, [closeLocalConsumer]);
 
   const receiveScreenVideo = useCallback(async (
-    source: Pick<AvailableScreen, 'videoProducerId' | 'socketId'>,
+    source: Pick<AvailableScreen, 'videoProducerId' | 'socketId' | 'androidSender'>,
     isCurrent: () => boolean,
   ) => {
     const { videoProducerId, socketId } = source;
+    const android = source.androidSender ?? deps.availableScreensRef.current.get(socketId)?.androidSender;
     const receive = (mode?: ReceiverMode) => deps.consumeProducer(
-      videoProducerId, socketId, 'video', { type: 'screen' }, isCurrent, mode,
+      videoProducerId, socketId, 'video', { type: 'screen', ...(android && { client: 'android' }) }, isCurrent, mode,
     );
     const ok = await receive();
     if (!ok || !isCurrent()) return false;
@@ -210,7 +211,7 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
     const consumer = id && deps.consumers.current.get(id)?.consumer;
     const receiver = consumer && consumer.rtpReceiver;
     const direct = consumer && immediateScreens.get(consumer.track);
-    if (id && consumer && receiver && (receiver.transform || direct)) {
+    if (id && consumer && receiver && (receiver.transform || direct || android)) {
       const owns = () => isCurrent() && !consumer.closed &&
         deps.consumerByProducer.current.get(videoProducerId) === id &&
         deps.consumers.current.get(id)?.consumer === consumer;

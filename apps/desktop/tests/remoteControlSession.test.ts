@@ -2,10 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { RemoteControlLifecycle, type RemoteControlSession } from '../src/features/remote-control/remoteControlSession';
+import { remoteInputEndpoint } from '../src/features/remote-control/remoteInputWire';
+
+test('WebTransport uses the signed-in host, with no ticket in the URL and no cleartext public negotiation', () => {
+  const offer = { port: 40300, ticket: 'a'.repeat(64), fingerprint: 'b'.repeat(64) };
+  assert.equal(remoteInputEndpoint('https://cove.example:443/path', offer), 'https://cove.example:40300/cove-input-v1');
+  assert.equal(remoteInputEndpoint('http://[::1]:3001', offer), 'https://[::1]:40300/cove-input-v1');
+  assert.throws(() => remoteInputEndpoint('http://cove.example', offer));
+  assert.throws(() => remoteInputEndpoint('https://cove.example', { ...offer, fingerprint: 'unknown' }));
+  assert.throws(() => remoteInputEndpoint('https://cove.example', { ...offer, port: 65536 }));
+});
 
 const input = { type: 'key' as const, code: 'KeyA', down: true };
+const approved = { requestId: 'request-one', controllerSocketId: 'member-one', controllerUserId: 'user-one' };
 const session = (role: RemoteControlSession['role'], id = 'session-one'): RemoteControlSession =>
-  ({ roomId: 'room', role, sessionId: id });
+  ({ roomId: 'room', role, sessionId: id, ...(role === 'sharer' ? approved : {}) });
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -54,7 +65,7 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
     emergency: (reason?: string) => emergency?.(reason),
     disconnect() { socket.connected = false; events.emit('disconnect'); },
     async start(role: RemoteControlSession['role'], id?: string) {
-      assert.equal(lifecycle.expectStart(role), true);
+      assert.equal(lifecycle.expectStart(role, role === 'sharer' ? approved : undefined), true);
       events.emit('remote-control:started', session(role, id));
       await flush();
     },
@@ -233,11 +244,11 @@ test('an old activation or input failure cannot terminate a newer session', asyn
 
 test('cancellation, foreign rooms and foreign input cannot authorize native control', async () => {
   const h = harness();
-  h.lifecycle.expectStart('sharer');
+  h.lifecycle.expectStart('sharer', approved);
   h.lifecycle.cancelExpectedStart();
   h.events.emit('remote-control:started', session('sharer'));
   assert.equal(h.active.length, 0);
-  h.lifecycle.expectStart('sharer');
+  h.lifecycle.expectStart('sharer', approved);
   h.events.emit('remote-control:started', { ...session('sharer'), roomId: 'elsewhere' });
   assert.equal(h.active.length, 0);
   h.events.emit('remote-control:started', session('sharer', 'session-two'));
@@ -246,6 +257,30 @@ test('cancellation, foreign rooms and foreign input cannot authorize native cont
   h.events.emit('remote-control:stopped', { sessionId: 'session-one' });
   assert.equal(h.injected.length, 0);
   assert.equal(h.sessions.at(-1)?.sessionId, 'session-two');
+  h.lifecycle.dispose();
+});
+
+test('sharing requires the one approved request, connection and member, including after reconnect', async () => {
+  const h = harness();
+  assert.equal(h.lifecycle.expectStart('sharer'), false);
+  assert.equal(h.lifecycle.expectStart('sharer', approved), true);
+  const grant = session('sharer');
+  for (const changed of [{ requestId: 'old' }, { requestId: undefined }, { controllerSocketId: 'other' },
+      { controllerUserId: 'other' }, { controllerUserId: undefined }]) {
+    h.events.emit('remote-control:started', { ...grant, ...changed });
+    h.events.emit('remote-control:input', { sessionId: grant.sessionId, input });
+    assert.equal(h.active.length, 0);
+    assert.equal(h.injected.length, 0);
+  }
+  h.events.emit('remote-control:started', grant);
+  await flush();
+  assert.deepEqual(h.active, ['session-one']);
+  h.disconnect();
+  h.socket.connected = true;
+  h.events.emit('connect');
+  h.events.emit('remote-control:started', grant);
+  await flush();
+  assert.deepEqual(h.active, ['session-one', null]);
   h.lifecycle.dispose();
 });
 

@@ -88,7 +88,7 @@ describe('room audio settings', () => {
       request: jest.fn(),
       cancel: jest.fn(),
       stop: jest.fn(),
-      button: jest.fn(),
+      button: jest.fn(() => true),
       pointer: jest.fn(),
       click: jest.fn(),
       wheel: jest.fn(),
@@ -367,7 +367,7 @@ describe('room audio settings', () => {
       modal.findByType(Switch).props.onValueChange(true);
     });
     await act(async () => button('开始共享手机屏幕').props.onPress());
-    expect(media.startScreenShare).toHaveBeenCalledWith(true, 0.75);
+    expect(media.startScreenShare).toHaveBeenCalledWith(true, 0.75, false, false);
     expect(audioModal()).toBeUndefined();
     expect(media.stopScreenShare).not.toHaveBeenCalled();
 
@@ -378,6 +378,17 @@ describe('room audio settings', () => {
     await act(async () => button('停止共享').props.onPress());
     expect(media.stopScreenShare).toHaveBeenCalledTimes(1);
     expect(media.leaveVoice).not.toHaveBeenCalled();
+  });
+
+  test('can opt into software screen encoding without allowing remote control or changing the scale', async () => {
+    media.canPreferSoftwareAvc = true;
+    await rerender();
+    await act(async () => button('共享手机屏幕').props.onPress());
+    const toggle = audioModal().findByProps({ accessibilityLabel: '优先使用软件编码' });
+    expect(toggle.props.value).toBe(false);
+    await act(async () => toggle.props.onValueChange(true));
+    await act(async () => button('开始共享手机屏幕').props.onPress());
+    expect(media.startScreenShare).toHaveBeenCalledWith(expect.any(Boolean), 1, false, true);
   });
 
   test('shows start errors and allows cancelling a pending share', async () => {
@@ -542,6 +553,25 @@ describe('room audio settings', () => {
     });
     expect(mockRemote.button).toHaveBeenCalledWith('left', false, { x: 0.6, y: 0.6 });
     expect(mockRemote.pointer).toHaveBeenCalledTimes(1);
+    await act(async () => button('全屏观看共享').props.onPress());
+    const modal = audioModal();
+    const interaction = modal.findByType('ZoomableScreenVideo' as any).props.interaction;
+    expect(mockRemote.setInputEnabled).toHaveBeenLastCalledWith(true);
+    await act(async () => {
+      interaction.onStart({ x: .25, y: .4 });
+      interaction.onEnd();
+    });
+    expect(mockRemote.button).toHaveBeenLastCalledWith('left', false, { x: .25, y: .4 });
+    await act(async () => button('全屏远控操作').props.onPress());
+    await act(async () => button('结束远控').props.onPress());
+    expect(mockRemote.stop).toHaveBeenCalledTimes(1);
+  });
+
+  test('a press event is never passed to the remote request as the share target', async () => {
+    await watch();
+    await act(async () => button('远控操作').props.onPress());
+    await act(async () => button('申请远控').props.onPress({ nativeEvent: { target: 77 } }));
+    expect(mockRemote.request).toHaveBeenCalledWith();
   });
 
   test('room settings preserve existing payloads, prevent double saves, and can close while pending', async () => {

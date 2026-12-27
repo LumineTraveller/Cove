@@ -139,13 +139,14 @@ MEDIASOUP_IP=203.0.113.10 node apps/server/dist/index.js
 
 示例中的 `203.0.113.10` 需替换成客户端能够访问的实际公网 IP。可用 systemd 等进程管理器托管 Node 服务。
 
-直接启动时，HTTP／Socket.IO 默认使用 **3001**，WebRTC 媒体默认使用 **40000（UDP 与 TCP）**。公网部署需要 HTTPS／WSS，并正确转发媒体端口；只代理 HTTP 无法保证媒体可达。当前没有配置通用 TURN 中继。
+直接启动时，HTTP／Socket.IO 默认使用 **3001**，语音、屏幕共享和共享声音仅使用 **UDP 40000**。公网部署需配置 HTTPS／WSS，并在防火墙和端口映射中放通媒体 UDP 端口。UDP 不可达时，聊天仍可连接，音视频无法建立。当前没有配置通用 TURN 中继。
 
 | 环境变量 | 用途 |
 | --- | --- |
 | `COVE_HTTP_PORT` | HTTP／Socket.IO 监听端口，默认 `3001` |
 | `MEDIASOUP_IP` | 对客户端公布的可达媒体地址，本机开发可用 `127.0.0.1` |
-| `MEDIASOUP_PORT` | 媒体端口，默认 `40000`，映射时需保持公布地址与端口正确 |
+| `MEDIASOUP_PORT` | UDP 媒体端口，默认 `40000`，外部端口须与监听端口一致 |
+| `COVE_REMOTE_QUIC_PORT` | 远控输入的 WebTransport 端口，默认 UDP `40300`。可设为 `1024` 至 `65535` 中独立的可用端口，`0` 关闭 |
 | `COVE_DATA_DIR` | 数据目录，默认 `~/.cove` |
 | `COVE_DOWNLOAD_DIR` | 安装包和更新清单目录；Linux 默认 `/var/www/cove-download` |
 | `COVE_TRUST_PROXY` | 仅在可信反向代理正确设置转发头时设为 `true` |
@@ -155,6 +156,16 @@ MEDIASOUP_IP=203.0.113.10 node apps/server/dist/index.js
 服务端默认数据目录包含 `cove.db`、`sounds/`、`chat-images/` 等内容。升级前备份完整数据目录；运行中备份数据库应使用 SQLite 在线备份，或先停止服务再备份。服务器重启会丢失内存中的在线／语音会话，持久化记录仍保留。
 
 桌面服务端将配置保存到数据目录中的 `server-config.json`；其中已有的显式配置会在启动时生效。普通 Node 服务端使用环境变量。部署时需带上共享包和 workspace 运行依赖，不能只复制 `apps/server/dist`。
+
+### 远控输入加速
+
+支持 WebTransport 的桌面端会在共享者同意远控后自动连接。鼠标位置使用 QUIC 数据报，按键、鼠标按下和松开、滚轮使用可靠流。每一端独立协商，手机端和旧版客户端仍可通过 Socket.IO 参与。授权、撤销和急停沿用原有连接。
+
+公网服务器应使用 HTTPS／WSS，并让聊天服务器的域名能通过 UDP 直达远控端口，外部端口号与配置值保持一致。该端口使用媒体服务的监听地址，按需开启。只提供 HTTP 反向代理、端口被拦截或未安装组件时，远控输入继续走 Socket.IO。音视频仍使用原来的 WebRTC 媒体端口。
+
+从源码部署时，在目标平台安装 Rust 稳定版和本机编译工具链，然后于仓库根目录运行 `npm run build:remote-quic -w cove-server`。将生成的 `apps/server/dist/remote-webtransport/<平台>-<架构>/` 随服务端部署。组件自动生成并轮换短期证书，客户端通过已认证的信令获取证书指纹和一次性凭据。
+
+远控期间，展开桌面端的「媒体调试」查看「本端远控输入」。两端都显示 QUIC 时，两段输入链路均已启用加速。
 
 ### 首次访问与安全
 

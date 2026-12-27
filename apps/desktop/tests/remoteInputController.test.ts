@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { RemoteInputQueue } from '../electron/remote-input-queue';
 import { isRemoteKeyCode } from '../electron/remote-control-keys';
+import { HIGHER_INTEGRITY_NOTICE } from '../electron/remote-control-activation';
 import type { RemoteInputController } from '../electron/remote-control';
 
 // Run the production controller with fake process pipes: no Windows input is
@@ -48,6 +49,7 @@ function harness(t: TestContext) {
       if (name === 'path') return path;
       if (name === './remote-input-queue') return { RemoteInputQueue };
       if (name === './remote-control-keys') return { isRemoteKeyCode };
+      if (name === './remote-control-activation') return { HIGHER_INTEGRITY_NOTICE };
       throw new Error(`Unexpected dependency: ${name}`);
     },
     process: { platform: 'win32', pid: 123 }, Buffer,

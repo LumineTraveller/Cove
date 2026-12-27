@@ -52,16 +52,18 @@ export function useScreenPlayback(
   }, [consumers]);
 
   useEffect(() => {
+    const roomPolicies = policies.current;
+    const roomPlayout = active.current;
     const receive = (policy: ScreenPlaybackPolicy) => {
       if (!policy || screens.current.get(policy.peerId)?.videoProducerId !== policy.producerId) return;
-      policies.current.set(policy.peerId, policy);
+      roomPolicies.set(policy.peerId, policy);
       void update(policy.peerId);
     };
     socket.on('screen:playback-policy', receive);
     return () => {
       socket.off('screen:playback-policy', receive);
-      policies.current.clear();
-      active.current.clear();
+      roomPolicies.clear();
+      roomPlayout.clear();
       controlling.current = false;
     };
   }, [roomId, screens, socket, update]);

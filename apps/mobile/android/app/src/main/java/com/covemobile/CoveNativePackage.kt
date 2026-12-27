@@ -12,6 +12,7 @@ class CoveNativePackage : ReactPackage {
       CoveNativeModule(reactContext),
       MobileUpdateModule(reactContext),
       ScreenViewerModule(reactContext),
+      CoveRemoteReceiverModule(reactContext),
       KeyboardViewportModule(reactContext),
       CoveScreenModule(reactContext),
       AccountPasswordsModule(reactContext),
@@ -21,5 +22,5 @@ class CoveNativePackage : ReactPackage {
     )
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
-    emptyList()
+    listOf(CoveControllerManager())
 }

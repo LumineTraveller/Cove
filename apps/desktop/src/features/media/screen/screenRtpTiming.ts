@@ -88,6 +88,30 @@ export class ScreenRtpTiming {
   }
 }
 
+/** Compressed AV1 references can arrive in a single task after a network
+ * pause. Keep an already fast, hardware-paced decoder through that one
+ * burst. The three-frame presentation limit and normal decode cap stay put. */
+export class ScreenVideoDecodeBudget {
+  private previous?: number;
+  private steady = 0;
+  private until = -Infinity;
+  private extra = 0;
+
+  accepts(now: number, queued: number, ticks: number) {
+    const gap = now - (this.previous ?? now);
+    this.previous = now;
+    // Require eight live high-rate frames with a draining decoder. A
+    // static source resuming at a new key frame has no burst to repay.
+    const fast = ticks >= 360 && ticks <= 1_080;
+    if (gap >= 140 && gap <= 320 && this.steady >= 8 && fast && queued <= 3) {
+      this.extra = Math.min(10, Math.max(0, Math.ceil(gap * .12) + 1 - 20));
+      this.until = now + 32;
+    }
+    this.steady = fast && gap >= 2 && gap <= 25 && queued <= 3 ? Math.min(8, this.steady + 1) : 0;
+    return queued <= 20 || (now < this.until && queued <= 20 + this.extra);
+  }
+}
+
 /**
  * Encoded transforms can see complete frames out of order. Wait only if
  * their RTP spacing indicates a hole. The normal path does no buffering,

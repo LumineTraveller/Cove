@@ -54,8 +54,8 @@ export interface RegisterAccountsSocketHandlersDependencies {
 }
 
 export function registerAccountsSocketHandlers(deps: RegisterAccountsSocketHandlersDependencies) {
-  // Connection recovery must renegotiate controller-only capability. Receiver
-  // membership remains the existing desktop-only set.
+  // Only desktops register a persistent receiver capability. Android opts
+  // in separately for one live screen producer on this connection.
   deps.socket.data.remoteControlControllerSupported = false;
   deps.socket.on('disconnect', () => {
     deps.socket.data.remoteControlControllerSupported = false;

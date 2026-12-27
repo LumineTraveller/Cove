@@ -47,6 +47,7 @@ apps/desktop/output/
 native/build/
 native/release/
 native/build-tools/
+apps/server/native/remote-webtransport/target/
 native/baselines/
 native/mediasoup-worker/subprojects/*/
 apps/desktop/tests/local-media/

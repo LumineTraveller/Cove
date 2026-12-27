@@ -26,11 +26,14 @@ import {
 } from '../screenZoom';
 import type { AnnotationPoint } from '@cove/contracts';
 import { normalizedScreenPoint } from '../../annotation/annotationGeometry';
+import { AndroidControllerSurface, type ControllerBinding } from '../../../remote-control/AndroidControllerSurface';
 
 export interface ScreenTouchInteraction {
+  controller?: ControllerBinding;
   onStart(point: AnnotationPoint): void;
   onMove(point: AnnotationPoint | null): void;
   onEnd(): void;
+  onCancel?(): void;
 }
 
 const TAP_MAX_DURATION = 300;
@@ -92,6 +95,8 @@ export function ZoomableScreenVideo({
   const [percent, setPercent] = useState(100);
   const [surfaceSize, setSurfaceSize] = useState<Size>({ width: 1, height: 1 });
   const [videoSize, setVideoSize] = useState<Size>();
+  const controller = showVideo ? interaction?.controller : undefined;
+  const nativeTouch = controller?.nativeTouch === true;
   const interactionRef = useRef(interaction);
   interactionRef.current = interaction;
   const previousInteraction = useRef(interaction);
@@ -110,8 +115,12 @@ export function ZoomableScreenVideo({
           PixelRatio.get(),
         )
       : null;
-  const endInteraction = useCallback(() => {
-    if (touchingInk.current) interactionRef.current?.onEnd();
+  const endInteraction = useCallback((cancelled = false) => {
+    const active = interactionRef.current;
+    if (touchingInk.current && active) {
+      if (cancelled && active.onCancel) active.onCancel();
+      else active.onEnd();
+    }
     touchingInk.current = false;
   }, []);
   const apply = (next: ZoomTransform) => {
@@ -233,7 +242,7 @@ export function ZoomableScreenVideo({
         if (!points.length) return;
         if (!originReady.current) return;
         if (points.length > 1) {
-          endInteraction();
+          endInteraction(true);
           pinching.current = true;
         } else if (interactionRef.current && !pinching.current) {
           if (touchingInk.current)
@@ -280,7 +289,7 @@ export function ZoomableScreenVideo({
       onPanResponderTerminate: () => {
         tap.current = null;
         ++gestureGeneration.current;
-        endInteraction();
+        endInteraction(true);
         pinching.current = false;
         gesture.current = null;
       },
@@ -293,7 +302,7 @@ export function ZoomableScreenVideo({
     tap.current = null;
     ++gestureGeneration.current;
     ++measurementGeneration.current;
-    endInteraction();
+    endInteraction(true);
     video.current = undefined;
     setVideoSize(undefined);
     reset();
@@ -304,18 +313,25 @@ export function ZoomableScreenVideo({
     // control must begin with a new press, never reuse the drawing finger.
     if (previousInteraction.current !== interaction) {
       tap.current = null;
-      previousInteraction.current?.onEnd();
+      const previous = previousInteraction.current;
+      if (previous?.onCancel) previous.onCancel();
+      else previous?.onEnd();
       touchingInk.current = false;
       gesture.current = null;
       ++gestureGeneration.current;
     }
     previousInteraction.current = interaction;
   }, [interaction]);
+  useEffect(() => {
+    // Windows owns pinch and pan while touch is negotiated. The native surface
+    // must use the same unzoomed bounds as the actual video.
+    if (nativeTouch) reset();
+  }, [nativeTouch]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(
     () => () => {
       ++gestureGeneration.current;
       ++measurementGeneration.current;
-      endInteraction();
+      endInteraction(true);
     },
     [endInteraction],
   );
@@ -326,10 +342,15 @@ export function ZoomableScreenVideo({
         ref={surfaceRef}
         collapsable={false}
         style={StyleSheet.absoluteFill}
-        {...responder.panHandlers}
+        {...(nativeTouch ? {} : responder.panHandlers)}
         onTouchStart={event => {
+          if (nativeTouch) return;
           // A second finger cancels a tap even if it is lifted without moving.
-          if (event.nativeEvent.touches.length > 1) tap.current = null;
+          if (event.nativeEvent.touches.length > 1) {
+            tap.current = null;
+            pinching.current = true;
+            endInteraction(true);
+          }
         }}
         onLayout={event => {
           const { width, height } = event.nativeEvent.layout;
@@ -341,10 +362,12 @@ export function ZoomableScreenVideo({
           syncOrigin();
           // Layout can fire for status-bar/rotation/parent reflow. Only re-clamp
           // when the surface actually resized — never wipe the user's zoom.
-          if (sizeChanged)
+          if (sizeChanged) {
+            endInteraction(true);
             apply(
               clampZoom(transform.current, viewport.current, video.current),
             );
+          }
         }}
       >
         <Animated.View
@@ -369,6 +392,8 @@ export function ZoomableScreenVideo({
               onDimensionsChange={event => {
                 const { width, height } = event.nativeEvent;
                 if (width > 0 && height > 0) {
+                  if (video.current && (video.current.width !== width || video.current.height !== height))
+                    endInteraction(true);
                   video.current = { width, height };
                   setVideoSize({ width, height });
                   apply(
@@ -380,20 +405,23 @@ export function ZoomableScreenVideo({
           )}
           {overlay?.(surfaceSize, videoSize)}
         </Animated.View>
+        {controller && videoSize && (
+          <AndroidControllerSurface
+            key={controller.sessionId}
+            target={controller}
+            aspect={videoSize.width / videoSize.height}
+          />
+        )}
       </View>
-      {showZoomControl && (percent > 100 || interaction) && (
+      {showZoomControl && percent > 100 && (
         <View pointerEvents="box-none" style={styles.zoomControls}>
-          {percent > 100 ? (
-            <TouchableOpacity
-              onPress={reset}
-              style={styles.reset}
-              accessibilityLabel="还原共享画面缩放"
-            >
-              <Text style={styles.hint}>{percent}% · 还原</Text>
-            </TouchableOpacity>
-          ) : (
-            <Text pointerEvents="none" style={styles.hint}>单指操作</Text>
-          )}
+          <TouchableOpacity
+            onPress={reset}
+            style={styles.reset}
+            accessibilityLabel="还原共享画面缩放"
+          >
+            <Text style={styles.hint}>{percent}% · 还原</Text>
+          </TouchableOpacity>
         </View>
       )}
     </View>

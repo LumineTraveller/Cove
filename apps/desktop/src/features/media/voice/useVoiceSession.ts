@@ -5,7 +5,10 @@ import { Device } from 'mediasoup-client';
 import { DisconnectGrace } from '../../connection/disconnectGrace';
 import { createVoiceConnectionRecovery } from './voiceConnectionRecovery';
 
-import { syncMicrophoneMute } from '../microphone/microphoneProcessing';
+import { syncMicrophoneMute, type ProcessedMicrophone } from '../microphone/microphoneProcessing';
+import { microphoneCodecOptions } from './voiceLatency';
+import { primeWindowsPlayback } from '../audio/audioDevices';
+import type { createVoiceSender } from './voiceSender';
 import { type MicrophoneNoiseMode } from '../microphone/microphoneCandidate';
 
 import { VoiceMember } from '../../../types';
@@ -54,8 +57,8 @@ export interface useVoiceSessionDependencies {
     import('react').SetStateAction<string | null>
   >;
   readonly rawAudioRef: import('react').MutableRefObject<MediaStream | null>;
-  readonly micProcessingContext: import('react').MutableRefObject<AudioContext | null>;
-  readonly micProcessingGain: import('react').MutableRefObject<GainNode | null>;
+  readonly micProcessingContext: import('react').MutableRefObject<ProcessedMicrophone['context']>;
+  readonly micProcessingGain: import('react').MutableRefObject<ProcessedMicrophone['gain']>;
   readonly localAudioRef: import('react').MutableRefObject<MediaStream | null>;
   readonly refreshAudioDevices: (requestPermission?: boolean) => Promise<void>;
   readonly setupDevice: () => Promise<boolean>;
@@ -180,6 +183,7 @@ export interface useVoiceSessionDependencies {
   readonly replaceMicrophone: (deviceId: string, mode?: MicrophoneNoiseMode) => Promise<void>;
   readonly selectAudioOutput: (deviceId: string) => Promise<void>;
   readonly selectedAudioOutputRef: import('react').MutableRefObject<string>;
+  readonly audioCtxRef: import('react').MutableRefObject<AudioContext | null>;
 }
 
 export function useVoiceSession(deps: useVoiceSessionDependencies) {
@@ -199,6 +203,8 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
     console.log('%c[joinVoice] 开始加入语音…', 'color:#3b82f6;font-weight:bold');
     let rawStream: MediaStream | null = null;
     let stream: MediaStream | null = null;
+    let voiceSender: ReturnType<typeof createVoiceSender>;
+    const stopPriming = primeWindowsPlayback(deps.selectedAudioOutputRef.current, deps.audioCtxRef.current);
     try {
       console.log('[joinVoice] 请求麦克风权限 getUserMedia…');
       // 超时保护：Electron 权限挂起时 getUserMedia 会永不返回，加 10s 超时把问题暴露出来
@@ -249,6 +255,11 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
       if (!microphoneTrack || microphoneTrack.readyState !== 'live') {
         throw new Error('麦克风音轨未就绪，请检查输入设备');
       }
+      if (typeof RTCRtpScriptTransform === 'function' && typeof AudioEncoder === 'function') {
+        voiceSender = await import('./voiceSender').then(module => module.createVoiceSender())
+          .catch(() => undefined);
+        ensureCurrent();
+      }
       // Honor mute before the first packet, including the raw-track fallback.
       microphoneTrack.enabled =
         !deps.selfMutedRef.current &&
@@ -273,7 +284,8 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
       const producer = await deps.sendTransport.current!.produce({
         track: microphoneTrack,
         streamId: `mic-${deps.socket.id}`,
-        codecOptions: { opusStereo: false, opusDtx: true, opusFec: true },
+        codecOptions: microphoneCodecOptions,
+        ...(voiceSender && { onRtpSender: voiceSender.bind }),
         appData: { type: 'mic' },
       });
       if (generation !== deps.mediaGeneration.current) {
@@ -287,6 +299,8 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
         deps.forceMutedRef.current,
         deps.microphoneVolumeRef.current,
       );
+
+      voiceSender?.attach(producer);
 
       // 输出一组可直接从启动终端读取的上行统计，后续无需再猜测音轨
       // 是否真正进入 WebRTC sender。
@@ -379,6 +393,8 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
       }
       console.log('%c[joinVoice] [OK] 加入语音完成', 'color:#22c55e;font-weight:bold');
     } catch (e) {
+      stopPriming?.();
+      voiceSender?.dispose();
       stream?.getTracks().forEach((track) => track.stop());
       if (rawStream !== stream) rawStream?.getTracks().forEach((track) => track.stop());
       if (generation !== deps.mediaGeneration.current) return;

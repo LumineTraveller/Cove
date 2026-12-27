@@ -17,3 +17,8 @@ add_executable(rnnoise_pcm_test
 target_include_directories(rnnoise_pcm_test PRIVATE "${CAPTURE_DIR}" "${RNNOISE_DIR}/include" "${RNNOISE_DIR}/src")
 target_compile_features(rnnoise_pcm_test PRIVATE cxx_std_17)
 add_test(NAME rnnoise_pcm_streaming COMMAND rnnoise_pcm_test)
+
+add_executable(screen_motion_test screen_motion_test.cpp)
+target_compile_features(screen_motion_test PRIVATE cxx_std_17)
+target_include_directories(screen_motion_test PRIVATE "${CAPTURE_DIR}")
+add_test(NAME screen_motion_prediction COMMAND screen_motion_test)

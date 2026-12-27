@@ -28,7 +28,7 @@ public class CoveScreenEncoderFactoryTest {
         Settings settings;
         int released;
         boolean hardware = true;
-        final EncoderInfo info = new EncoderInfo(2, true);
+        EncoderInfo info = new EncoderInfo(2, true);
         @Override public VideoCodecStatus initEncode(Settings settings, Callback callback) {
             this.settings = settings;
             if (initException != null) throw initException;
@@ -101,6 +101,91 @@ public class CoveScreenEncoderFactoryTest {
         assertSame(VideoEncoder.ScalingSettings.OFF, observed.getScalingSettings());
         assertEquals(VideoCodecStatus.OK, observed.release());
         assertEquals(1, encoder.released);
+    }
+
+    @Test public void targetRateRespectsTheTransportEstimateAndRotation() {
+        assertEquals(1_500_000, CoveScreenAvcEncoder.targetBitrate(1264, 2780, 1_500_000));
+        assertEquals(4_392_400, CoveScreenAvcEncoder.targetBitrate(1264, 2780, 11_500_000));
+        assertEquals(4_392_400, CoveScreenAvcEncoder.targetBitrate(2780, 1264, 11_500_000));
+        assertEquals(2_500_000, CoveScreenAvcEncoder.targetBitrate(640, 360, 4_000_000));
+    }
+
+    @Test public void frameBudgetDrainsExcessWithoutAccumulatingOldFramesAcrossPauses() {
+        CoveScreenAvcEncoder.FrameBudget budget = new CoveScreenAvcEncoder.FrameBudget();
+        int rate = 4_000_000;
+        int first = budget.begin(0, rate, rate);
+        assertTrue(first <= rate && first > rate * .9);
+        budget.sent(150_000, rate);
+        int reduced = budget.begin(33_000_000L, rate, rate);
+        assertTrue(reduced < first && reduced >= rate * .59);
+        // Recovery is intentionally smoothed over multiple frames.
+        for (int i = 2; i <= 10; i++) budget.begin(i * 33_000_000L, rate, rate);
+        int recovered = budget.begin(363_000_000L, rate, rate);
+        assertTrue(recovered > reduced && recovered <= first);
+        assertEquals(first, budget.begin(1_000_000_000L, rate, rate));
+        assertEquals(2_000_000, budget.begin(1_033_000_000L, rate, 2_000_000));
+        budget.sent(500_000, rate);
+        assertEquals(first, budget.begin(0, rate, rate));
+    }
+
+    @Test public void softwareAvcOnlyAdvertisesThePacketizationProfileItImplements() {
+        VideoCodecInfo baseline = CoveScreenAvcEncoder.format();
+        assertTrue(CoveScreenAvcEncoder.compatible(baseline));
+        assertFalse(CoveScreenAvcEncoder.compatible(H264));
+        assertFalse(CoveScreenAvcEncoder.compatible(VP8));
+        Map<String, String> params = new HashMap<>(baseline.params);
+        params.put("profile-level-id", "640c1f");
+        assertFalse(CoveScreenAvcEncoder.compatible(new VideoCodecInfo("H264", params)));
+        params.put("profile-level-id", "42e033");
+        params.put("packetization-mode", "0");
+        assertFalse(CoveScreenAvcEncoder.compatible(new VideoCodecInfo("H264", params)));
+    }
+
+    @Test public void softwareAvcPreservesEvenPortraitAndLandscapeSizesAndRejectsOversizeInputs() {
+        assertTrue(CoveScreenAvcEncoder.acceptsSize(1264, 2780));
+        assertTrue(CoveScreenAvcEncoder.acceptsSize(2780, 1264));
+        assertTrue(CoveScreenAvcEncoder.acceptsSize(3840, 2160));
+        assertFalse(CoveScreenAvcEncoder.acceptsSize(0, 0));
+        assertFalse(CoveScreenAvcEncoder.acceptsSize(4096, 4096));
+        assertFalse(CoveScreenAvcEncoder.acceptsSize(1265, 2780));
+        assertFalse(CoveScreenAvcEncoder.acceptsSize(1080, Integer.MAX_VALUE));
+        assertFalse(new CoveScreenAvcEncoder().isHardwareEncoder());
+    }
+
+    @Test public void screenDoesNotRoundPortraitOrLandscapeDownToMacroblocks() {
+        Encoder encoder = new Encoder();
+        encoder.info = new VideoEncoder.EncoderInfo(16, false);
+        Events events = new Events();
+        VideoEncoder observed = new CoveScreenEncoderFactory(new Factory(encoder, H264), events).createEncoder(H264);
+        assertEquals(2, observed.getEncoderInfo().requestedResolutionAlignment);
+        for (int width : new int[]{1264, 2780}) {
+            int height = width == 1264 ? 2780 : 1264;
+            VideoEncoder.Settings settings = new VideoEncoder.Settings(8, width, height, 5000, 30, 1, false);
+            assertEquals(VideoCodecStatus.OK, observed.initEncode(settings, null));
+            assertEquals(width, encoder.settings.width);
+            assertEquals(height, encoder.settings.height);
+        }
+        assertEquals(16, encoder.getEncoderInfo().requestedResolutionAlignment);
+    }
+
+    @Test public void refreshesAfterPausesWithoutOverridingKeyRequestsOrFloodingSparseFrames() {
+        CoveScreenEncoderFactory.KeyFrameCadence cadence = new CoveScreenEncoderFactory.KeyFrameCadence();
+        EncodedImage.FrameType key = EncodedImage.FrameType.VideoFrameKey;
+        VideoEncoder.EncodeInfo delta = new VideoEncoder.EncodeInfo(
+            new EncodedImage.FrameType[]{EncodedImage.FrameType.VideoFrameDelta});
+        VideoEncoder.EncodeInfo forced = new VideoEncoder.EncodeInfo(new EncodedImage.FrameType[]{key});
+        assertEquals(key, cadence.next(0, delta).frameTypes[0]);
+        assertSame(delta, cadence.next(33_000_000L, delta));
+        assertSame(delta, cadence.next(900_000_000L, delta));
+        assertEquals(key, cadence.next(1_700_000_000L, delta).frameTypes[0]);
+        assertSame(forced, cadence.next(1_733_000_000L, forced));
+        for (long ms = 1_766; ms < 4_733; ms += 33) {
+            assertSame(delta, cadence.next(ms * 1_000_000L, delta));
+        }
+        assertSame("continuous motion does not provoke periodic IDRs", delta,
+            cadence.next(4_735_000_000L, delta));
+        assertEquals(key, cadence.next(5_500_000_000L, delta).frameTypes[0]);
+        assertEquals(key, cadence.next(12, delta).frameTypes[0]);
     }
 
     @Test public void nativeSoftwareEncoderIsReturnedIntactAndIsNeverProbedThroughJavaRelease() {

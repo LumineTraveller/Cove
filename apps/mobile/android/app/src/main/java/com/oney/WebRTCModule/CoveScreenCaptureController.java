@@ -15,11 +15,16 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.webrtc.ScreenCapturerAndroid;
 import org.webrtc.VideoCapturer;
 
-/** Resize the active recording after Android commits the display's new geometry. */
-public final class CoveScreenCaptureController extends ScreenCaptureController {
+/**
+ * Only resize after Android commits a new recording size. RN's sensor-based
+ * controller also replaces the virtual display surface on changes in tilt,
+ * including while the display is locked to portrait.
+ */
+public final class CoveScreenCaptureController extends AbstractVideoCaptureController {
     private static final String TAG = "CoveScreenCapture";
     private static final long DISPLAY_CHECK_MS = 500;
     private final Activity activity;
+    private final Intent permission;
     private final float scale;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicReference<Size> requestedSize = new AtomicReference<>();
@@ -44,9 +49,24 @@ public final class CoveScreenCaptureController extends ScreenCaptureController {
 
     public CoveScreenCaptureController(Context context, int width, int height,
             Intent permission, float scale) {
-        super(context, width, height, permission, scale);
+        super((int) (width * scale), (int) (height * scale), CoveScreenVideoSource.TARGET_FPS);
         activity = (Activity) context;
+        this.permission = permission;
         this.scale = scale;
+    }
+
+    @Override public String getDeviceId() { return "screen-capture"; }
+
+    @Override protected VideoCapturer createVideoCapturer() {
+        return new ScreenCapturerAndroid(permission, new MediaProjection.Callback() {
+            @Override public void onStop() {
+                ThreadUtils.runOnExecutor(() -> {
+                    if (getVideoCapturer() == null) return;
+                    stopCapture();
+                    if (capturerEventsListener != null) capturerEventsListener.onCapturerEnded();
+                });
+            }
+        });
     }
 
     @Override public void startCapture() {
@@ -61,6 +81,7 @@ public final class CoveScreenCaptureController extends ScreenCaptureController {
 
     @Override public void dispose() {
         stopObserving();
+        MediaProjectionService.abort(activity);
         super.dispose();
     }
 

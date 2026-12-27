@@ -89,6 +89,7 @@ import { clearAccountPasswords, passwordMemoryStatus, readAccountPassword, remov
   saveAuthenticatedAccountPassword, PASSWORD_MEMORY_UNAVAILABLE, PASSWORD_MEMORY_FAILED } from '../features/accounts/accountPasswordMemory';
 import '../features/accounts/accountPasswordMemory.css';
 import { createStartupLoginCheck } from '../features/accounts/startupLogin';
+import { AdministratorBadge } from '../features/remote-control/WindowsAccess';
 
 const checkStartupLogin = createStartupLoginCheck({
   restore: restoreServerAccess,
@@ -154,6 +155,7 @@ function WindowTitleBar({ showBrand = true }: { showBrand?: boolean }) {
         </span>
       )}
       <div className="cove-window-controls">
+        <AdministratorBadge />
         <button
           type="button"
           onClick={() => void windowApi?.minimize()}

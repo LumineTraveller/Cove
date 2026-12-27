@@ -2,11 +2,8 @@ import {
   isRemoteKeyCode, LOCAL_SCREEN_EXIT_KEY, REMOTE_SYSTEM_SHORTCUTS, type RemoteKeyboardEvent, type RemoteShortcutEvent,
 } from '../../../electron/remote-control-keys';
 
-export type RemoteControlInput =
-  | { type: 'pointer'; x: number; y: number }
-  | { type: 'button'; button: 'left' | 'right' | 'middle'; down: boolean; x: number; y: number }
-  | { type: 'wheel'; deltaX: number; deltaY: number; x: number; y: number }
-  | { type: 'key'; code: string; down: boolean };
+import type { RemoteControlInput } from '@cove/client-core';
+export type { RemoteControlInput } from '@cove/client-core';
 
 // 16ms capped native cursor updates near 60Hz even on 120/144Hz controllers.
 // Bound mouse traffic to 125Hz, leaving headroom under the server's 240/s

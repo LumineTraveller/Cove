@@ -21,7 +21,9 @@ function fixture(t: any, recovering: 'controller' | 'sharer' = 'controller', ope
   const controller = { id: controllerId, connected: true,
     on: (event: string, fn: any) => controllerHandlers.set(event, fn) };
   const events: Array<{ to: string; event: string; payload: any }> = [];
-  const sharerConnection = Object.assign(new EventEmitter(), { transport: { writable: true } });
+  const sharerConnection = Object.assign(new EventEmitter(), {
+    transport: Object.assign(new EventEmitter(), { writable: true }),
+  });
   const io = {
     sockets: { sockets: new Map([[sharerId, { conn: sharerConnection }]]) },
     to: (to: string) => ({ emit: (event: string, payload: any) => { events.push({ to, event, payload }); } }),
@@ -112,6 +114,27 @@ test('a publisher can change smoothing and an active remote grant overrides it f
 
   assert.equal(send('remote-control:stop', { sessionId: started.payload.sessionId }).ok, true);
   assert.deepEqual(policies().at(-1)?.payload, state(false));
+});
+
+test('the final mouse position flushes on transport ready even without another socket write', async t => {
+  const f = fixture(t);
+  const session = f.grant();
+  const connection = f.sharerConnection;
+  const original = connection.transport;
+  original.writable = false;
+  f.input(session.sessionId, { type: 'pointer', x: .2, y: .3 });
+  connection.emit('drain');
+  await Promise.resolve();
+  assert.equal(f.inputEvents().length, 0);
+  connection.transport = Object.assign(new EventEmitter(), { writable: false });
+  connection.emit('upgrade');
+  await Promise.resolve();
+  assert.equal(original.listenerCount('ready'), 0);
+  connection.transport.writable = true;
+  connection.transport.emit('ready');
+  await Promise.resolve();
+  assert.deepEqual(f.inputEvents().map(event => event.payload.input), [{ type: 'pointer', x: .2, y: .3 }]);
+  assert.equal(connection.transport.listenerCount('ready'), 0);
 });
 
 test('the relay coalesces blocked positions, preserves edges and discards a revoked tail', async t => {

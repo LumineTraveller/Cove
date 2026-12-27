@@ -6,7 +6,6 @@ import {
   Image,
   Keyboard,
   KeyboardAvoidingView,
-  Modal,
   NativeEventEmitter,
   NativeModules,
   Platform,
@@ -18,6 +17,7 @@ import {
   useWindowDimensions,
   type KeyboardMetrics,
 } from 'react-native';
+import { SharingModal as Modal } from '../../../components/SharingModal';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MessageCircle, Send, X } from 'lucide-react-native';
 import type { Socket } from 'socket.io-client';

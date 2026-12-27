@@ -3,4 +3,6 @@
     <string name="media_projection_notification_title">Cove 正在共享屏幕</string>
     <string name="media_projection_notification_text">返回 Cove 可停止共享。请注意保护屏幕上的个人信息。</string>
     <string name="ongoing_notification_channel_name">屏幕共享</string>
+    <string name="remote_assistance">Cove 远程协助</string>
+    <string name="remote_assistance_description">远控电脑时，Cove 会把当前远控画面中的外接键鼠操作发送给电脑。按 F11 可暂停转发。共享整个手机屏幕并同意成员的申请后，对方可以点击、滑动和输入。点「结束远控」或停止共享即可撤销授权。</string>
 </resources>

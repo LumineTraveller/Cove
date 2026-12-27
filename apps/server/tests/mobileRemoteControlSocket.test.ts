@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import { peers } from '../src/features/media/ms';
+import { mobileReceiver } from '../src/features/remote-control/mobileReceiver';
 import { registerRemoteControlSocketHandlers } from '../src/features/remote-control/socketHandlers';
 import { RemoteControlRegistry } from '../src/features/remote-control/remoteControl';
 import { registerAccountsSocketHandlers } from '../src/features/accounts/socketHandlers';
 
 function fixture() {
+  const userPlatforms = new Map<string, string>();
+  const broadcasts: string[] = [];
   const messages: { to: string; event: string; payload: any }[] = [];
   const socket = (id: string) => ({
     id,
@@ -41,6 +46,8 @@ function fixture() {
   const cancelled: any[] = [];
   const stopped: any[] = [];
   const deps: any = {
+    userPlatforms,
+    broadcastRoomMembers: (roomId: string) => broadcasts.push(roomId),
     roomMembers: new Map([['room', members]]),
     remoteControlCapabilities: receiverCapabilities,
     isSharingScreen: () => sharing.value,
@@ -83,7 +90,7 @@ function fixture() {
       userNames,
       userAvatars,
       userClientIds: new Map(),
-      userPlatforms: new Map(),
+      userPlatforms,
       remoteControlCapabilities: receiverCapabilities,
       socketAvatarPayload: (_: any, payload: any) => payload,
       cleanupDisconnectedPeer: () => {},
@@ -108,6 +115,8 @@ function fixture() {
     desktop,
     stranger,
     registry,
+    userPlatforms,
+    broadcasts,
     receiverCapabilities,
     members,
     allowed,
@@ -121,6 +130,78 @@ function fixture() {
     register,
   };
 }
+
+test('touch requires negotiated phone to Windows control and a valid contact sequence', () => {
+  const first = { id: 31, x: .1, y: .2 };
+  const second = { id: 0, x: .8, y: .8 };
+  for (const nativeTouch of [undefined, true, 1]) {
+    const f = fixture();
+    f.register(f.mobile, 'mobile', false, true);
+    f.register(f.desktop, 'desktop', true, false);
+    assert.equal(f.request().ok, true);
+    assert.equal(f.call(f.desktop, 'remote-control:respond', {
+      requestId: 'request', accepted: true, nativeTouch,
+    }).ok, true);
+    const started = f.messages.filter(m => m.event === 'remote-control:started');
+    assert.deepEqual(started.map(m => m.payload.nativeTouch), nativeTouch === 1 ? [1, 1] : [undefined, undefined]);
+    const send = (phase: string, contacts: any[], who = f.mobile) =>
+      f.call(who, 'remote-control:input', { sessionId: 'session', input: { type: 'touch', phase, contacts } });
+    send('move', [first]);
+    send('start', [first], f.stranger);
+    send('start', [first, first]);
+    send('start', [{ ...first, x: NaN }]);
+    send('start', [{ ...first, id: 32 }]);
+    send('start', [{ ...first, ignored: true }]);
+    send('start', [first, second]);
+    send('move', [first]);
+    send('move', [second, first]);
+    send('end', [first]);
+    send('cancel', [first]);
+    send('cancel', []);
+    send('move', [first]);
+    const received = f.messages.filter(m => m.event === 'remote-control:input');
+    assert.deepEqual(received.map(m => m.payload.input.phase),
+      nativeTouch === 1 ? ['start', 'start', 'move', 'end', 'cancel'] : []);
+    if (nativeTouch === 1) {
+      assert.deepEqual(received[0].payload.input.contacts, [first]);
+      const grant = f.registry.getSession('session')!;
+      const accept = (phase: 'start' | 'move' | 'end', contacts: typeof first[]) =>
+        f.registry.authorizeInput('session', 'mobile', Date.now() + 2000, { type: 'touch', phase, contacts });
+      assert.equal(accept('start', [first]), grant);
+      for (let i = 0; i < 239; i++) assert.equal(accept('move', [first]), grant);
+      assert.equal(accept('move', [first]), null);
+      assert.equal(accept('end', []), grant);
+      assert.equal(accept('end', []), null);
+    }
+  }
+});
+
+test('a congested desktop receives the final drag position before finger-up, no stale motion on cancel', () => {
+  const f = fixture();
+  f.register(f.mobile, 'mobile', false, true);
+  f.register(f.desktop, 'desktop', true, false);
+  const conn = Object.assign(new EventEmitter(), {
+    transport: Object.assign(new EventEmitter(), { writable: false }),
+  });
+  Object.assign(f.desktop, { conn });
+  f.request();
+  f.call(f.desktop, 'remote-control:respond', { requestId: 'request', accepted: true, nativeTouch: 1 });
+  const send = (phase: string, x?: number) => f.call(f.mobile, 'remote-control:input', {
+    sessionId: 'session', input: { type: 'touch', phase, contacts: x === undefined ? [] : [{ id: 0, x, y: .5 }] },
+  });
+  send('start', .1);
+  send('move', .2);
+  send('move', .3);
+  send('end');
+  send('start', .5);
+  send('move', .6);
+  send('cancel');
+  assert.deepEqual(f.messages.filter(m => m.event === 'remote-control:input')
+    .map(({ payload: { input } }) => [input.phase, input.contacts[0]?.x]), [
+    ['start', .1], ['move', .3], ['end', undefined], ['start', .5], ['cancel', undefined],
+  ]);
+  assert.equal(conn.listenerCount('drain'), 0);
+});
 
 test('mobile controller registration is separate from desktop receiver registration', () => {
   const f = fixture();
@@ -294,4 +375,119 @@ test('idempotent capability changes revoke a legacy receiver without affecting i
   });
   assert.equal(f.receiverCapabilities.has('desktop'), true);
   assert.equal(f.desktop.data.remoteControlControllerSupported, false);
+});
+
+function phoneFixture(t: import('node:test').TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  f.userPlatforms.set('mobile', 'mobile');
+  const producer = {
+    id: 'p1', kind: 'video', closed: false, appData: { type: 'screen' }, observer: new EventEmitter(),
+  };
+  const peer = { roomId: 'room', producers: new Map([['p1', producer]]) };
+  peers.set('mobile', peer as any);
+  t.after(() => { peers.delete('mobile'); });
+  const toggle = (enabled: boolean, producerId = 'p1', roomId = 'room') =>
+    f.call(f.mobile, 'remote-control:mobile-receiver', { roomId, producerId, enabled });
+  const ask = () => f.request(f.desktop, 'mobile');
+  const agree = () => f.call(f.mobile, 'remote-control:respond', { requestId: 'request', accepted: true });
+  const lease = () => f.call(f.mobile, 'remote-control:mobile-lease', { sessionId: 'session' });
+  return { ...f, toggle, ask, agree, lease, peer, producer };
+}
+
+test('Android is discoverable only for its own live, explicitly enabled screen', t => {
+  const f = phoneFixture(t);
+  assert.equal(f.ask().ok, false);
+  assert.equal(f.toggle(true, 'foreign').ok, false);
+  assert.equal(f.toggle(true, 'p1', 'other-room').ok, false);
+  f.producer.appData.type = 'screen-audio';
+  assert.equal(f.toggle(true).ok, false);
+  f.producer.appData.type = 'screen';
+  f.allowed.value = false;
+  assert.equal(f.toggle(true).ok, false);
+  f.allowed.value = true;
+  f.members.delete('mobile');
+  assert.equal(f.toggle(true).ok, false);
+  f.members.add('mobile');
+  assert.equal(f.toggle(true).ok, true);
+  assert.equal(f.toggle(true).ok, true);
+  assert.deepEqual(f.broadcasts, ['room']);
+  assert.equal(mobileReceiver(f.mobile as any, 'room')?.producerId, 'p1');
+  assert.equal(mobileReceiver({ ...f.mobile } as any, 'room'), undefined);
+  assert.equal(f.receiverCapabilities.has('mobile'), false);
+  assert.equal(f.ask().ok, true);
+  assert.equal(f.messages.at(-1)?.payload.producerId, 'p1');
+  assert.equal(f.lease().ok, false);
+  f.toggle(false, 'stale');
+  assert.equal(f.cancelled.length, 0);
+  f.toggle(false);
+  assert.equal(f.cancelled.length, 1);
+  assert.equal(f.agree().ok, false);
+  assert.equal(f.broadcasts.length, 2);
+  assert.equal(f.producer.observer.listenerCount('close'), 0);
+});
+
+test('only the approved desktop can commit bounded Unicode edits into an opted-in phone', t => {
+  const f = phoneFixture(t);
+  f.userPlatforms.set('desktop', 'desktop');
+  f.toggle(true);
+  assert.equal(f.ask().ok, true);
+  const send = (text: string, controller = f.desktop) =>
+    f.call(controller, 'remote-control:input', { sessionId: 'session', input: { type: 'text', text } });
+  send('太早');
+  f.call(f.mobile, 'remote-control:respond', { requestId: 'request', accepted: true, textInput: 1 });
+  assert.deepEqual(f.messages.filter(m => m.event === 'remote-control:started').map(m => m.payload.textInput), [1, 1]);
+  send('未经授权', f.stranger);
+  for (const invalid of ['', '长'.repeat(257), '换行\n', '\ud800', '\u0000', '\u202e']) send(invalid);
+  send('中文输入，测试🙂');
+  f.toggle(false);
+  send('太晚');
+  assert.deepEqual(f.messages.filter(m => m.event === 'remote-control:input').map(m => m.payload.input), [
+    { type: 'text', text: '中文输入，测试🙂' },
+  ]);
+});
+
+test('desktop input reaches an approved Android receiver, with a bounded session lease', t => {
+  const f = phoneFixture(t);
+  const input = { sessionId: 'session', input: { type: 'button', button: 'left', x: .4, y: .5, down: true } };
+  const press = () => f.call(f.desktop, 'remote-control:input', input);
+  f.toggle(true);
+  assert.equal(f.ask().ok, true);
+  press();
+  assert.equal(f.messages.some(m => m.event === 'remote-control:input'), false);
+  assert.equal(f.agree().ok, true);
+  assert.equal(f.messages.at(-1)?.payload.producerId, 'p1');
+  assert.equal(f.messages.at(-1)?.payload.role, 'sharer');
+  f.call(f.desktop, 'remote-control:input', { sessionId: 'session', input: { type: 'text', text: '旧版' } });
+  assert.equal(f.messages.some(m => m.event === 'remote-control:input'), false);
+  press();
+  assert.deepEqual(f.messages.at(-1), { to: 'mobile', event: 'remote-control:input', payload: input });
+  assert.equal(f.call(f.stranger, 'remote-control:mobile-lease', { sessionId: 'session' }).ok, false);
+  t.mock.timers.tick(6000);
+  assert.equal(f.lease().ok, true);
+  t.mock.timers.tick(6000);
+  assert.ok(f.registry.getSession('session'));
+  t.mock.timers.tick(2200);
+  assert.equal(f.registry.getSession('session'), undefined);
+  assert.equal(f.stopped.length, 1);
+  assert.equal(f.lease().ok, false);
+  press();
+  assert.equal(f.messages.filter(m => m.event === 'remote-control:input').length, 1);
+});
+
+test('a replacement screen does not inherit a phone grant or a pending gesture', t => {
+  const f = phoneFixture(t);
+  f.toggle(true);
+  f.ask();
+  f.agree();
+  f.peer.producers.set('p2', { ...f.producer, id: 'p2', observer: new EventEmitter() });
+  f.peer.producers.delete('p1');
+  f.producer.observer.emit('close');
+  assert.equal(f.stopped.length, 1);
+  assert.equal(f.lease().ok, false);
+  assert.equal(f.ask().ok, false);
+  assert.equal(f.toggle(true, 'p2').ok, true);
+  f.mobile.handlers.get('disconnect')!();
+  assert.equal(mobileReceiver(f.mobile as any, 'room'), undefined);
+  assert.equal(f.ask().ok, false);
 });

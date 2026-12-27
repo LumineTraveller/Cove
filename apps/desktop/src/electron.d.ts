@@ -1,4 +1,4 @@
-import type { RemoteControlActivation } from '../electron/remote-control-activation';
+import type { CoveReopenResult, CoveWindowsAccess, RemoteControlActivation } from '../electron/remote-control-activation';
 import type { RemoteKeyboardEvent, RemoteShortcutEvent } from '../electron/remote-control-keys';
 import type { ApplicationAudioSource } from './features/media/application-audio/applicationAudio';
 import type { RemoteControlInput } from './features/remote-control/remoteControl';
@@ -74,6 +74,8 @@ interface CoveSystemAudioApi {
 
 interface CoveRemoteControlApi {
   supported: boolean;
+  getWindowsAccess?(): Promise<CoveWindowsAccess>;
+  reopenAsAdministrator?(): Promise<CoveReopenResult>;
   setActive(sessionId: string | null): Promise<RemoteControlActivation>;
   sendInput(sessionId: string, input: RemoteControlInput): Promise<boolean>;
   onEmergencyStop(listener: (reason?: string) => void): () => void;
@@ -85,6 +87,14 @@ interface CoveRemoteControlApi {
 declare global {
   interface Window {
     coveNativeScreen?: NativeScreenBridge;
+    coveVoiceOutput?: {
+      open(label: string, notify: (lead: number | null) => void): {
+        ticket: string;
+        gain(value: number): void;
+        enable(at: number): void;
+        close(): void;
+      };
+    };
     coveScreenShareActivity?: {
       acquire(): () => void;
       acquireAudioClock?(): () => void;

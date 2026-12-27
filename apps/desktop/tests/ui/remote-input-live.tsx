@@ -25,8 +25,11 @@ socket.emit = ((event: string, ...args: any[]) => {
   return emit(event, ...args);
 }) as typeof socket.emit;
 socket.on('remote-control:input', ({input}) => rows.push({stage:'received',at:performance.now(),x:input.x,type:input.type}));
-lifecycle.expectStart(role); // repeated after connection below
-socket.on('connect', () => { lifecycle.expectStart(role); socket.emit('probe:ready', role); });
+socket.on('probe:approval', request => { if (role === 'sharer') lifecycle.expectStart('sharer', request); });
+socket.on('connect', () => {
+  if (role === 'controller') lifecycle.expectStart('controller');
+  socket.emit('probe:ready', role);
+});
 const canvas = document.createElement('canvas'); canvas.width=1600;canvas.height=1000;
 const context=canvas.getContext('2d')!;context.fillStyle='#18212e';context.fillRect(0,0,1600,1000);
 context.fillStyle='white';context.font='32px sans-serif';context.fillText('Cove owned end-to-end input test',80,160);

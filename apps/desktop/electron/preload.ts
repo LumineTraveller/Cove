@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, sharedTexture } from "electron";
 import type { NativeScreenDisplay, NativeScreenFrame, NativeScreenOptions, NativeScreenStartResult } from './native-screen-capture-protocol';
 import type { UpdateState } from "./updater-core";
 import type { UpdateSettings, UpdateSettingsResult } from "./update-settings-types";
-import type { RemoteControlActivation } from "./remote-control-activation";
+import type { CoveReopenResult, CoveWindowsAccess, RemoteControlActivation } from "./remote-control-activation";
 import type { RemoteControlInput } from "./remote-control";
 import type { RemoteKeyboardEvent, RemoteShortcutEvent } from "./remote-control-keys";
 import type { InstallationIntegrityState } from './integrity-state';
@@ -19,14 +19,15 @@ function screenActivity(channel: string) {
     ipcRenderer.send(channel, id, false);
   };
 }
-function screenAudioPort(key: 'screenOutput' | 'screenInput', channel: string, id: number, failed: () => void) {
+function audioPort(key: 'screenOutput' | 'screenInput' | 'voiceOutput', channel: string,
+  id: number | { id: number; label: string }, failed: () => void) {
   let live = true;
   // Transfer the port once. Decoding and packet delivery then bypass the
   // renderer event loop entirely, even when a window is being resized.
   const ticket = crypto.randomUUID();
   // Preload uses Electron's Node-only typings. Keep the DOM boundary local.
   type Port = NonNullable<Parameters<typeof ipcRenderer.postMessage>[2]>[number] & { close(): void };
-  type Transfer = { source: unknown; origin: string; data?: { screenOutput?: string; screenInput?: string }; ports: Port[] };
+  type Transfer = { source: unknown; origin: string; data?: { screenOutput?: string; screenInput?: string; voiceOutput?: string }; ports: Port[] };
   const page = globalThis as unknown as {
     origin: string;
     location: { protocol: string };
@@ -50,6 +51,34 @@ function screenAudioPort(key: 'screenOutput' | 'screenInput', channel: string, i
   page.addEventListener('message', attach);
   return { ticket, close() { live = false; page.removeEventListener('message', attach); } };
 }
+if (process.platform === 'win32' && process.arch === 'x64') {
+  let voiceSequence = 0;
+  contextBridge.exposeInMainWorld('coveVoiceOutput', {
+    open(label: string, notify: (lead: number | null) => void) {
+      const channel = 'cove:voice:output';
+      const id = ++voiceSequence;
+      let live = true;
+      const listen = (_: Electron.IpcRendererEvent, key: number, lead: number | null) => {
+        if (live && key === id) notify(lead);
+      };
+      const receiver = audioPort('voiceOutput', channel, { id, label }, () => notify(null));
+      ipcRenderer.on(channel, listen);
+      return {
+        ticket: receiver.ticket,
+        gain(value: number) { if (live) ipcRenderer.send(channel, id, 'gain', value); },
+        enable(at: number) { if (live) ipcRenderer.send(channel, id, 'enable', at); },
+        close() {
+          if (!live) return;
+          live = false;
+          ipcRenderer.off(channel, listen);
+          receiver.close();
+          ipcRenderer.send(channel, id, 'close');
+        },
+      };
+    },
+  });
+}
+
 function openScreenOutput(notify: (value: unknown) => void) {
   const channel = 'cove:screen-audio:output';
   if (screenActivitySequence >= Number.MAX_SAFE_INTEGER) throw new Error('Screen output limit reached');
@@ -61,7 +90,7 @@ function openScreenOutput(notify: (value: unknown) => void) {
   const send = (action: string, value?: number, time?: number, sync?: { packet: number; playedAt: number }) => {
     if (live) ipcRenderer.send(channel, id, action, value, time, sync);
   };
-  const receiver = screenAudioPort('screenOutput', channel, id, () => notify(null));
+  const receiver = audioPort('screenOutput', channel, id, () => notify(null));
   ipcRenderer.on(channel, listen);
   return {
     ticket: receiver.ticket,
@@ -601,6 +630,10 @@ contextBridge.exposeInMainWorld("coveSecurity", {
 
 contextBridge.exposeInMainWorld("coveRemoteControl", {
   supported: process.platform === "win32",
+  getWindowsAccess: (): Promise<CoveWindowsAccess> =>
+    ipcRenderer.invoke("cove:remote-control:windows-access"),
+  reopenAsAdministrator: (): Promise<CoveReopenResult> =>
+    ipcRenderer.invoke("cove:remote-control:reopen-as-administrator"),
   setKeyboardCapture: (active: boolean): void =>
     ipcRenderer.send("cove:remote-control:keyboard-capture", active),
   onKeyboardInput: (listener: (input: RemoteKeyboardEvent) => void) => {
@@ -650,7 +683,7 @@ contextBridge.exposeInMainWorld("coveApplicationAudio", {
 // Its exclude mode removes Cove's own rendered audio from the desktop mix.
 contextBridge.exposeInMainWorld("coveScreenAudio", {
   ...(process.platform === 'win32' && process.versions.electron?.startsWith('44.') ? {
-    openInput: (session: number) => screenAudioPort('screenInput', 'cove:screen-audio:input', session, () => {}),
+    openInput: (session: number) => audioPort('screenInput', 'cove:screen-audio:input', session, () => {}),
   } : {}),
   start: () => ipcRenderer.invoke("cove:screen-audio:start"),
   stop: () => ipcRenderer.invoke("cove:screen-audio:stop"),

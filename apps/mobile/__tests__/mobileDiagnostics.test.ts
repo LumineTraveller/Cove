@@ -2,10 +2,37 @@ import {
   normalizeMobileDiagnostics,
   mobileRoundTripTimeMs,
   videoBitrate,
+  recentScreenSend,
+  screenSendLimit,
   videoDiagnosticSample,
   videoEncodingPerformance,
 } from '../src/features/media/diagnostics/mobileDiagnostics';
 import { createRecoveryDiagnostics } from '@cove/client-core';
+
+it('compares screen input, encoding and send rates across an app switch without retaining private fields', () => {
+  const screenSendHistory = Array.from({ length: 23 }, (_, index) => ({
+    elapsedMs: index * 1000, sourceFrames: index * 30, framesEncoded: index * 24,
+    framesSent: index * 23, totalEncodeTime: index * .48,
+    packetsSent: index * 200, totalPacketSendDelay: index * 6,
+    address: 'private', token: 'private', unknownNumber: 42,
+  }));
+  const input = {
+    stage: { inVoice: true, watching: false, sharing: true },
+    stats: { send: null, receive: null, screenSend: null }, server: null, screenSendHistory,
+  };
+  const report = normalizeMobileDiagnostics(input);
+  expect(report.screenSendHistory).toHaveLength(20);
+  expect(JSON.stringify(report)).not.toMatch(/private|unknownNumber/);
+  const aggregate = recentScreenSend(report);
+  expect(aggregate).toMatchObject({ seconds: 19, source: 30, encoded: 24, sent: 23, queueMs: 30 });
+  expect(aggregate?.encodeMs).toBeCloseTo(20);
+  expect(screenSendLimit('none', { ...aggregate!, encodeMs: 51 })).toContain('编码耗时');
+  expect(screenSendLimit('bandwidth', { ...aggregate!, encodeMs: 51 })).toBe('带宽受限');
+  expect(screenSendLimit('none', { ...aggregate!, queueMs: 65 })).toBe('发送队列积压');
+  expect(screenSendLimit('none', { ...aggregate!, source: 24 })).toBe('输入帧率低于目标');
+  expect(recentScreenSend(normalizeMobileDiagnostics({ ...input, screenSendHistory: screenSendHistory.slice().reverse() }))).toBeUndefined();
+  expect(normalizeMobileDiagnostics({ ...input, stage: { ...input.stage, sharing: false } }).screenSendHistory).toBeUndefined();
+});
 
 it('exports bounded anonymous recovery history without trusting extra wire fields', () => {
   let at = 0;

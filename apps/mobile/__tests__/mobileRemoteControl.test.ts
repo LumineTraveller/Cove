@@ -80,6 +80,55 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+test('a native surface sends bounded ordered touch frames only to its negotiated desktop', () => {
+  const f = fixture();
+  const a = { id: 31, x: 0.1, y: 0.2 };
+  const b = { id: 1, x: 0.8, y: 0.9 };
+  const send = (phase: string, ...contacts: typeof a[]) =>
+    f.control.fromSurface('session', { type: 'touch', phase, contacts });
+  f.activate();
+  expect(send('start', a)).toBe(false);
+  f.control.stop();
+  f.control.request();
+  f.ack();
+  f.start({ nativeTouch: 1 });
+  expect(send('start', { ...a, x: -1 })).toBe(false);
+  expect(send('start', a, a)).toBe(false);
+  expect(send('start', a)).toBe(true);
+  expect(send('move', a)).toBe(true);
+  expect(send('move', { ...a, x: .3 })).toBe(true);
+  expect(send('move', { ...a, x: .4 })).toBe(true);
+  expect(send('start', a, b)).toBe(true);
+  expect(send('move', b, a)).toBe(true);
+  expect(send('end', b)).toBe(true);
+  expect(f.control.fromSurface('old', null)).toBe(false);
+  f.control.setInputEnabled(false);
+  f.control.setInputEnabled(true);
+  expect(send('move', b)).toBe(false);
+  expect(send('start', b)).toBe(true);
+  f.control.stop();
+  jest.advanceTimersByTime(500);
+  expect(f.inputs().map(i => i.phase)).toEqual(
+    ['start', 'move', 'move', 'start', 'move', 'end', 'cancel', 'start', 'cancel'],
+  );
+  expect(f.inputs()[2].contacts[0].x).toBe(.4);
+});
+
+test('external keys only repeat held codes and release on surface loss', () => {
+  const f = fixture();
+  f.activate();
+  const down = { type: 'key', code: 'KeyD', down: true };
+  expect(f.control.fromSurface('old-session', down)).toBe(false);
+  expect(f.control.fromSurface('session', down, true)).toBe(false);
+  expect(f.control.fromSurface('session', { ...down, code: 'MetaLeft' })).toBe(true);
+  expect(f.control.fromSurface('session', down)).toBe(true);
+  expect(f.control.fromSurface('session', down, true)).toBe(true);
+  f.control.fromSurface('session', null);
+  expect(f.inputs().map(i => [i.code, i.down])).toEqual([
+    ['MetaLeft', true], ['KeyD', true], ['KeyD', true], ['KeyD', false], ['MetaLeft', false],
+  ]);
+});
+
 test('server rejection is visible and duplicate requests are blocked', () => {
   const f = fixture();
   expect(f.control.request()).toBe(true);

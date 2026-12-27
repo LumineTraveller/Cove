@@ -1,5 +1,7 @@
 package com.oney.WebRTCModule;
 
+import com.covemobile.ShareTouches;
+
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.media.AudioAttributes;
@@ -23,13 +25,19 @@ public final class CoveScreenRuntime {
     private static AudioTrack track;
     private static volatile String session;
     private static volatile ReactApplicationContext reactContext;
-    private static MediaProjection sessionProjection;
+    private static volatile MediaProjection sessionProjection;
+    private static volatile android.util.Size capturedArea;
     private static CoveScreenEncoderFactory encoderFactory;
     private static boolean playbackFactory;
+    private static volatile CoveScreenSendHistory sendHistory;
+    static void projectionResumed() {
+        CoveScreenSendHistory current = sendHistory;
+        if (current != null && !releaseRequested) ThreadUtils.runOnExecutor(current::onResume);
+    }
     private static final Set<PeerConnection> screenPeers = Collections.newSetFromMap(new IdentityHashMap<>());
     private static final List<Runnable> releaseCallbacks = new ArrayList<>();
     private static final List<Runnable> transportClosedCallbacks = new ArrayList<>();
-    private static boolean releaseRequested;
+    private static volatile boolean releaseRequested;
     private static final class ScreenConfiguration {
         final String sessionId;
         final int attemptId;
@@ -44,10 +52,29 @@ public final class CoveScreenRuntime {
     }
     public static void projectionStarted(MediaProjection value) {
         if (value == null) throw new IllegalStateException("屏幕采集授权已结束");
+        capturedArea = null;
         projection = value;
         value.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() { if (projection == value) projection = null; }
+            @Override public void onStop() {
+                if (projection == value) projection = null;
+                if (sessionProjection == value) ShareTouches.end(session);
+            }
+            @Override public void onCapturedContentResize(int width, int height) {
+                if (projection == value && width > 0 && height > 0)
+                    capturedArea = new android.util.Size(width, height);
+            }
         }, new Handler(Looper.getMainLooper()));
+    }
+    // These handles stay in-process. The control bridge never creates a second
+    // projection or reuses a previous system grant.
+    public static MediaProjection controlProjection(String expectedSession) {
+        MediaProjection current = sessionProjection;
+        return current != null && current == projection && !releaseRequested &&
+            expectedSession != null && expectedSession.equals(session) ? current : null;
+    }
+    public static boolean captureMatchesDisplay(int width, int height) {
+        android.util.Size area = capturedArea;
+        return area == null || (area.getWidth() == width && area.getHeight() == height);
     }
     public static boolean isPlaybackRecord(AudioRecord record) { return playbackRecords.contains(record); }
 
@@ -91,11 +118,20 @@ public final class CoveScreenRuntime {
         encoderFactory.setListener(encoderListener(requested.sessionId, requested.attemptId));
         ensureFactory(false);
         PeerConnection peer = factory.createPeerConnection(config, observer);
-        if (peer != null) screenPeers.add(peer);
+        if (peer != null) {
+            screenPeers.add(peer);
+            sendHistory = new CoveScreenSendHistory(peer);
+        }
         return peer;
+    }
+    static WritableArray screenHistory(String sessionId) {
+        return sendHistory != null && sessionId != null && sessionId.equals(session) && !releaseRequested
+            ? sendHistory.snapshot() : Arguments.createArray();
     }
     public static void peerConnectionDisposed(PeerConnection peer) {
         if (screenPeers.remove(peer)) {
+            if (sendHistory != null) sendHistory.close();
+            sendHistory = null;
             notifyTransportClosed();
             finishRelease();
         }
@@ -116,6 +152,7 @@ public final class CoveScreenRuntime {
         if (module == null) throw new IllegalStateException("WebRTC 尚未初始化");
         CoveScreenEncoderFactory.Capabilities capabilities = CoveScreenEncoderFactory.inspect(module.mVideoEncoderFactory);
         WritableMap data = Arguments.createMap();
+        data.putBoolean("h264Software", CoveScreenAvcEncoder.available());
         data.putBoolean("h264Hardware", capabilities.h264HardwareProfiles.length > 0);
         WritableArray profiles = Arguments.createArray();
         for (String profile : capabilities.h264HardwareProfiles) profiles.pushString(profile);
@@ -125,18 +162,23 @@ public final class CoveScreenRuntime {
         data.putArray("codecs", codecs);
         return data;
     }
-    static WritableMap prepareVideo(ReactApplicationContext context) {
+    static WritableMap prepareVideo(ReactApplicationContext context, int width, int height, boolean preferSoftwareAvc) {
         MediaProjection approved = projection;
         if (approved == null) throw new IllegalStateException("请先授权共享屏幕");
         if (session != null) throw new IllegalStateException("屏幕共享正在使用中");
         WebRTCModule module = context.getNativeModule(WebRTCModule.class);
         if (module == null) throw new IllegalStateException("WebRTC 尚未初始化");
+        encoderFactory = CoveScreenEncoderFactory.forScreen(module.mVideoEncoderFactory, width, height, preferSoftwareAvc);
         reactContext = context;
         session = UUID.randomUUID().toString();
         sessionProjection = approved;
-        encoderFactory = new CoveScreenEncoderFactory(module.mVideoEncoderFactory, null);
+        ShareTouches.begin(context, session);
         WritableMap result = Arguments.createMap();
         result.putString("sessionId", session);
+        WritableArray alternatives = Arguments.createArray();
+        for (String codec : encoderFactory.surfaceCodecs()) alternatives.pushString(codec);
+        result.putArray("surfaceCodecs", alternatives);
+        result.putBoolean("softwareAvc", encoderFactory.hasSoftwareAvc());
         return result;
     }
     private static CoveScreenEncoderFactory.Listener encoderListener(final String preparedSession, final int attemptId) {
@@ -242,6 +284,7 @@ public final class CoveScreenRuntime {
         if (expectedSession != null && !expectedSession.equals(session)) { completed.run(); return; }
         releaseCallbacks.add(completed);
         releaseRequested = true;
+        ShareTouches.end(session);
         finishRelease();
     }
     private static void finishRelease() {

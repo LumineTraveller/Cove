@@ -201,6 +201,13 @@ export const createRoomStyles = (colors: CoveColors) =>
       fontSize: 13,
       fontWeight: '700',
     },
+    remoteTools: { gap: 6, paddingVertical: 4 },
+    controlActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      justifyContent: 'space-between',
+    },
     screenOverlay: {
       position: 'absolute',
       right: 10,

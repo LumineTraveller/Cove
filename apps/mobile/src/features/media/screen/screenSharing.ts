@@ -13,8 +13,13 @@ interface PlaybackAudioInfo extends StreamInfo {
   sessionId: string;
 }
 interface ScreenModule {
+  getScreenSendHistory?(sessionId: string): Promise<unknown>;
   getScreenEncoderCapabilities(): Promise<ScreenEncoderCapabilities>;
-  prepareScreenVideo(): Promise<{ sessionId: string }>;
+  prepareScreenVideo(width: number, height: number, preferSoftwareAvc: boolean): Promise<{
+    sessionId: string;
+    surfaceCodecs?: string[];
+    softwareAvc?: boolean;
+  }>;
   waitForScreenTransportClosed(sessionId: string): Promise<void>;
   releaseScreenVideo(sessionId: string): Promise<void>;
   createPlaybackAudio(sessionId: string): Promise<PlaybackAudioInfo>;
@@ -24,6 +29,7 @@ const native = NativeModules.CoveScreen as ScreenModule | undefined;
 
 export interface ScreenEncoderCapabilities {
   h264Hardware: boolean;
+  h264Software?: boolean;
   h264HardwareProfiles: string[];
   codecs: string[];
 }
@@ -51,6 +57,8 @@ export interface ScreenEncodingDiagnostics {
   selectedCodec?: string;
   selectionReason:
     | 'hardware-h264'
+    | 'software-h264'
+    | 'hardware-alternative'
     | 'hardware-unavailable'
     | 'hardware-profile-incompatible'
     | 'capability-unavailable'
@@ -65,15 +73,18 @@ export interface ScreenEncodingDiagnostics {
   ready?: Omit<ScreenEncoderReady, 'sessionId' | 'attemptId'>;
 }
 
+export function getScreenSendHistory(sessionId: string | null) {
+  return (sessionId && native?.getScreenSendHistory?.(sessionId)) || Promise.resolve([]);
+}
 export function getScreenEncoderCapabilities() {
   if (!native?.getScreenEncoderCapabilities)
     return Promise.reject(new Error('此版本缺少屏幕编码能力检查'));
   return native.getScreenEncoderCapabilities();
 }
-export function prepareScreenVideo() {
+export function prepareScreenVideo(width = 0, height = 0, preferSoftwareAvc = false) {
   if (!native?.prepareScreenVideo)
     return Promise.reject(new Error('此版本缺少独立屏幕编码通道'));
-  return native.prepareScreenVideo();
+  return native.prepareScreenVideo(width, height, preferSoftwareAvc);
 }
 export function waitForScreenTransportClosed(sessionId: string) {
   return native?.waitForScreenTransportClosed(sessionId) ?? Promise.resolve();

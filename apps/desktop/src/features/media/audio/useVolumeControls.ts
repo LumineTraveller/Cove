@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 
-import { setMicrophoneGain, syncMicrophoneMute } from '../microphone/microphoneProcessing';
+import { setMicrophoneGain, syncMicrophoneMute, type ProcessedMicrophone } from '../microphone/microphoneProcessing';
 
 import { createRemoteAudioOutput, isMemberVoiceAudio, playbackOutputChanged } from './audioDevices';
 
@@ -76,7 +76,7 @@ export interface useVolumeControlsDependencies {
   readonly setMicrophoneVolumeState: import('react').Dispatch<
     import('react').SetStateAction<number>
   >;
-  readonly micProcessingGain: import('react').MutableRefObject<GainNode | null>;
+  readonly micProcessingGain: import('react').MutableRefObject<ProcessedMicrophone['gain']>;
   readonly recoverMicrophoneProcessingRef: import('react').MutableRefObject<() => void>;
   readonly audioProducer: import('react').MutableRefObject<Producer | null>;
   readonly selfMutedRef: import('react').MutableRefObject<boolean>;

@@ -16,11 +16,12 @@ import {
 import path from "path";
 import { cpus } from "node:os";
 import { AccountPasswordStore } from './account-password-store';
-import { screenCaptureFeaturePolicy } from './screen-capture-features';
+import { SCREEN_FIELD_TRIALS, screenCaptureFeaturePolicy } from './screen-capture-features';
 import { nativeScreenCaptureEnabled, supportsPackedScreenCapture } from './native-screen-capture-policy';
 import { NativeScreenCaptureController } from './native-screen-capture';
 import { validNativeScreenRequestId, type NativeScreenSourceSelection } from './native-screen-capture-protocol';
 import { registerScreenShareActivity } from './screen-share-activity';
+import { registerVoiceOutput } from './voice-output';
 import { registerScreenAudioOutput } from './screen-audio-output';
 import { nativeScreenStartDiagnostic } from './native-screen-capture-diagnostics';
 import { createNativeScreenTimingLogger } from './native-screen-capture-timing';
@@ -47,6 +48,7 @@ import {
 } from "./remote-control";
 import { LOCAL_SCREEN_EXIT_KEY, type RemoteKeyboardEvent } from "./remote-control-keys";
 import { RemoteShortcutCapture } from "./remote-shortcut-capture";
+import { isCoveDocument, previousCoveExited, RemoteAdministration, runLocalCoveAction } from './remote-administrator';
 import {
   ApplicationAudioCaptureController,
   listApplicationAudioSources,
@@ -90,7 +92,7 @@ const signalScreenPlayout = screenHardwareAv1Enabled && process.versions.chrome.
   !app.commandLine.hasSwitch('force-fieldtrials');
 if (process.platform === 'win32') {
   if (signalScreenPlayout)
-    app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
+    app.commandLine.appendSwitch('force-fieldtrials', SCREEN_FIELD_TRIALS);
   // Chromium must discover the hardware encoder at startup. The sender
   // selects the AV1 encoding mode separately for each screen publication.
   const features = screenCaptureFeaturePolicy({
@@ -116,13 +118,15 @@ const isAnnotationFixBuild = buildFlavor === 'annotation-fix';
 const isMediaFixBuild = buildFlavor === 'media-fix';
 const isNetworkLabBuild = buildFlavor === 'network-lab' || isAnnotationFixBuild || isMediaFixBuild || isNativeCaptureLabBuild;
 if (isNetworkLabBuild) {
-  const labUserDataPath = path.join(app.getPath("appData"), isNativeCaptureLabBuild ? 'Cove Native Capture Lab' : isMediaFixBuild ? 'Cove Media Fix' : isAnnotationFixBuild ? 'Cove Annotation Fix' : "Cove Network Lab");
+  const labUserDataPath = process.env.COVE_DESKTOP_DATA_DIR
+    ? path.resolve(process.env.COVE_DESKTOP_DATA_DIR)
+    : path.join(app.getPath("appData"), isNativeCaptureLabBuild ? 'Cove Native Capture Lab' : isMediaFixBuild ? 'Cove Media Fix' : isAnnotationFixBuild ? 'Cove Annotation Fix' : "Cove Network Lab");
   const labSessionDataPath = path.join(labUserDataPath, "session");
   mkdirSync(labSessionDataPath, { recursive: true });
   app.setPath("userData", labUserDataPath);
   app.setPath("sessionData", labSessionDataPath);
 }
-// Opt-in development isolation; packaged builds keep the existing profile.
+// Release builds keep their existing profile. Isolated test builds set both paths above.
 if (isDev && process.env.COVE_DESKTOP_DATA_DIR) {
   app.setPath('userData', path.resolve(process.env.COVE_DESKTOP_DATA_DIR));
 }
@@ -130,6 +134,7 @@ const devRendererURL = process.env.COVE_DEV_RENDERER_URL || 'http://127.0.0.1:55
 let updaterController: AutoUpdaterController | null = null;
 let integrityController: ReturnType<typeof createInstallationIntegrityController> | null = null;
 let mainWindow: BrowserWindow | null = null;
+let desktopReady = false;
 const remoteKeyboardWindows = new WeakSet<BrowserWindow>();
 const remoteShortcuts = new RemoteShortcutCapture();
 
@@ -196,6 +201,28 @@ const remoteInputController = new RemoteInputController((reason) => {
 });
 let remoteActivationGeneration = 0;
 const remoteStopShortcut = "Control+Alt+Shift+X";
+const remoteAdministration = new RemoteAdministration({
+  supported: app.isPackaged && process.platform === 'win32' &&
+    path.basename(process.execPath).toLowerCase() === 'cove.exe' &&
+    path.dirname(process.resourcesPath) === path.dirname(process.execPath),
+  run: action => runLocalCoveAction(process.resourcesPath, action),
+  controlled: () => remoteInputController.active,
+  waitForStop: () => remoteInputController.waitForStop(),
+  updating: () => !!integrityController?.isBusy() || isUpdateBusy(updaterController?.getState().status ?? 'idle'),
+  confirm: async () => {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed() || !owner.isFocused()) return false;
+    const choice = await dialog.showMessageBox(owner, {
+      type: 'warning', title: '管理员权限',
+      message: '以管理员身份重新打开 Cove？',
+      detail: '请在本机确认 Windows 提示。重启会中断通话和共享，需要重新共享并授权远控。\n\n获准的成员可以操作任务管理器等管理员窗口。管理员权限会持续到退出 Cove。',
+      buttons: ['取消', '重新打开'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    return choice.response === 1 && mainWindow === owner && !owner.isDestroyed();
+  },
+  suspendInstall: () => updaterController?.suppressInstallOnQuit() ?? (() => undefined),
+  quit: () => app.quit(),
+});
 
 function setRemoteStopShortcut(enabled: boolean): boolean {
   globalShortcut.unregister(remoteStopShortcut);
@@ -253,7 +280,13 @@ function createWindow() {
   mainWindow = win;
   installNativeResizeState(win);
   const releaseScreenInput = () => {
-    if (mainWindow === win) screenAudioCapture.stop();
+    if (mainWindow !== win) return;
+    screenAudioCapture.stop();
+    if (remoteInputController.active) {
+      ++remoteActivationGeneration;
+      remoteInputController.stop();
+      setRemoteStopShortcut(false);
+    }
   };
   win.on("closed", () => {
     releaseScreenInput();
@@ -425,7 +458,14 @@ function primaryNativeDisplay(): NativeScreenSourceSelection | undefined {
   } catch { return undefined; }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  if (app.isPackaged && process.platform === 'win32' &&
+      !await previousCoveExited(app.commandLine.getSwitchValue('cove-wait-for-process'))) {
+    dialog.showErrorBox('无法重新打开 Cove', '原窗口仍在运行。请先退出 Cove，再以管理员身份打开。');
+    app.quit();
+    return;
+  }
+  desktopReady = true;
   const releaseScreenShareActivity = registerScreenShareActivity(ipcMain, event =>
     event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame,
     nativeCaptureEnabled ? rendererId => {
@@ -439,6 +479,15 @@ app.whenReady().then(() => {
       nativeScreenHelper, () => app.getAppMetrics()
         .find(metric => metric.type === 'Utility' && metric.serviceName === 'audio.mojom.AudioService')?.pid);
     app.once('before-quit', closeOutput);
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const voiceHelper = app.isPackaged ? path.join(process.resourcesPath, 'voice-output-helper.exe')
+      : path.join(__dirname, '../build/voice-output-helper.exe');
+    const closeVoiceOutput = registerVoiceOutput(ipcMain, event =>
+      event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame,
+      voiceHelper, () => app.getAppMetrics()
+        .find(metric => metric.type === 'Utility' && metric.serviceName === 'audio.mojom.AudioService')?.pid);
+    app.once('before-quit', closeVoiceOutput);
   }
   const integritySender = (event: Electron.IpcMainInvokeEvent) =>
     event.sender === mainWindow?.webContents && event.senderFrame === mainWindow?.webContents.mainFrame;
@@ -634,6 +683,17 @@ app.whenReady().then(() => {
       }
     },
   );
+  const trustedRemoteFrame = (event: Electron.IpcMainInvokeEvent) =>
+    !!mainWindow && !mainWindow.isDestroyed() && !event.sender.isDestroyed() && integritySender(event) &&
+    (isDev || isCoveDocument(event.senderFrame?.url ?? '', path.join(__dirname, '../dist/index.html')));
+  ipcMain.handle('cove:remote-control:windows-access', (event, ...args: unknown[]) =>
+    trustedRemoteFrame(event) && !args.length ? remoteAdministration.access() : 'unsupported');
+  ipcMain.handle('cove:remote-control:reopen-as-administrator', (event, ...args: unknown[]) => {
+    const owner = mainWindow;
+    if (args.length || !owner || !trustedRemoteFrame(event) || !owner.isFocused())
+      return { ok: false, reason: '请在本机的 Cove 窗口中操作。' };
+    return remoteAdministration.reopen(() => owner === mainWindow && trustedRemoteFrame(event));
+  });
   ipcMain.on("cove:remote-control:keyboard-capture", (event, active: unknown) => {
     const win = mainWindow;
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
@@ -649,10 +709,12 @@ app.whenReady().then(() => {
     "cove:remote-control:set-active",
     async (event, sessionId: unknown): Promise<RemoteControlActivation> => {
       if (
-        event.sender !== mainWindow?.webContents ||
+        !trustedRemoteFrame(event) ||
         (sessionId !== null && typeof sessionId !== "string")
       )
         return { ok: false, reason: "远程控制请求无效。" };
+      if (sessionId !== null && remoteAdministration.busy)
+        return { ok: false, reason: '正在切换管理员权限，请稍后重新申请远控。' };
       const generation = ++remoteActivationGeneration;
       if (!setRemoteStopShortcut(sessionId !== null)) {
         remoteInputController.stop();
@@ -680,7 +742,7 @@ app.whenReady().then(() => {
     "cove:remote-control:input",
     (event, sessionId: unknown, input: unknown) => {
       if (
-        event.sender !== mainWindow?.webContents ||
+        !trustedRemoteFrame(event) || remoteAdministration.busy ||
         typeof sessionId !== "string"
       )
         return false;
@@ -839,7 +901,7 @@ app.whenReady().then(() => {
         mainWindow.webContents.send('cove:integrity:state', state);
       }
     },
-    isExternalBusy: () => isUpdateBusy(updaterController?.getState().status ?? 'idle'),
+    isExternalBusy: () => remoteAdministration.busy || isUpdateBusy(updaterController?.getState().status ?? 'idle'),
     confirmInstall: async () => {
       const win = mainWindow;
       if (!win || win.isDestroyed()) return false;
@@ -860,7 +922,8 @@ app.whenReady().then(() => {
     quit: () => app.quit(),
   });
   // Experimental installs must never discover or install formal Cove releases.
-  updaterController = isNetworkLabBuild ? null : startAutoUpdater(app.isPackaged, () => integrityController?.isBusy() ?? false);
+  updaterController = isNetworkLabBuild ? null : startAutoUpdater(app.isPackaged,
+    () => remoteAdministration.busy || !!integrityController?.isBusy());
 });
 
 app.on("will-quit", () => {
@@ -881,5 +944,5 @@ app.on("window-all-closed", () => {
 });
 
 app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  if (desktopReady && BrowserWindow.getAllWindows().length === 0) createWindow();
 });

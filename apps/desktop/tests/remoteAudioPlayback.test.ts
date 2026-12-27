@@ -85,6 +85,10 @@ function playbackHarness() {
     off() {},
     once() {},
     emit(event: string, data: any, callback?: Function) {
+      if (event === 'ms:create-transport') {
+        callback?.({ ...data, iceCandidates: [{ protocol: 'udp' }] });
+        return;
+      }
       callback?.(event === 'ms:consume' ? { ...data, kind: producerKinds.get(data.producerId) } : data ?? {});
     },
   };
@@ -123,6 +127,8 @@ function playbackHarness() {
       if (id === '@cove/client-core') return sharedCore;
       // Match Vite's asset URL imports without treating binary audio as TS.
       if (id.endsWith('?url')) return { default: new URL(id.slice(0, -4), moduleURL).href };
+      if (id.endsWith('?raw'))
+        return { default: fs.readFileSync(new URL(id.slice(0, -4), moduleURL), 'utf8') };
       if (id.startsWith('.')) return loadModule(new URL(id + '.ts', moduleURL));
       return {};
     },
@@ -181,6 +187,10 @@ function playbackHarness() {
     endTrack: (id: string) => consumerEvents.get(id)?.trackended?.(),
   };
 }
+
+test('new voice sessions initially select RNNoise before opening the microphone', () => {
+  assert.equal(playbackHarness().rtc.microphoneNoiseMode, 'rnnoise');
+});
 
 test('screen audio plays through its own gain output instead of the video element', async () => {
   const h = playbackHarness();

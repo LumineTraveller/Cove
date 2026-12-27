@@ -1,7 +1,7 @@
 export interface ProcessedMicrophone {
   stream: MediaStream;
-  context: AudioContext | null;
-  gain: GainNode | null;
+  context: Pick<AudioContext, 'close'> | null;
+  gain: GainNode | { setVolume(volume: number): void } | null;
 }
 
 // About 1.1 dB of room for the native compressor's transient overshoot at 200%.
@@ -33,7 +33,11 @@ function microphoneGain(volume: number): number {
   return Number.isFinite(volume) ? Math.max(0, Math.min(2, volume)) : 1;
 }
 
-export function setMicrophoneGain(gain: GainNode, volume: number): void {
+export function setMicrophoneGain(gain: NonNullable<ProcessedMicrophone['gain']>, volume: number): void {
+  if ('setVolume' in gain) {
+    gain.setVolume(microphoneGain(volume));
+    return;
+  }
   const now = gain.context.currentTime;
   const parameter = gain.gain;
   // Hold the instantaneous value when the slider moves again mid-ramp. A

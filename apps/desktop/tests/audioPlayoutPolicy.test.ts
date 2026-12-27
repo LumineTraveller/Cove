@@ -99,6 +99,60 @@ test('a stalled initial preroll needs two current clean windows before it stops 
   assert.equal(await allowed(), false, 'genuine transport loss');
 });
 
+test('a startup loss can qualify on new packets, never on stale counters or ongoing concealment', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = policyFixture({ synchronized: true });
+  t.after(() => f.policy.dispose());
+  const group = 'peer-1-screen';
+  f.policy.setRemoteControlGroup(group);
+  const video = { type: 'inbound-rtp', kind: 'video', packetsReceived: 1000, packetsLost: 5, jitter: .002, nackCount: 9 };
+  f.videoConsumer!.getStats = async () => new Map([['picture', video]]);
+  f.setStats({ packetsReceived: 310, timestamp: 3100, packetsLost: 2, totalSamplesReceived: 148800 });
+  async function check(update: () => void) {
+    const result = f.policy.screenOutputAvailable(group, 'audio-1', true);
+    await new Promise(resolve => setImmediate(resolve));
+    update();
+    t.mock.timers.tick(1250);
+    return result;
+  }
+  assert.equal(await check(() => {}), false);
+  assert.equal(await check(() => {
+    video.packetsReceived += 400;
+    f.setStats({ packetsReceived: 435, timestamp: 4350, totalSamplesReceived: 208800, concealedSamples: 480 });
+  }), false);
+  assert.equal(await check(() => {
+    video.packetsReceived += 400;
+    f.setStats({ packetsReceived: 560, timestamp: 5600, totalSamplesReceived: 268800 });
+  }), true);
+  assert.equal(await check(() => { f.stop(); }), false);
+});
+
+test('a protected screen needs two loss-free windows to rejoin without lowering the network floor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = policyFixture({ synchronized: true });
+  t.after(() => f.policy.dispose());
+  const stats = { type: 'inbound-rtp', kind: 'video', packetsReceived: 3100, packetsLost: 3,
+    jitter: .004, nackCount: 14 };
+  f.videoConsumer!.getStats = async () => new Map([['video', stats]]);
+  await f.baseline();
+  await f.tick({ packetsReceived: 148, packetsLost: 2, totalSamplesReceived: 96_000 }, 2_500);
+  assert.equal(f.receiver.jitterBufferTarget, 80);
+  let available: boolean | undefined;
+  const probe = f.policy.screenOutputAvailable('peer-1-screen', 'audio-1', true).then(v => { available = v; });
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 1; i <= 2; ++i) {
+    assert.equal(available, undefined);
+    stats.packetsReceived += 500;
+    f.setStats({ timestamp: 3500 + i * 1250, packetsReceived: 148 + i * 125, totalSamplesReceived: 96000 + i * 60000 });
+    t.mock.timers.tick(1250);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await probe;
+  assert.equal(available, true);
+  assert.equal(f.receiver.jitterBufferTarget, 80);
+  assert.equal(f.videoConsumer!.rtpReceiver!.jitterBufferTarget, 80);
+});
+
 const cleanStats = (overrides: Partial<Stats> = {}): Stats => ({
   timestamp: 1_000,
   packetsLost: 0,

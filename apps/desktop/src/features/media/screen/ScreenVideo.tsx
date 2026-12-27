@@ -6,6 +6,7 @@ import type { ScreenPresentation } from './useScreenPresentation';
 import { observeScreenVideoAge } from './screenFrameCadence';
 import { confirmInteractiveDisplay } from './screenInteractivePlayback';
 import { LOCAL_SCREEN_EXIT_KEY } from '../../../../electron/remote-control-keys';
+import { bindPhoneEditor } from '../../remote-control/phoneEditor';
 import {
   normalizedVideoPoint,
   RemoteKeyboardSender,
@@ -76,6 +77,8 @@ export function RemoteScreenVideo({
   stream,
   displayed,
   controlling,
+  touchTarget = false,
+  textInput = false,
   onInput,
   onSize,
   diagnosticsEnabled = false,
@@ -83,6 +86,8 @@ export function RemoteScreenVideo({
   stream: MediaStream;
   displayed?: ScreenPresentation;
   controlling: boolean;
+  touchTarget?: boolean;
+  textInput?: boolean;
   onInput: (input: RemoteControlInput) => void;
   onSize?: ScreenVideoSizeListener;
   diagnosticsEnabled?: boolean;
@@ -126,6 +131,12 @@ export function RemoteScreenVideo({
   const inputSender = useMemo(() => new RemotePointerSender(onInput), [onInput]);
   const keyboardSender = useMemo(() => new RemoteKeyboardSender(input => inputSender.send(input)), [inputSender]);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const ime = canControl && touchTarget && textInput;
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (ime && editor) return bindPhoneEditor(editor, edit => inputSender.send(edit));
+  }, [ime, inputSender, stream]);
   const rawMouseActive = useRef(false);
   const pressedButtons = useRef(new Map<'left' | 'right' | 'middle', { x: number; y: number }>());
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
@@ -157,7 +168,7 @@ export function RemoteScreenVideo({
     // the sender still caps traffic and preserves every button/key barrier.
     const onRawMouse = (raw: Event) => {
       const event = raw as PointerEvent;
-      if (event.pointerType !== 'mouse') return;
+      if (event.pointerType !== 'mouse' || (touchTarget && !pressedButtons.current.has('left'))) return;
       const mapped = rememberPoint(point(event));
       if (mapped) inputSender.send({ type: 'pointer', ...mapped });
     };
@@ -168,7 +179,7 @@ export function RemoteScreenVideo({
       surface.removeEventListener('pointerrawupdate', onRawMouse);
       inputSender.cancel();
     };
-  }, [canControl, inputSender, point, rememberPoint]);
+  }, [canControl, inputSender, point, rememberPoint, touchTarget]);
   const releaseButtons = useCallback(() => {
     inputSender.cancel();
     pressedButtons.current.forEach((mapped, button) =>
@@ -185,17 +196,18 @@ export function RemoteScreenVideo({
     const surface = surfaceRef.current;
     if (!canControl || !surface) return;
     const bridge = window.coveRemoteControl;
-    const focused = () => document.hasFocus() && document.activeElement === surface;
-    const syncFocus = () => { if (focused()) bridge?.setKeyboardCapture?.(true); };
+    const target = ime ? editorRef.current : surface;
+    const focused = () => !!target && document.hasFocus() && document.activeElement === target;
+    const syncFocus = () => { if (focused()) bridge?.setKeyboardCapture?.(!ime); };
     const onVisibility = () => { if (document.hidden) releaseFocus(); };
     const onLocalExit = (event: KeyboardEvent) => {
-      if ((event.code || event.key) === LOCAL_SCREEN_EXIT_KEY && focused()) surface.blur();
+      if ((event.code || event.key) === LOCAL_SCREEN_EXIT_KEY && focused()) target?.blur();
     };
     const unsubscribe = bridge?.onKeyboardInput?.(input => {
-      if (focused()) keyboardSender.handle(input);
+      if (!ime && focused()) keyboardSender.handle(input);
     });
     const shortcutUnsubscribe = bridge?.onSystemShortcut?.(shortcut => {
-      if (focused()) keyboardSender.sendSystemShortcut(shortcut);
+      if (!ime && focused()) keyboardSender.sendSystemShortcut(shortcut);
     });
     window.addEventListener('focus', syncFocus);
     window.addEventListener('blur', releaseFocus);
@@ -211,18 +223,33 @@ export function RemoteScreenVideo({
       document.removeEventListener('visibilitychange', onVisibility);
       releaseFocus();
     };
-  }, [canControl, keyboardSender, releaseFocus]);
+  }, [canControl, keyboardSender, releaseFocus, ime]);
   useEffect(() => {
-    if (canControl && document.hasFocus()) surfaceRef.current?.focus({ preventScroll: true });
-  }, [canControl]);
+    const surface = surfaceRef.current;
+    if (!canControl || !surface) return;
+    // React's delegated wheel listener is passive. Only consume scrolling
+    // over the active remote picture, never the letterbox or room sidebar.
+    const onWheel = (event: WheelEvent) => {
+      const p = point(event);
+      if (!p) return;
+      if (event.cancelable) event.preventDefault();
+      inputSender.send({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY, ...p });
+    };
+    surface.addEventListener('wheel', onWheel, { passive: false });
+    return () => surface.removeEventListener('wheel', onWheel);
+  }, [canControl, inputSender, point]);
+  useEffect(() => {
+    if (canControl && document.hasFocus())
+      (ime ? editorRef.current : surfaceRef.current)?.focus({ preventScroll: true });
+  }, [canControl, ime]);
   return (
     <div
       ref={surfaceRef}
       className={`remote-video-surface ${canControl ? 'controlling' : ''}`}
       aria-busy={!ready}
-      tabIndex={canControl ? 0 : -1}
+      tabIndex={canControl && !ime ? 0 : -1}
       onPointerMove={(event) => {
-        if (!canControl) return;
+        if (!canControl || (touchTarget && !pressedButtons.current.has('left'))) return;
         if (event.pointerType === 'mouse' && rawMouseActive.current) return;
         const p = rememberPoint(point(event));
         if (p) inputSender.send({ type: 'pointer', ...p });
@@ -240,7 +267,13 @@ export function RemoteScreenVideo({
         const p = rememberPoint(point(event));
         if (!button || !p) return;
         event.preventDefault();
-        event.currentTarget.focus();
+        const editor = editorRef.current;
+        if (ime && editor) {
+          const rect = event.currentTarget.getBoundingClientRect();
+          editor.style.left = Math.max(0, Math.min(event.clientX - rect.left, rect.width - editor.offsetWidth)) + 'px';
+          editor.style.top = Math.max(0, Math.min(event.clientY - rect.top + 8, rect.height - editor.offsetHeight)) + 'px';
+          editor.focus({ preventScroll: true });
+        } else event.currentTarget.focus();
         event.currentTarget.setPointerCapture(event.pointerId);
         pressedButtons.current.set(button, p);
         inputSender.send({ type: 'button', button, down: true, ...p });
@@ -265,18 +298,6 @@ export function RemoteScreenVideo({
       }}
       onPointerCancel={releaseButtons}
       onLostPointerCapture={releaseButtons}
-      onWheel={(event) => {
-        if (!canControl) return;
-        const p = point(event);
-        if (!p) return;
-        event.preventDefault();
-        inputSender.send({
-          type: 'wheel',
-          deltaX: event.deltaX,
-          deltaY: event.deltaY,
-          ...p,
-        });
-      }}
       onKeyDown={(event) => {
         if (!canControl || !keyboardSender.handle({ code: event.code, down: true, repeat: event.repeat })) return;
         event.preventDefault();
@@ -287,7 +308,7 @@ export function RemoteScreenVideo({
         event.preventDefault();
         event.stopPropagation();
       }}
-      onFocus={() => { if (canControl) window.coveRemoteControl?.setKeyboardCapture?.(true); }}
+      onFocus={() => { if (canControl) window.coveRemoteControl?.setKeyboardCapture?.(!ime); }}
       onBlur={releaseFocus}
       onContextMenu={(event) => canControl && event.preventDefault()}
     >
@@ -295,6 +316,9 @@ export function RemoteScreenVideo({
       {layer && <video key={layer.id} ref={layerRef} autoPlay muted playsInline aria-hidden="true"
         data-screen-presentation={showingLayer ? 'active' : 'priming'}
         style={{ position: 'absolute', inset: 0, pointerEvents: 'none', opacity: showingLayer ? 1 : 0 }} />}
+      {ime && <textarea ref={editorRef} className="phone-remote-editor"
+        aria-label="向受控手机输入文字" autoComplete="off" autoCorrect="off"
+        spellCheck={false} rows={1} wrap="off" />}
       {!ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
     </div>
   );

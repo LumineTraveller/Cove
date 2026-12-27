@@ -1,6 +1,6 @@
 {
   "name": "cove",
-  "version": "2.1.13",
+  "version": "2.2.0",
   "private": true,
   "workspaces": [
     "apps/server",
@@ -14,7 +14,8 @@
     "dev:client": "npm run build:packages && node tooling/dev.cjs --client --electron",
     "dev:server": "npm run build:packages && node tooling/dev.cjs --server",
     "build:client": "npm run build:packages && npm run build:electron -w cove-client -- --publish never",
-    "build:server": "npm run build:packages && npm run build:electron -w cove-server -- --publish never",
+    "build:server": "npm run build:packages && npm run build:remote-quic -w cove-server && npm run build:electron -w cove-server -- --publish never",
+    "build:server:deploy": "npm run build:packages && npm run build:deploy -w cove-server",
     "check": "npm run build:packages && npm run typecheck -w cove-client && npm run build -w cove-server && npm --prefix apps/mobile run typecheck && node --test tests/architecture.test.cjs tests/dev-startup.test.cjs",
     "test": "npm run build:packages && npm test -w @cove/client-core && npm test -w cove-server && npm test -w cove-client && npm --prefix apps/mobile test -- --runInBand"
   },

@@ -15,10 +15,12 @@ const FRAME_RATE_STAGE_LABELS: Record<FrameRateGap['stage'], string> = {
 
 export function DiagnosticsOverlayV2({
   rtc,
+  remoteInputTransport,
   compact,
   onToggleCompact,
 }: {
   rtc: ReturnType<typeof useWebRTC>;
+  remoteInputTransport?: 'QUIC' | 'Socket.IO';
   compact: boolean;
   onToggleCompact: () => void;
 }) {
@@ -192,6 +194,12 @@ export function DiagnosticsOverlayV2({
               {rtc.stats.protocol ?? '—'} / {rtc.stats.displaySurface ?? '—'}
             </b>
           </div>
+          {remoteInputTransport && (
+            <div>
+              <span title="本机与服务器之间传输键鼠事件的方式">本端远控输入</span>
+              <b>{remoteInputTransport}</b>
+            </div>
+          )}
           {rtc.localScreen && (
             <div>
               <span>档位检查</span>

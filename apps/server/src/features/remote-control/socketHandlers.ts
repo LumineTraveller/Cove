@@ -1,4 +1,7 @@
 import { Server, type Socket } from 'socket.io';
+import type { RemoteInputOffer, RemoteInputSwitch } from '@cove/client-core';
+import type { RemoteQuicHub } from './remoteQuicHub';
+import { isSecureSocket } from '../security/serverSecurity';
 
 import {
   RemoteControlRegistry,
@@ -9,6 +12,7 @@ import {
 } from './remoteControl';
 import { cancelRemoteRequestExpiration, scheduleRemoteRequestExpiration } from './requestExpiration';
 import { setScreenRemoteControlActive } from '../media/screenPublication';
+import { mobileReceiver, registerMobileReceiver } from './mobileReceiver';
 
 export interface RegisterRemoteControlSocketHandlersDependencies {
   readonly socket: Socket<
@@ -19,9 +23,12 @@ export interface RegisterRemoteControlSocketHandlersDependencies {
   >;
   readonly roomMembers: Map<string, Set<string>>;
   readonly remoteControlCapabilities: Set<string>;
+  readonly userPlatforms?: ReadonlyMap<string, string>;
+  readonly broadcastRoomMembers?: (roomId: string) => void;
   readonly isSharingScreen: (socketId: string, roomId: string) => boolean;
   readonly isRemoteControlAllowed: (roomId: string, sharerSocketId: string) => boolean;
   readonly remoteControls: RemoteControlRegistry;
+  readonly remoteQuic?: RemoteQuicHub;
   readonly io: Server<
     import('socket.io/dist/typed-events').DefaultEventsMap,
     import('socket.io/dist/typed-events').DefaultEventsMap,
@@ -34,26 +41,44 @@ export interface RegisterRemoteControlSocketHandlersDependencies {
   readonly emitRemoteControlStopped: (session: RemoteControlSession, reason: string) => void;
 }
 
+// The controller's socket owns pending motion. The sharer opens the outbound
+// transport through a different socket, but both reference the same grant.
+const flushBeforeSwitch = new WeakMap<RemoteControlSession, (force: boolean) => void>();
+
 export function registerRemoteControlSocketHandlers(
   deps: RegisterRemoteControlSocketHandlersDependencies,
 ) {
   const canControl = (socketId: string) =>
     deps.remoteControlCapabilities.has(socketId) ||
     deps.io.sockets.sockets.get(socketId)?.data.remoteControlControllerSupported === true;
-  const canReceive = (socketId: string) => deps.remoteControlCapabilities.has(socketId);
-  type PointerInput = Extract<RemoteControlInput, { type: 'pointer' }>;
-  let pendingMove: { session: RemoteControlSession; input: PointerInput; connection: Socket['conn'] } | null = null;
+  const phone = (socketId: string, roomId: string) =>
+    deps.userPlatforms?.get(socketId) === 'mobile'
+      ? mobileReceiver(deps.io.sockets.sockets.get(socketId), roomId)
+      : undefined;
+  const canReceive = (socketId: string, roomId: string) =>
+    deps.remoteControlCapabilities.has(socketId) || !!phone(socketId, roomId);
+  type PointerInput = Extract<RemoteControlInput, { type: 'pointer' | 'touch' }>;
+  let pendingMove: {
+    session: RemoteControlSession;
+    input: PointerInput;
+    connection: Socket['conn'];
+    transport: Socket['conn']['transport'];
+  } | null = null;
 
   const congested = (connection: Socket['conn']) => connection.transport.writable === false;
   const hasLiveParticipants = (session: RemoteControlSession) => {
     const members = deps.roomMembers.get(session.roomId);
-    return canControl(session.controllerSocketId) && canReceive(session.sharerSocketId) &&
+    return canControl(session.controllerSocketId) && canReceive(session.sharerSocketId, session.roomId) &&
       members?.has(session.controllerSocketId) && members.has(session.sharerSocketId) &&
       deps.isSharingScreen(session.sharerSocketId, session.roomId);
   };
-  const emitInput = (session: RemoteControlSession, input: RemoteControlInput) =>
+  const emitInput = (session: RemoteControlSession, input: RemoteControlInput) => {
+    if (deps.remoteQuic?.send(session, input)) return;
     deps.io.to(session.sharerSocketId).emit('remote-control:input', { sessionId: session.sessionId, input });
+  };
   const clearMove = () => {
+    if (pendingMove) flushBeforeSwitch.delete(pendingMove.session);
+    pendingMove?.transport.off('ready', onRelayReady);
     pendingMove?.connection.off('drain', onRelayReady).off('upgrade', onRelayReady).off('close', clearMove);
     pendingMove = null;
   };
@@ -71,10 +96,19 @@ export function registerRemoteControlSocketHandlers(
     emitInput(session, move.input);
   };
   function onRelayReady() {
-    // Engine.IO can emit drain immediately before its buffered writes finish.
-    queueMicrotask(() => flushMove());
+    // Engine.IO socket drain fires when a write is handed to the transport.
+    // Its next ready event can be the only notification after motion stops.
+    queueMicrotask(() => {
+      if (pendingMove && pendingMove.transport !== pendingMove.connection.transport) {
+        pendingMove.transport.off('ready', onRelayReady);
+        pendingMove.transport = pendingMove.connection.transport;
+        pendingMove.transport.on('ready', onRelayReady);
+      }
+      flushMove();
+    });
   }
   deps.socket.on('disconnect', clearMove);
+  registerMobileReceiver(deps);
   // ── Remote control ────────────────────────────────────────────────────────
 
   deps.socket.on(
@@ -100,9 +134,9 @@ export function registerRemoteControlSocketHandlers(
       }
       if (
         !canControl(deps.socket.id) ||
-        !canReceive(sharerSocketId)
+        !canReceive(sharerSocketId, roomId)
       ) {
-        cb?.({ ok: false, error: '双方都需要使用支持远程控制的 Windows 客户端' });
+        cb?.({ ok: false, error: '当前设备不支持远控，或共享者未开启远控' });
         return;
       }
       if (!deps.isSharingScreen(sharerSocketId, roomId)) {
@@ -119,7 +153,9 @@ export function registerRemoteControlSocketHandlers(
         return;
       }
       const request = created.value;
+      const receiver = phone(sharerSocketId, roomId);
       deps.io.to(sharerSocketId).emit('remote-control:requested', {
+        ...(receiver && { producerId: receiver.producerId }),
         requestId: request.requestId,
         roomId,
         controllerSocketId: deps.socket.id,
@@ -157,7 +193,9 @@ export function registerRemoteControlSocketHandlers(
   deps.socket.on(
     'remote-control:respond',
     (
-      { requestId, accepted }: { requestId?: string; accepted?: boolean },
+      { requestId, accepted, nativeTouch, textInput }: {
+        requestId?: string; accepted?: boolean; nativeTouch?: 1; textInput?: 1;
+      },
       cb?: (result: { ok: boolean; error?: string }) => void,
     ) => {
       if (!requestId || typeof accepted !== 'boolean') {
@@ -181,7 +219,7 @@ export function registerRemoteControlSocketHandlers(
       }
       if (
         !canControl(pending.controllerSocketId) ||
-        !canReceive(pending.sharerSocketId) ||
+        !canReceive(pending.sharerSocketId, pending.roomId) ||
         !members?.has(pending.controllerSocketId) ||
         !members.has(pending.sharerSocketId) ||
         !deps.isSharingScreen(pending.sharerSocketId, pending.roomId)
@@ -211,7 +249,19 @@ export function registerRemoteControlSocketHandlers(
         return;
       }
       setScreenRemoteControlActive(deps.io, session, true);
+      const receiver = phone(session.sharerSocketId, session.roomId);
+      receiver?.renew(session.sessionId);
+      if (textInput === 1 && receiver &&
+          deps.userPlatforms?.get(session.controllerSocketId) === 'desktop') session.textInput = 1;
+      if (nativeTouch === 1 && !receiver && deps.remoteControlCapabilities.has(session.sharerSocketId) &&
+          deps.userPlatforms?.get(session.sharerSocketId) !== 'mobile' &&
+          deps.userPlatforms?.get(session.controllerSocketId) === 'mobile') session.nativeTouch = 1;
+      const quic = !receiver && deps.userPlatforms?.get(session.controllerSocketId) !== 'mobile' &&
+        deps.remoteQuic?.enabled;
       deps.io.to(session.controllerSocketId).emit('remote-control:started', {
+        ...(session.textInput && { textInput: 1 }),
+        ...(session.nativeTouch && { nativeTouch: 1 }),
+        ...(quic ? { quic: 1 } : {}),
         sessionId: session.sessionId,
         roomId: session.roomId,
         role: 'controller',
@@ -221,6 +271,10 @@ export function registerRemoteControlSocketHandlers(
         sharerUserId: deps.publicUserId(session.sharerSocketId),
       });
       deps.io.to(session.sharerSocketId).emit('remote-control:started', {
+        ...(session.textInput && { textInput: 1 }),
+        ...(session.nativeTouch && { nativeTouch: 1 }),
+        ...(quic ? { quic: 1 } : {}),
+        ...(receiver && { producerId: receiver.producerId }),
         sessionId: session.sessionId,
         roomId: session.roomId,
         role: 'sharer',
@@ -233,49 +287,93 @@ export function registerRemoteControlSocketHandlers(
     },
   );
 
-  deps.socket.on(
-    'remote-control:input',
-    ({ sessionId, input }: { sessionId?: string; input?: unknown }) => {
-      if (!sessionId) return;
-      const safeInput = sanitizeRemoteControlInput(input);
-      if (!safeInput) return;
-      const session = deps.remoteControls.authorizeInput(
-        sessionId,
-        deps.socket.id,
-        Date.now(),
-        safeInput,
-      );
-      if (!session) return;
-      if (!deps.isRemoteControlAllowed(session.roomId, session.sharerSocketId)) {
-        const stopped = deps.remoteControls.stop(session.sessionId, deps.socket.id);
-        if (stopped.ok) deps.emitRemoteControlStopped(stopped.value, '共享者已关闭远程控制');
-        return;
-      }
-      if (!hasLiveParticipants(session)) {
-        const stopped = deps.remoteControls.stop(session.sessionId, deps.socket.id);
-        if (stopped.ok) deps.emitRemoteControlStopped(stopped.value, '共享状态已变化');
-        return;
-      }
-      const connection = deps.io.sockets.sockets.get(session.sharerSocketId)?.conn;
-      if (pendingMove && (pendingMove.session !== session || pendingMove.connection !== connection)) clearMove();
-      if (safeInput.type === 'pointer') {
-        if (connection && congested(connection)) {
-          if (pendingMove) {
-            pendingMove.input = safeInput;
-          } else {
-            pendingMove = { session, input: safeInput, connection };
-            connection.on('drain', onRelayReady).on('upgrade', onRelayReady).once('close', clearMove);
-          }
-          return;
+  const relayInput = ({ sessionId, input }: { sessionId?: string; input?: unknown }) => {
+    if (!sessionId) return;
+    const safeInput = sanitizeRemoteControlInput(input);
+    if (!safeInput) return;
+    const session = deps.remoteControls.authorizeInput(
+      sessionId,
+      deps.socket.id,
+      Date.now(),
+      safeInput,
+    );
+    if (!session) return;
+    if (!deps.isRemoteControlAllowed(session.roomId, session.sharerSocketId)) {
+      const stopped = deps.remoteControls.stop(session.sessionId, deps.socket.id);
+      if (stopped.ok) deps.emitRemoteControlStopped(stopped.value, '共享者已关闭远程控制');
+      return;
+    }
+    if (!hasLiveParticipants(session)) {
+      const stopped = deps.remoteControls.stop(session.sessionId, deps.socket.id);
+      if (stopped.ok) deps.emitRemoteControlStopped(stopped.value, '共享状态已变化');
+      return;
+    }
+    const connection = deps.io.sockets.sockets.get(session.sharerSocketId)?.conn;
+    if (pendingMove && (pendingMove.session !== session || pendingMove.connection !== connection)) clearMove();
+    if (safeInput.type === 'pointer' || (safeInput.type === 'touch' && safeInput.phase === 'move')) {
+      // A contact set is fixed between touch edges. Only adjacent samples
+      // of the same device can replace one another under backpressure.
+      if (pendingMove && pendingMove.input.type !== safeInput.type) flushMove(true);
+      if (connection && !deps.remoteQuic?.sending(session) && congested(connection)) {
+        if (pendingMove) {
+          pendingMove.input = safeInput;
+        } else {
+          pendingMove = { session, input: safeInput, connection, transport: connection.transport };
+          flushBeforeSwitch.set(session, flushMove);
+          connection.transport.on('ready', onRelayReady);
+          connection.on('drain', onRelayReady).on('upgrade', onRelayReady).once('close', clearMove);
         }
-        clearMove();
-      } else {
-        // Send the final pending position before reliable buttons/keys/wheel.
-        flushMove(true);
+        return;
       }
-      emitInput(session, safeInput);
-    },
-  );
+      clearMove();
+    } else {
+      if (safeInput.type === 'touch' && safeInput.phase === 'cancel' &&
+          pendingMove?.input.type === 'touch') clearMove();
+      else flushMove(true);
+    }
+    emitInput(session, safeInput);
+  };
+  deps.socket.on('remote-control:input', relayInput);
+
+  const hub = deps.remoteQuic;
+  if (hub?.enabled) {
+    // Tickets never appear in recoverable broadcasts or URLs. Only an approved
+    // participant can request its own direction, after local activation.
+    deps.socket.on('remote-control:quic-ticket', async (data: { sessionId?: string; probes?: number },
+      ack?: (result: RemoteInputOffer | null) => void) => {
+      if (typeof ack !== 'function') return;
+      const session = data?.sessionId && deps.remoteControls.getSession(data.sessionId);
+      const id = deps.socket.id;
+      if (!session || !isSecureSocket(deps.socket) ||
+          deps.userPlatforms?.get(session.controllerSocketId) === 'mobile' ||
+          deps.userPlatforms?.get(session.sharerSocketId) === 'mobile' ||
+          (session.sharerSocketId !== id && session.controllerSocketId !== id)) return ack(null);
+      const current = () => deps.socket.connected && deps.io.sockets.sockets.get(id) === deps.socket &&
+        deps.remoteControls.getSession(session.sessionId) === session && hasLiveParticipants(session) === true &&
+        deps.isRemoteControlAllowed(session.roomId, session.sharerSocketId);
+      const sessionId = session.sessionId;
+      try {
+        const offer = await hub.offer(session, id, {
+          current,
+          beforeSwitch: () => flushBeforeSwitch.get(session)?.(true),
+          signal: message => {
+            if (!current()) return;
+            const target = message.kind === 'repair' ? deps.socket.volatile : deps.socket;
+            target.emit('remote-control:quic-state', { sessionId, message });
+          },
+          deliver: input => { if (current()) relayInput({ sessionId, input }); },
+          unsafe: () => {
+            const stopped = deps.remoteControls.stop(sessionId, id);
+            if (stopped.ok) deps.emitRemoteControlStopped(stopped.value, '输入连接中断，请重新申请远程控制');
+          },
+        }, data.probes === 1);
+        if (current()) ack(offer ?? null);
+      } catch { ack(null); }
+    });
+    deps.socket.on('remote-control:quic-state', (data: { sessionId?: string; message?: RemoteInputSwitch }) => {
+      if (data?.sessionId && data.message) hub.switch(deps.socket.id, data.sessionId, data.message);
+    });
+  }
 
   deps.socket.on(
     'remote-control:stop',

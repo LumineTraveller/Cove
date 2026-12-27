@@ -105,6 +105,7 @@ beforeEach(async () => {
     emit: jest.fn((event, data, callback) => {
       if (!callback) return;
       if (event === 'ms:get-producers') callback(existing);
+      else if (event === 'ms:create-transport') callback({ iceCandidates: [{ protocol: 'udp' }] });
       else if (event === 'ms:screen-sharing-capabilities') callback({ dedicatedTransport: true });
       else if (event === 'ms:consume') {
         const respond = () => callback({ id: `consumer-${data.producerId}`, producerId: data.producerId });
@@ -770,6 +771,7 @@ function configureIceRecovery(supported = true) {
   });
   socket.emit.mockImplementation((event: string, payload: any, reply: any) => {
     if (event === 'ms:create-transport') reply({
+      iceCandidates: [{ protocol: 'udp' }],
       id: payload.direction === 'send' ? (mockNextTransports?.send ?? mockTransport).id : (mockNextTransports?.receive ?? mockReceiveTransport).id,
       ...(supported ? { iceRestart: { version: 1, sessionId: `owner-${payload.direction}` } } : {}),
     });

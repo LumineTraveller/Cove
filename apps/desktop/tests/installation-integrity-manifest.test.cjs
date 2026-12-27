@@ -45,6 +45,7 @@ function fixture(t) {
     'resources/app.asar.unpacked/node_modules/loopback-capture/build/Release/capture.node',
   ]) write(file);
   write('resources/screen-audio-loopback.exe', pe());
+  write('resources/voice-output-helper.exe', pe());
   write('resources/native-screen-capture-helper.exe', pe());
   write('resources/native-screen-handles.node', pe());
   const options = { appOutDir: root, outputDir: output, version: '2.0.3', platform: 'win32', arch: 'x64' };
@@ -123,7 +124,7 @@ test('refuses missing mandatory helpers instead of describing a partial release'
   await assert.rejects(generateInstallationIntegrity(options), /Missing required version payload/);
 });
 
-for (const native of ['screen-audio-loopback.exe', 'native-screen-capture-helper.exe', 'native-screen-handles.node']) {
+for (const native of ['voice-output-helper.exe', 'screen-audio-loopback.exe', 'native-screen-capture-helper.exe', 'native-screen-handles.node']) {
   test(`requires a Windows x64 ${native} in the packaged payload`, async t => {
     const { root, write, options } = fixture(t);
     const relative = `resources/${native}`;

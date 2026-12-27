@@ -172,6 +172,28 @@ const mobileScreenPlaybackAllowlist = new Map([
     sha256:'ee911fff29d1e0d3e34df3bc38f3feedfc015a637d5776e09d7eb03bd84624ff',
   }],
 ]);
+const crossDeviceReleaseAllowlist = new Map([
+  ['apps/desktop/electron/remote-input-helper.cs', {
+    baseSha256:'cf9283a6466a0ed9a2dda71b815cad1dd519abf0dffc3cbda8c1e9666d532cec',
+    sha256:'69097e8b781967f73186197ab9b67c31b3d128dff6f20e19252a9635c2942e2d',
+  }],
+  ['apps/mobile/android/app/src/main/java/com/covemobile/CoveNativePackage.kt', {
+    baseSha256:'1a848f79ab8f2116258dd326194a6757fe0ee87d0486af33840a7d4a3888b8c5',
+    sha256:'fc251d47c7875bf20591cba0c4006f167bad45ad187b385f41bef5a77e60c805',
+  }],
+  ['apps/mobile/android/app/src/main/java/com/covemobile/MainActivity.kt', {
+    baseSha256:'77c11567a910a58e6efb226683d736f8c8807fd775dcddff0fa156b14bc5582a',
+    sha256:'cc4abf00222d3a29341f2cd8eec2b113c7b71bbf43b1711e9652f3f57bf05b40',
+  }],
+  ['apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenModule.java', {
+    baseSha256:'824ffec1652abd6743783b194b1c1d0d86ca729dd1fc7505b97676a9322e25ff',
+    sha256:'54a6bdea41527b08fa3bf0f6cd0136d673a59ee38a857c9fea9f710f98860d7a',
+  }],
+  ['apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenRuntime.java', {
+    baseSha256:'569412acf7d25c076e9792905285561ed05c76860fec51d3199e678530ee5f17',
+    sha256:'9543ec5b8c6b702cf0311353ef6ec9bb45a2fa8ad3e8312c061b5ad5ef4e623d',
+  }],
+]);
 function applyNativeOverrides(evidence, overrides, baseCommit, allowlist) {
   assert.equal(evidence?.baseCommit,baseCommit);
   assert.ok(Array.isArray(evidence.modifiedOriginal));
@@ -327,6 +349,11 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
   assert.ok(remoteInput.reason.trim());
   assert.ok(!overrides.has(remoteInputPath));
   overrides.set(remoteInputPath,remoteInput.sha256);
+  for (const filePath of crossDeviceReleaseAllowlist.keys()) {
+    if (!overrides.has(filePath)) overrides.set(filePath,originalHashes.get(filePath));
+  }
+  applyNativeOverrides(contracts.nativeExtensionEvidence.crossDeviceRelease,overrides,
+    '1019b14d2ba6840d05d698d92a2e26a8f90a2964',crossDeviceReleaseAllowlist);
   for(const file of contracts.native){
     const buffer=fs.readFileSync(path.join(root,file.path));
     let content=file.path.endsWith('.wasm')?buffer:buffer.toString('utf8').replace(/\r\n/g,'\n');

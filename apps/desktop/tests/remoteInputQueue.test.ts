@@ -19,6 +19,29 @@ function queueHarness(t: TestContext, ready = true) {
   return { queue, writer, writes, failures, advance(ms: number) { now += ms; t.mock.timers.tick(ms); } };
 }
 
+test('touch moves coalesce between edges and an interrupted hold cannot restart on resume', t => {
+  const { queue, writes } = queueHarness(t);
+  const finger = { id: 1, x: .3, y: .4 };
+  const send = (phase: 'start' | 'move' | 'end', ...contacts: typeof finger[]) =>
+    queue.enqueue({ type: 'touch', phase, contacts });
+  send('start', finger);
+  send('move', finger);
+  send('move', { ...finger, x: .6 });
+  send('start', finger, { ...finger, id: 2 });
+  send('end', finger);
+  for (let i = 1; i <= 4; i++) queue.acknowledge(i);
+  assert.deepEqual(writes.map(row => row.phase), ['start', 'move', 'start', 'end']);
+  assert.equal(writes[1].contacts[0].x, .6);
+  queue.setDesktopPaused(true);
+  queue.setDesktopPaused(false);
+  send('move', finger);
+  send('end');
+  send('move', finger);
+  assert.equal(writes.length, 4);
+  send('start', finger);
+  assert.equal(writes.length, 5);
+});
+
 test('queue waits for helper readiness, coalesces only adjacent moves and preserves edge order', t => {
   const h = queueHarness(t, false);
   h.queue.enqueue({ type: 'pointer', x: 0.1, y: 0.1 });

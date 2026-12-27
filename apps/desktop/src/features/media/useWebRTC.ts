@@ -40,13 +40,14 @@ import { Device } from 'mediasoup-client';
 import { DisconnectGrace } from '../connection/disconnectGrace';
 
 import { shouldResetVoiceForTransportState } from './voice/voiceTransportPolicy';
-import { syncMicrophoneMute } from './microphone/microphoneProcessing';
+import { syncMicrophoneMute, type ProcessedMicrophone } from './microphone/microphoneProcessing';
 import { type MicrophoneNoiseMode } from './microphone/microphoneCandidate';
 
 import { VoiceMember } from '../../types';
 import {
   AUDIO_INPUT_DEVICE_KEY,
   AUDIO_OUTPUT_DEVICE_KEY,
+  DEFAULT_MICROPHONE_NOISE_MODE,
   AudioDeviceOption,
   createRemoteAudioOutput,
   isMemberVoiceAudio,
@@ -141,10 +142,8 @@ export function useWebRTC(socket: Socket, roomId: string) {
   const [audioDevicesRefreshing, setAudioDevicesRefreshing] = useState(false);
   const [audioInputSwitching, setAudioInputSwitching] = useState(false);
   const [audioDeviceError, setAudioDeviceError] = useState<string | null>(null);
-  // RNNoise is the default and is deliberately not persisted. Restarting the
-  // app starts with RNNoise again; an unavailable model falls back to system
-  // processing through acquireMicrophoneCandidate.
-  const [microphoneNoiseMode, setMicrophoneNoiseMode] = useState<MicrophoneNoiseMode>('rnnoise');
+  const [microphoneNoiseMode, setMicrophoneNoiseMode] =
+    useState<MicrophoneNoiseMode>(DEFAULT_MICROPHONE_NOISE_MODE);
   const [microphoneNoiseSwitching, setMicrophoneNoiseSwitching] = useState(false);
   const [microphoneNoiseError, setMicrophoneNoiseError] = useState<string | null>(null);
 
@@ -188,7 +187,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
       ...context, key, isActive: () => voiceSessionActiveRef.current,
       onFailure: onFailure ?? (reason => {
         resetVoiceRef.current(true, `ice-${key}-${reason}`);
-        setAudioDeviceError('媒体通路恢复失败，可重新加入语音，无需重连服务器');
+        setAudioDeviceError('媒体连接恢复失败，请检查网络和服务器的 UDP 媒体端口后重新加入语音。');
       }),
     }, state)) {
       connectionGrace.current.recover(key);
@@ -204,7 +203,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
         recoveryDiagnostics.current.record('legacy-transport-fallback', { key, reason: 'MEDIA_TIMEOUT' });
         if (onFailure) { onFailure('MEDIA_TIMEOUT'); return; }
         resetVoiceRef.current(true, `media-${key}-timeout`);
-        setAudioDeviceError('语音连接中断超过 5 秒，可直接重新加入语音，无需重连服务器');
+        setAudioDeviceError('语音连接中断超过 5 秒，请检查 UDP 网络后重新加入语音。');
       });
     } else {
       if (state !== 'connected') recoveryDiagnostics.current.record('legacy-transport-cancelled', { key });
@@ -253,12 +252,12 @@ export function useWebRTC(socket: Socket, roomId: string) {
   const screenStreams = useRef<Map<string, MediaStream>>(new Map());
   const localAudioRef = useRef<MediaStream | null>(null);
   const rawAudioRef = useRef<MediaStream | null>(null);
-  const micProcessingContext = useRef<AudioContext | null>(null);
-  const micProcessingGain = useRef<GainNode | null>(null);
+  const micProcessingContext = useRef<ProcessedMicrophone['context']>(null);
+  const micProcessingGain = useRef<ProcessedMicrophone['gain']>(null);
   const micProcessingRecoveryBusy = useRef(false);
   const recoverMicrophoneProcessingRef = useRef<() => void>(() => {});
   const microphoneVolumeRef = useRef(microphoneVolume);
-  const microphoneNoiseModeRef = useRef<MicrophoneNoiseMode>('rnnoise');
+  const microphoneNoiseModeRef = useRef<MicrophoneNoiseMode>(microphoneNoiseMode);
   const microphoneNoiseBusyRef = useRef(false);
   const rnnoiseFailureRef = useRef<() => void>(() => {});
   const masterOutputVolumeRef = useRef(masterOutputVolume);
@@ -1119,6 +1118,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
     void selectMicrophoneNoiseMode('system');
   };
   const { joinVoice, leaveVoice, refreshAudioConnection, toggleMute } = useVoiceSession({
+    audioCtxRef,
     get voiceSessionActiveRef() {
       return voiceSessionActiveRef;
     },

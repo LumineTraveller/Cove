@@ -18,7 +18,7 @@ type QueuedFrame = ReceivedFrame & { close(): void };
 const scope = globalThis as unknown as {
   onmessage: (event: MessageEvent<PresentationInput | FasterInput | { goalMs: number } | 'original' | 'stop' | number>) => void;
   postMessage(message: 'ready' | 'timed' | 'native' | 'error' | 'closed' | 'resync-failed' |
-    { heldMs: number; sampledAt: number }): void;
+    { heldMs: number; sampledAt: number; highRate: boolean }): void;
 };
 
 scope.onmessage = ({ data }) => {
@@ -27,7 +27,8 @@ scope.onmessage = ({ data }) => {
   const writer = data.output.getWriter();
   const { outputDelayMs, directAudio } = data;
   let deviceGoalMs = data.deviceGoalMs;
-  const cadence = new ScreenFrameCadence<VideoFrame>(deviceGoalMs ?? screenAudioTargetMs(outputDelayMs));
+  const cadence = new ScreenFrameCadence<VideoFrame>(deviceGoalMs ?? screenAudioTargetMs(outputDelayMs),
+    data.observeQueue && !directAudio ? 20 : 0);
   const admitted = data.observeQueue ? new WeakMap<VideoFrame, number>() : undefined;
   const residence: number[] = [];
   let reported = -Infinity;
@@ -44,6 +45,7 @@ scope.onmessage = ({ data }) => {
   let active = false;
   let lastTick = performance.now();
   let previousTick = 0;
+  let lastPrimary = -Infinity;
   let refreshMs = 1_000 / 60;
   let lastWrite = lastTick;
   let windowStart = lastTick;
@@ -135,7 +137,7 @@ scope.onmessage = ({ data }) => {
         residence.push(now - entered);
         if (residence.length === 5) {
           const heldMs = residence.sort((a, b) => a - b)[2];
-          scope.postMessage({ heldMs, sampledAt: performance.timeOrigin + now });
+          scope.postMessage({ heldMs, sampledAt: performance.timeOrigin + now, highRate: active });
           residence.length = 0;
           reported = now;
         }
@@ -172,8 +174,11 @@ scope.onmessage = ({ data }) => {
   function checkRefresh() {
     alarm = undefined;
     if (!started || !active || recovery || disposed) return;
-    if (!writing) {
-      const frame = cadence.takeOverdue(performance.now(), lastTick, lastWrite);
+    // A fast display may have a refresh callback queued on the same turn.
+    // Intervene only after it misses its measured refresh interval.
+    const now = performance.now();
+    if (!writing && (refreshMs > 5.8 || now - lastTick > refreshMs * 1.4)) {
+      const frame = cadence.takeOverdue(now, lastTick, lastWrite);
       if (frame) void present(frame);
     }
     // A normal 120 Hz refresh usually beats its alarm by 1–2 ms. In that
@@ -199,8 +204,10 @@ scope.onmessage = ({ data }) => {
       local = undefined;
       scope.postMessage('native');
     }
-    if (recovery && recovery.selected && lastTick - recovery.last >
-        (recovery.queue instanceof ScreenTimedFrames ? 320 : 140)) {
+    // A shared network interruption stops both decoders. Swapping then
+    // would request another keyframe on the same recovering uplink.
+    if (recovery?.selected && inputRate.shouldRestore(lastTick, recovery.last, lastPrimary,
+        recovery.queue instanceof ScreenTimedFrames)) {
       restore();
       scope.postMessage('resync-failed');
     }
@@ -232,7 +239,7 @@ scope.onmessage = ({ data }) => {
       const { done, value } = await reader.read();
       if (done) { fail(); return; }
       if (disposed) { value.close(); return; }
-      const now = performance.now();
+      const now = lastPrimary = performance.now();
       if ((active || local || recovery?.selected) && writing && now - lastWrite > 300) {
         // A stuck generated track must not mask a healthy incoming stream.
         value.close();
@@ -247,6 +254,11 @@ scope.onmessage = ({ data }) => {
       if (elapsed >= 500 || now - lastTick > 100) {
         // A stalled native jitter buffer must not evict a healthy replacement.
         // Count either stream, never sum the same pictures twice.
+        if (inputRate.preferPrimary(frames, recovery?.arrivals ?? 0, elapsed,
+            !!recovery?.selected && recovery.queue instanceof ScreenFrameCadence)) {
+          restore();
+          scope.postMessage('resync-failed');
+        }
         const received = recovery?.selected ? Math.max(frames, recovery.arrivals) : frames;
         if (recovery) recovery.arrivals = 0;
         const highRate = inputRate.highRate(received, elapsed, now - lastTick <= 100 &&

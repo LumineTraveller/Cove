@@ -20,7 +20,7 @@ import { Producer } from '../desktopMediaSupport';
 
 export interface useMicrophoneControlsDependencies {
   readonly microphoneVolumeRef: import('react').MutableRefObject<number>;
-  readonly micProcessingContext: import('react').MutableRefObject<AudioContext | null>;
+  readonly micProcessingContext: import('react').MutableRefObject<ProcessedMicrophone['context']>;
   readonly rnnoiseFailureRef: import('react').MutableRefObject<() => void>;
   readonly microphoneNoiseModeRef: import('react').MutableRefObject<MicrophoneNoiseMode>;
   readonly audioProducer: import('react').MutableRefObject<Producer | null>;
@@ -29,7 +29,7 @@ export interface useMicrophoneControlsDependencies {
   readonly forceMutedRef: import('react').MutableRefObject<boolean>;
   readonly rawAudioRef: import('react').MutableRefObject<MediaStream | null>;
   readonly localAudioRef: import('react').MutableRefObject<MediaStream | null>;
-  readonly micProcessingGain: import('react').MutableRefObject<GainNode | null>;
+  readonly micProcessingGain: import('react').MutableRefObject<ProcessedMicrophone['gain']>;
   readonly setMicrophoneNoiseMode: import('react').Dispatch<
     import('react').SetStateAction<MicrophoneNoiseMode>
   >;
@@ -74,8 +74,25 @@ export function useMicrophoneControls(deps: useMicrophoneControlsDependencies) {
   const createProcessedMicStream = useCallback(
     async (
       rawStream: MediaStream,
-      mode: MicrophoneNoiseMode = 'rnnoise',
+      mode: MicrophoneNoiseMode,
+      useCaptureClock = true,
     ): Promise<ProcessedMicrophone> => {
+      if (useCaptureClock) {
+        const realtime = await import('./realtimeMicrophone').then(module =>
+          module.createRealtimeMicrophone(
+            rawStream, mode, deps.microphoneVolumeRef.current,
+            owner => {
+              if (deps.micProcessingContext.current !== owner) return;
+              deps.micProcessingGain.current = null;
+              deps.recoverMicrophoneProcessingRef.current();
+            },
+          ),
+        ).catch(() => undefined);
+        if (realtime?.gain) {
+          setMicrophoneGain(realtime.gain, deps.microphoneVolumeRef.current);
+          return realtime;
+        }
+      }
       if (mode === 'rnnoise') {
         const { createRnnoiseMicrophone } = await import('./rnnoiseMicrophone');
         const processed = await createRnnoiseMicrophone(
@@ -105,7 +122,7 @@ export function useMicrophoneControls(deps: useMicrophoneControlsDependencies) {
   );
 
   const requestMicrophone = useCallback(
-    (deviceId: string, mode: MicrophoneNoiseMode = 'rnnoise') =>
+    (deviceId: string, mode: MicrophoneNoiseMode) =>
       requestEchoCancelledMicrophone(deviceId, mode),
     [],
   );
@@ -233,15 +250,16 @@ export function useMicrophoneControls(deps: useMicrophoneControlsDependencies) {
     let committed = false;
     deps.micProcessingRecoveryBusy.current = true;
     try {
-      processed = await createProcessedMicStream(rawStream, deps.microphoneNoiseModeRef.current);
+      processed = await createProcessedMicStream(rawStream, deps.microphoneNoiseModeRef.current, false);
       ensureCurrent();
       const nextTrack = processed.stream.getAudioTracks()[0];
-      if (
-        !processed.gain ||
-        processed.stream === rawStream ||
-        !nextTrack ||
-        nextTrack.readyState !== 'live'
-      )
+      // If both processors fail, system capture already has native AEC/NS.
+      // An RNNoise input does not, so it must never be published directly.
+      const systemFallback = processed.stream === rawStream &&
+        deps.microphoneNoiseModeRef.current === 'system' &&
+        deps.localAudioRef.current !== rawStream;
+      if (!nextTrack || nextTrack.readyState !== 'live' ||
+          (!systemFallback && (!processed.gain || processed.stream === rawStream)))
         throw new Error('发送音量处理链仍不可用');
 
       nextTrack.enabled =
@@ -276,9 +294,12 @@ export function useMicrophoneControls(deps: useMicrophoneControlsDependencies) {
       } catch (error) {
         console.warn('[mic] 音量处理已恢复，但电平显示未能刷新', error);
       }
-      console.info('[mic] 已将上行音轨恢复为可调音量处理链');
+      console.info(systemFallback ? '[mic] 已恢复系统降噪音轨' : '[mic] 已恢复麦克风音量控制');
     } catch (error) {
-      console.warn('[mic] 无法恢复发送音量处理链，继续使用当前音轨', error);
+      if (deps.audioProducer.current === producer && deps.rawAudioRef.current === rawStream &&
+          !producer.closed && deps.microphoneNoiseModeRef.current === 'rnnoise')
+        deps.rnnoiseFailureRef.current();
+      console.warn('[mic] 无法恢复发送音量处理链', error);
     } finally {
       if (!committed) {
         if (processed && processed.stream !== rawStream)

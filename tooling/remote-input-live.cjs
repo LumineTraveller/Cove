@@ -32,7 +32,9 @@ app.whenReady().then(async()=>{
     emitRemoteRequestCancelled:()=>{},emitRemoteControlStopped:(s,reason)=>{relay.to(s.controllerSocketId).emit('remote-control:stopped',{sessionId:s.sessionId,reason});relay.to(s.sharerSocketId).emit('remote-control:stopped',{sessionId:s.sessionId,reason});}});
    socket.on('remote-control:input',({input})=>journal.push({stage:'server',at:stamp(),...input}));
    socket.on('probe:ready',role=>{roles.set(role,socket.id);if(roles.size===2){const request=registry.createRequest('owned',roles.get('controller'),roles.get('sharer'));const accepted=registry.respond(request.value.requestId,roles.get('sharer'),true);const session=accepted.value.session;
-    for(const r of ['sharer','controller'])relay.to(roles.get(r)).emit('remote-control:started',{sessionId:session.sessionId,roomId:'owned',role:r});resolveStarted();}});
+    const approval={requestId:request.value.requestId,controllerSocketId:roles.get('controller')};
+    relay.to(roles.get('sharer')).emit('probe:approval',approval);
+    for(const r of ['sharer','controller'])relay.to(roles.get(r)).emit('remote-control:started',{sessionId:session.sessionId,roomId:'owned',role:r,...approval});resolveStarted();}});
   });
   sharer=new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false,preload:path.join(__dirname,'remote-input-live-preload.cjs')}});
   control=new BrowserWindow({x:20,y:40,width:480,height:300,frame:false,show:!process.env.COVE_LIVE_OFFSCREEN_FPS,webPreferences:{backgroundThrottling:false,offscreen:!!process.env.COVE_LIVE_OFFSCREEN_FPS}});

@@ -46,7 +46,14 @@ internal static class RemoteInputHelper
         public ushort wVk; public ushort wScan; public uint dwFlags;
         public uint time; public UIntPtr dwExtraInfo;
     }
+    private sealed class Finger {
+        public int id { get; set; }
+        public double x { get; set; }
+        public double y { get; set; }
+    }
     private sealed class Message {
+        public string phase { get; set; }
+        public Finger[] contacts { get; set; }
         public long seq { get; set; }
         public string type { get; set; }
         public double x { get; set; }
@@ -334,10 +341,141 @@ internal static class RemoteInputHelper
         Inject(input);
     }
 
+    // All fingers in a single InjectTouchInput call form one Windows frame.
+    // Reuse a finger's Android pointer id across index reordering, starting at 1.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINTER_INFO {
+        public uint pointerType, pointerId, frameId, pointerFlags;
+        public IntPtr sourceDevice, hwndTarget;
+        public POINT ptPixelLocation, ptHimetricLocation, ptPixelLocationRaw, ptHimetricLocationRaw;
+        public uint dwTime, historyCount;
+        public int inputData;
+        public uint dwKeyStates;
+        public ulong performanceCount;
+        public uint buttonChangeType;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINTER_TOUCH_INFO {
+        public POINTER_INFO pointerInfo;
+        public uint touchFlags, touchMask;
+        public RECT rcContact, rcContactRaw;
+        public uint orientation, pressure;
+    }
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool InitializeTouchInjection(uint count, uint mode);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool InjectTouchInput(uint count, [In] POINTER_TOUCH_INFO[] contacts);
+
+    private const uint InContact = 0x0002 | 0x0004; // INRANGE | INCONTACT
+    private const uint TouchDown = InContact | 0x10000;
+    private const uint TouchUpdate = InContact | 0x20000;
+    private const uint TouchUp = 0x40000;
+    private const uint TouchCancel = TouchUp | 0x8000;
+    private const int TouchTimeoutMs = 700;
+    private static readonly Stopwatch TouchClock = Stopwatch.StartNew();
+    private static long LastTouch, LastFrame;
+    private static int TouchWidth, TouchHeight;
+    private static bool TouchReady;
+    private static Dictionary<int, POINT> Fingers = new Dictionary<int, POINT>();
+
+    private static POINTER_TOUCH_INFO Contact(int id, POINT point, uint flags) {
+        return new POINTER_TOUCH_INFO {
+            pointerInfo = new POINTER_INFO {
+                pointerType = 2, pointerId = (uint)(id + 1), pointerFlags = flags, ptPixelLocation = point,
+            },
+            touchMask = 1, // TOUCH_MASK_CONTACTAREA
+            rcContact = new RECT {
+                left = Math.Max(0, point.x - 2), top = Math.Max(0, point.y - 2),
+                right = Math.Min(TouchWidth, point.x + 3), bottom = Math.Min(TouchHeight, point.y + 3),
+            },
+        };
+    }
+
+    private static void TouchFrame(Dictionary<int, POINT> next, bool cancel) {
+        if (!TouchReady) {
+            if (!InitializeTouchInjection(10, 1)) throw new InputRejected(Marshal.GetLastWin32Error(), false);
+            TouchReady = true;
+        }
+        var frame = new List<POINTER_TOUCH_INFO>(10);
+        foreach (var finger in Fingers) {
+            POINT point;
+            // UP must use the exact pixel in the preceding injected frame.
+            if (next.TryGetValue(finger.Key, out point))
+                frame.Add(Contact(finger.Key, point, TouchUpdate));
+            else frame.Add(Contact(finger.Key, finger.Value, cancel ? TouchCancel : TouchUp));
+        }
+        foreach (var finger in next) {
+            if (!Fingers.ContainsKey(finger.Key)) frame.Add(Contact(finger.Key, finger.Value, TouchDown));
+        }
+        if (frame.Count == 0 || frame.Count > 10) return;
+        var contacts = frame.ToArray();
+        for (int attempt = 0; ; attempt++) {
+            if (InjectTouchInput((uint)contacts.Length, contacts)) break;
+            int error = Marshal.GetLastWin32Error();
+            // Windows timestamps successive frames in 0.1 ms buckets.
+            if (error == 21 && attempt < 2) { Thread.Sleep(1); continue; } // ERROR_NOT_READY
+            if (error == 87) Fingers.Clear(); // Windows cancelled the whole sequence.
+            if (cancel && error == 87) return;
+            throw new InputRejected(error, IsHigherIntegrityWindow(WindowFromPoint(contacts[0].pointerInfo.ptPixelLocation)));
+        }
+        LastFrame = TouchClock.ElapsedMilliseconds;
+        Fingers = next;
+    }
+
+    private static void CancelTouches() {
+        if (Fingers.Count != 0) TouchFrame(new Dictionary<int, POINT>(), true);
+    }
+
+    private static void MaintainTouches() {
+        if (Fingers.Count == 0) return;
+        // Windows cancels all contacts on display change; never start a new
+        // gesture from the middle of a drag on the resized screen.
+        if (TouchWidth != GetSystemMetrics(0) || TouchHeight != GetSystemMetrics(1)) {
+            Fingers.Clear();
+            return;
+        }
+        long now = TouchClock.ElapsedMilliseconds;
+        if (LocalMouseActive() || now - LastTouch >= TouchTimeoutMs) CancelTouches();
+        else if (now - LastFrame >= 40) TouchFrame(Fingers, false);
+    }
+
+    private static void Touch(Message message) {
+        if (message.phase == "cancel" || LocalMouseActive()) {
+            CancelTouches();
+            return;
+        }
+        if (message.contacts == null || message.contacts.Length > 10) return;
+        if (Fingers.Count == 0) {
+            if (message.phase != "start" || message.contacts.Length != 1) return;
+            TouchWidth = GetSystemMetrics(0);
+            TouchHeight = GetSystemMetrics(1);
+        }
+        var next = new Dictionary<int, POINT>();
+        int added = 0;
+        foreach (var c in message.contacts) {
+            if (c == null || c.id < 0 || c.id > 31 || next.ContainsKey(c.id) ||
+                !(c.x >= 0 && c.x <= 1 && c.y >= 0 && c.y <= 1)) return;
+            if (!Fingers.ContainsKey(c.id)) added++;
+            next.Add(c.id, ScreenPoint(c.x, c.y));
+        }
+        int removed = Fingers.Count + added - next.Count;
+        if (!(message.phase == "start" && added == 1 && removed == 0) &&
+            !(message.phase == "move" && added == 0 && removed == 0) &&
+            !(message.phase == "end" && added == 0 && removed > 0)) return;
+        TouchFrame(next, false);
+        LastTouch = LastFrame;
+    }
+
     private static bool Suppressed;
     private static void Handle(Message message) {
         Suppressed = false;
         if (message == null || String.IsNullOrEmpty(message.type)) return;
+        if (message.type == "touch") {
+            Touch(message);
+            return;
+        }
         var isMouse = message.type == "pointer" || message.type == "button" || message.type == "wheel";
         if (isMouse && LocalMouseActive()) {
             Suppressed = true;
@@ -403,6 +541,8 @@ internal static class RemoteInputHelper
     private static void ReleaseAll() {
         PendingMinimize = IntPtr.Zero;
         Exception failure = null;
+        try { CancelTouches(); }
+        catch (Exception error) { failure = error; }
         foreach (var key in new List<ushort>(PressedKeys)) {
             try { InjectKey(key, false); PressedKeys.Remove(key); }
             catch (Exception error) { if (failure == null) failure = error; }
@@ -456,6 +596,14 @@ internal static class RemoteInputHelper
                     }
                 }
             }
+            if (!paused && Fingers.Count != 0) {
+                try { MaintainTouches(); }
+                catch (InputRejected) {
+                    if (InputDesktopIsActive()) throw;
+                    paused = true;
+                    ReportDesktopPause(true);
+                }
+            }
             if (!received) continue;
             var before = diagnostic ? Stopwatch.GetTimestamp() : 0;
             Suppressed = suppress || paused;
@@ -479,7 +627,59 @@ internal static class RemoteInputHelper
         }
     }
 
+    // A separate, local-only startup mode. Never accept an executable, verb or
+    // command line from a room, the renderer or the input stream.
+    private static string CoveAccess() {
+        var level = IntegrityLevel(GetCurrentProcess());
+        if (!level.HasValue) return "unavailable";
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            return admin && level.Value >= 0x3000 ? "administrator" : "standard";
+        }
+    }
+
+    private static string LocalCoveAction(string[] args) {
+        try {
+            if (args.Length == 1 && args[0] == "--cove-admin-status") return CoveAccess();
+            int ownerId;
+            if (args.Length != 2 || args[0] != "--cove-admin-reopen" ||
+                !Int32.TryParse(args[1], out ownerId) || ownerId <= 0 || CoveAccess() != "standard")
+                return "unavailable";
+            var resources = new System.IO.DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+            if (resources.Parent == null || !String.Equals(resources.Name, "resources", StringComparison.OrdinalIgnoreCase) ||
+                !System.IO.File.Exists(System.IO.Path.Combine(resources.FullName, "app.asar"))) return "unavailable";
+            string directory = resources.Parent.FullName;
+            string executable = System.IO.Path.Combine(directory, "Cove.exe");
+            if (!System.IO.File.Exists(executable) ||
+                (System.IO.File.GetAttributes(executable) & System.IO.FileAttributes.ReparsePoint) != 0)
+                return "unavailable";
+            using (var owner = Process.GetProcessById(ownerId)) {
+                if (!String.Equals(owner.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase) ||
+                    owner.SessionId != Process.GetCurrentProcess().SessionId || owner.HasExited) return "unavailable";
+                var start = new ProcessStartInfo {
+                    FileName = executable,
+                    WorkingDirectory = directory,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    Arguments = "--cove-wait-for-process=" + ownerId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                };
+                using (var child = Process.Start(start)) {
+                    if (child == null || child.WaitForExit(600)) return "failed";
+                    return "started";
+                }
+            }
+        } catch (Win32Exception error) {
+            return error.NativeErrorCode == 1223 ? "cancelled" : "failed";
+        } catch (Exception) {
+            return "failed";
+        }
+    }
+
     public static void Main(string[] args) {
+        if (args.Length > 0 && args[0].StartsWith("--cove-admin-", StringComparison.Ordinal)) {
+            Console.WriteLine(LocalCoveAction(args));
+            return;
+        }
         // Absolute SendInput addresses physical primary-screen pixels. Keep
         // caption hit-testing and diagnostic cursor coordinates in that space.
         SetProcessDPIAware();

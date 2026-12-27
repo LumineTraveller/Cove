@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   applyAudioElementOutput,
   createPlaybackContext,
+  primeWindowsPlayback,
   createRemoteAudioOutput,
   isMemberVoiceAudio,
   createMicrophoneConstraints,
@@ -11,6 +12,52 @@ import {
   resolvedSinkId,
   toAudioDeviceOptions,
 } from '../src/features/media/audio/audioDevices';
+
+test('Windows primes only a cold default playback device, with silence and a bounded lifetime', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const starts: number[] = [];
+  let closes = 0, disconnected = 0, fail = false;
+  class Context {
+    readonly destination = {};
+    createConstantSource() {
+      const offset = { value: 1 };
+      return {
+        offset, connect: (sink: unknown) => assert.equal(sink, this.destination),
+        start: () => starts.push(offset.value),
+        stop() {}, disconnect() { ++disconnected; },
+      };
+    }
+    async resume() { if (fail) throw Error('endpoint unavailable'); }
+    async close() { ++closes; }
+  }
+  const host = { AudioContext: Context, coveVoiceOutput: undefined as undefined | object };
+  Object.defineProperty(globalThis, 'window', { value: host, configurable: true });
+  assert.equal(primeWindowsPlayback('default', null), undefined);
+  host.coveVoiceOutput = {};
+  assert.equal(primeWindowsPlayback('headset', null), undefined);
+  assert.equal(primeWindowsPlayback('default', { state: 'running' } as AudioContext), undefined);
+  assert.deepEqual(starts, []);
+  const cancel = primeWindowsPlayback('default', null)!;
+  assert.deepEqual(starts, [0]);
+  t.mock.timers.tick(2000);
+  assert.equal(closes, 0);
+  t.mock.timers.tick(600);
+  cancel();
+  assert.equal(closes, 1);
+  primeWindowsPlayback('default', null)!();
+  assert.equal(closes, 2);
+  fail = true;
+  primeWindowsPlayback('default', null);
+  await Promise.resolve();
+  assert.equal(closes, 3);
+  assert.equal(disconnected, 3);
+  assert.deepEqual(starts, [0, 0, 0]);
+});
 
 test('the adaptive mix uses the Opus clock without changing output devices or requiring a 48 kHz device', () => {
   const attempts: (AudioContextOptions | undefined)[] = [];
@@ -34,11 +81,12 @@ test('the adaptive mix uses the Opus clock without changing output devices or re
   assert.deepEqual(attempts, [{ sampleRate: 48000, latencyHint: 'interactive' }, undefined]);
 });
 
-test('default microphone constraints use RNNoise on the Windows system device', () => {
+test('default microphone constraints request one low-latency capture period for RNNoise', () => {
   const constraints = createMicrophoneConstraints(DEFAULT_AUDIO_DEVICE_ID);
   assert.equal(constraints.deviceId, undefined);
   assert.deepEqual(constraints.echoCancellation, { exact: 'all' });
   assert.equal(constraints.noiseSuppression, false);
+  assert.deepEqual(constraints.latency, { ideal: .01 });
   assert.equal(constraints.autoGainControl, true);
   assert.equal(constraints.channelCount, 1);
 });

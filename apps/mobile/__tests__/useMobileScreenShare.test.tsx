@@ -1,5 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { createTransportIceRecovery, type TransportIceRecovery } from '@cove/client-core';
+import { configureScreenSender, rememberScreenRouter, screenSenderCodecs } from '../src/features/media/screen/mobileScreenEncoding';
 import {
   screenCodecCandidates,
   useMobileScreenShare,
@@ -25,7 +26,7 @@ jest.mock('../src/features/media/screen/screenSharing', () => ({
   createPlaybackAudio: (sessionId: string) => mockCreatePlayback(sessionId),
   releaseScreenVideo: (sessionId: string) => mockReleaseScreenVideo(sessionId),
   getScreenEncoderCapabilities: () => mockGetEncoderCapabilities(),
-  prepareScreenVideo: () => mockPrepareScreenVideo(),
+  prepareScreenVideo: (...args: (number | boolean)[]) => mockPrepareScreenVideo(...args),
   waitForScreenTransportClosed: (sessionId: string) =>
     mockWaitForTransportClosed(sessionId),
   onScreenEncoderError: (callback: any) => {
@@ -152,6 +153,7 @@ beforeEach(async () => {
         callback({ dedicatedTransport: true, publicationContinuity: true });
       else if (name === 'ms:create-transport')
         callback({
+          iceCandidates: [{ protocol: 'tcp' }, { protocol: 'udp' }],
           id:
             ++allocations === 1
               ? 'screen-transport'
@@ -175,11 +177,142 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
+test('only a phone control opt-in requests the full default display', async () => {
+  await act(async () => { expect(await share.startScreenShare(false, 1, true)).toBe(true); });
+  expect(mockGetDisplayMedia).toHaveBeenCalledWith({
+    android: { createConfigForDefaultDisplay: true, resolutionScale: 1 },
+  });
+});
+
+test('the projection factory may send AVC even when camera and receiver codecs differ', async () => {
+  const avc = { mimeType: 'video/H264', preferredPayloadType: 102, clockRate: 90000, kind: 'video' as const,
+    parameters: { 'profile-level-id': '42e01f', 'packetization-mode': 1, 'level-asymmetry-allowed': 1 } };
+  const vp8 = { mimeType: 'video/VP8', preferredPayloadType: 96, clockRate: 90000, kind: 'video' as const };
+  device.current.sendRtpCapabilities = { codecs: [vp8] };
+  device.current.rtpCapabilities = { codecs: [{ mimeType: 'video/VP9' }] };
+  rememberScreenRouter(device.current, { codecs: [avc, vp8] });
+  mockGetEncoderCapabilities.mockResolvedValue({
+    h264Hardware: false, h264Software: true, h264HardwareProfiles: [], codecs: ['vp8'],
+  });
+  Object.assign(screen.getVideoTracks()[0], { getSettings: () => ({ width: 1264, height: 2780 }) });
+  await act(async () => { expect(await share.startScreenShare(false, 1)).toBe(true); });
+  expect(producers[0].options.codec).toBe(avc);
+  expect(share.collectScreenEncodingDiagnostics()?.selectionReason).toBe('software-h264');
+  expect(device.current.sendRtpCapabilities.codecs).toEqual([vp8]);
+  expect(screenSenderCodecs(device.current, false)).toEqual([vp8]);
+  expect(screenSenderCodecs({ ...device.current }, true)).toEqual([vp8]);
+  rememberScreenRouter(device.current, { codecs: [vp8] });
+  expect(screenSenderCodecs(device.current, true)).toEqual([vp8]);
+});
+
+test('software preference reaches the projection factory and wins over both AVC and AV1 hardware', async () => {
+  const avc = { mimeType: 'video/H264', preferredPayloadType: 102, kind: 'video' as const, clockRate: 90000,
+    parameters: { 'profile-level-id': '42e01f', 'packetization-mode': 1 } };
+  device.current.sendRtpCapabilities = { codecs: [{ mimeType: 'video/AV1' }, avc] };
+  rememberScreenRouter(device.current, { codecs: [avc] });
+  Object.assign(screen.getVideoTracks()[0], { getSettings: () => ({ width: 1264, height: 2780 }) });
+  mockGetEncoderCapabilities.mockResolvedValue({
+    h264Hardware: true, h264Software: true, h264HardwareProfiles: ['42e01f'], codecs: ['h264', 'av1'],
+  });
+  mockPrepareScreenVideo.mockResolvedValue({ sessionId: 'playback1', surfaceCodecs: ['av1'], softwareAvc: true });
+  await act(async () => { expect(await share.startScreenShare(true, 1, false, true)).toBe(true); });
+  expect(mockPrepareScreenVideo).toHaveBeenCalledWith(1264, 2780, true);
+  expect(producers[0].options.codec).toBe(avc);
+  expect(share.collectScreenEncodingDiagnostics()?.selectionReason).toBe('software-h264');
+  expect(share.canPreferSoftwareAvc).toBe(true);
+  expect(producers[1].options.streamId).toBe(producers[0].options.streamId);
+});
+
+test('an unsupported projection size cannot select an AVC format absent from the camera factory', async () => {
+  const avc = { mimeType: 'video/H264', preferredPayloadType: 102, kind: 'video' as const, clockRate: 90000,
+    parameters: { 'profile-level-id': '42e01f', 'packetization-mode': 1 } };
+  const vp8 = { mimeType: 'video/VP8' };
+  device.current.sendRtpCapabilities = { codecs: [vp8] };
+  rememberScreenRouter(device.current, { codecs: [avc] });
+  mockGetEncoderCapabilities.mockResolvedValue({
+    h264Hardware: true, h264Software: true, h264HardwareProfiles: ['42e01f'], codecs: ['h264', 'vp8'],
+  });
+  mockPrepareScreenVideo.mockResolvedValue({ sessionId: 'playback1', softwareAvc: false });
+  await act(async () => { expect(await share.startScreenShare(false, 1, false, true)).toBe(true); });
+  expect(producers[0].options.codec).toBe(vp8);
+});
+
+test('AVC software requires the supported packetization profile and defaults to accelerated surfaces', () => {
+  const avc = { mimeType: 'video/H264', preferredPayloadType: 102, kind: 'video' as const, clockRate: 90000,
+    parameters: { 'profile-level-id': '42e01f', 'packetization-mode': 1 } };
+  const av1 = { mimeType: 'video/AV1', preferredPayloadType: 103, kind: 'video' as const, clockRate: 90000 };
+  const caps = { h264Hardware: false, h264Software: true, h264HardwareProfiles: [], codecs: ['av1'] };
+  const dims = { width: 1264, height: 2780 };
+  expect(screenCodecCandidates([av1, avc], caps, dims, ['av1']).codecs).toEqual([av1, avc]);
+  expect(screenCodecCandidates([av1, avc], caps, dims, ['av1'], true).codecs).toEqual([avc, av1]);
+  expect(screenCodecCandidates([av1, avc], { ...caps, h264Software: false }, dims, ['av1'], true).codecs).toEqual([av1]);
+  expect(screenCodecCandidates([av1, avc], caps, dims, []).codecs).toEqual([avc, av1]);
+  expect(screenCodecCandidates([av1, avc], { ...caps, h264Hardware: true,
+    h264HardwareProfiles: ['42e01f'] }, dims, ['av1']).codecs).toEqual([avc, av1]);
+  for (const parameters of [
+    { 'profile-level-id': '640c1f', 'packetization-mode': 1 },
+    { 'profile-level-id': '42e01f', 'packetization-mode': 0 },
+  ]) {
+    expect(screenCodecCandidates([av1, { ...avc, parameters }], caps, dims).codecs).toEqual([av1]);
+  }
+});
+
+test('original portrait screens pick AV1 before software VP8 and apply a single full-size encoding', async () => {
+  const dimensions = { width: 1264, height: 2780 };
+  Object.assign(screen.getVideoTracks()[0], { getSettings: () => dimensions });
+  mockGetEncoderCapabilities.mockResolvedValue({
+    h264Hardware: false, h264HardwareProfiles: [], codecs: ['vp8', 'av1'],
+  });
+  const params = { transactionId: 'test', encodings: [{ active: true }] };
+  const sender = { getParameters: () => params, setParameters: jest.fn().mockResolvedValue(undefined) };
+  const produce = outgoing.produce.getMockImplementation();
+  outgoing.produce.mockImplementation(async (options: any) => Object.assign(await produce(options), { rtpSender: sender }));
+  await act(async () => { expect(await share.startScreenShare(true, 1, true)).toBe(true); });
+  expect(mockPrepareScreenVideo).toHaveBeenCalledWith(1264, 2780, false);
+  expect(producers[0].options.codec.mimeType).toBe('video/AV1');
+  expect(producers[0].options.codecOptions).toEqual({ videoGoogleStartBitrate: 3000, videoGoogleMaxBitrate: 5500 });
+  expect(sender.setParameters).toHaveBeenCalledTimes(1);
+  expect(sender.setParameters.mock.calls[0][0]).toBe(params);
+  expect(params).toEqual({
+    transactionId: 'test', degradationPreference: 'disabled',
+    encodings: [{ active: true, maxFramerate: 30, maxBitrate: 5500000, scaleResolutionDownBy: 1 }],
+  });
+  expect(share.sharedScreenSize).toEqual(dimensions);
+  expect(producers[1].options.streamId).toEqual(producers[0].options.streamId);
+});
+
+test('a sender that silently rejects disabled scaling gets a full-size maintain-resolution retry', async () => {
+  const options = { encodings: [{ active: true }] };
+  const sender = { getParameters: jest.fn(() => ({ encodings: [{ active: true }] })), setParameters: jest.fn() };
+  sender.getParameters.mockReturnValueOnce(options);
+  await configureScreenSender(sender as any, 5500);
+  expect(sender.setParameters).toHaveBeenCalledTimes(2);
+  expect(sender.setParameters.mock.calls[1][0]).toMatchObject({
+    degradationPreference: 'maintain-resolution',
+    encodings: [{ active: true, maxFramerate: 30, scaleResolutionDownBy: 1 }],
+  });
+});
+
+test('a compatible surface encoder precedes software but cannot introduce a codec absent on the server', () => {
+  const codecs = [{ mimeType: 'video/AV1' }, { mimeType: 'video/VP8' }] as any;
+  const capability = { h264Hardware: false, h264HardwareProfiles: [], codecs: ['av1', 'vp8', 'vp9'] };
+  for (const size of [{ width: 1264, height: 2780 }, { width: 2780, height: 1264 }]) {
+    expect(screenCodecCandidates(codecs, capability, size, ['vp9', 'vp8'])).toEqual({
+      codecs: [codecs[1], codecs[0]], reason: 'hardware-alternative',
+    });
+    expect(screenCodecCandidates(codecs, capability, size).codecs).toEqual(codecs);
+    expect(screenCodecCandidates([codecs[1]], capability, size).codecs).toEqual([codecs[1]]);
+  }
+});
+
 test('video-only sharing has no audio capture and never reuses the microphone transport', async () => {
   await act(async () => {
     expect(await share.startScreenShare(false)).toBe(true);
   });
   expect(mockCreatePlayback).not.toHaveBeenCalled();
+  expect(device.current.createSendTransport).toHaveBeenCalledWith(
+    expect.objectContaining({ iceCandidates: [{ protocol: 'udp' }] }),
+  );
   expect(socket.emit).toHaveBeenCalledWith(
     'ms:create-transport',
     { direction: 'send', purpose: 'screen' },

@@ -155,8 +155,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
       const transport = await (deps.mediaRouter ?? router).createWebRtcTransport({
         webRtcServer,
         enableUdp: true,
-        enableTcp: true,
-        preferUdp: true,
+        enableTcp: false,
         // 按 10 Mbps 启动，减少高分辨率共享的爬升时间。这只是拥塞控制的
         // 初始估计而不是硬限速，后续仍会按接收端反馈自动升降。
         initialAvailableOutgoingBitrate: INITIAL_OUTGOING_BITRATE,
@@ -188,7 +187,7 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
         console.log(`[ms-server] ${role}通道 ICE: ${state}  (${deps.socket.id.slice(0, 6)})`);
         if (state === 'disconnected' || state === 'closed')
           console.warn(
-            `[ms-server] [WARN] ${role}通道 ICE ${state} - 客户端连不上服务器（检查 frp 端口/公网IP）`,
+            `[ms-server] [WARN] ${role}通道 ICE ${state}，请检查公网 IP 和媒体端口的 UDP 转发`,
           );
       });
       transport.on('dtlsstatechange', (state) => {
@@ -205,16 +204,11 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
           if (peer.recvTransport === transport) peer.recvTransport = null;
         }
       });
-      // 选中的传输方式：udp = 理想，tcp = frp 没转发 UDP 时的回退
       transport.on('iceselectedtuplechange', (tuple) => {
         console.log(
           `[ms-server] ${role}通道 选用协议: ${tuple?.protocol?.toUpperCase()} ` +
             `(本地 ${tuple?.localAddress}:${tuple?.localPort} ← 远端 ${tuple?.remoteIp}:${tuple?.remotePort})`,
         );
-        if (tuple?.protocol === 'tcp')
-          console.warn(
-            '[ms-server] [WARN] 当前选用 TCP，网络抖动时可能增加播放延迟',
-          );
       });
 
       const iceRestart = bindTransportIceRestart(peer, roomId, transport, generation);

@@ -1,4 +1,5 @@
 export const DEFAULT_AUDIO_DEVICE_ID = 'default';
+export const DEFAULT_MICROPHONE_NOISE_MODE = 'rnnoise';
 export const COMMUNICATIONS_AUDIO_DEVICE_ID = 'communications';
 
 export const AUDIO_INPUT_DEVICE_KEY = 'cove:audio-input-device';
@@ -13,6 +14,38 @@ export function createPlaybackContext(Ctx: typeof AudioContext, useOpusClock: bo
     catch { /* Some implementations only accept the default device rate. */ }
   }
   return new Ctx();
+}
+
+// On a cold Windows endpoint the first browser render stream can retain an
+// extra 100–200 ms for its entire lifetime. Warm it during voice negotiation
+// so neither the room mixer nor its screen-audio standby inherits that debt.
+// This temporary stream has no media input and never changes the selected sink.
+export function primeWindowsPlayback(deviceId: string, current: AudioContext | null) {
+  const host = globalThis.window;
+  if (deviceId !== DEFAULT_AUDIO_DEVICE_ID || (current && current.state !== 'closed') ||
+      !host?.coveVoiceOutput || typeof host.AudioContext !== 'function') return;
+  let context: AudioContext | undefined;
+  let silence: ConstantSourceNode | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const release = () => {
+    if (!context) return;
+    clearTimeout(timer);
+    const owner = context;
+    context = undefined;
+    try { silence?.stop(); } catch { /* Start may have failed. */ }
+    try { silence?.disconnect(); } catch { /* Already disconnected. */ }
+    void owner.close().catch(() => {});
+  };
+  try {
+    context = new host.AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
+    silence = context.createConstantSource();
+    silence.offset.value = 0;
+    silence.connect(context.destination);
+    silence.start();
+    timer = setTimeout(release, 2_600);
+    void context.resume().catch(release);
+    return release;
+  } catch { release(); }
 }
 
 export interface AudioDeviceOption {
@@ -46,9 +79,9 @@ export function normalizeMicrophoneDeviceId(deviceId: string): string {
 
 export function createMicrophoneConstraints(
   deviceId: string,
-  noiseMode: 'system' | 'rnnoise' = 'rnnoise',
+  noiseMode: 'system' | 'rnnoise' = DEFAULT_MICROPHONE_NOISE_MODE,
   echoScope: 'all' | 'browser' = 'all',
-): MediaTrackConstraints {
+): MediaTrackConstraints & { latency: { ideal: number } } {
   const normalizedDeviceId = normalizeMicrophoneDeviceId(deviceId);
   return {
     // `true` lets Chromium choose browser-only AEC. Explicit `all` selects
@@ -69,6 +102,8 @@ export function createMicrophoneConstraints(
     autoGainControl: true,
     channelCount: 1,
     sampleRate: 48_000,
+    // Prefer a single capture period, but accept drivers with larger periods.
+    latency: { ideal: 0.01 },
     ...(normalizedDeviceId !== DEFAULT_AUDIO_DEVICE_ID
       ? { deviceId: { exact: normalizedDeviceId } }
       : {}),

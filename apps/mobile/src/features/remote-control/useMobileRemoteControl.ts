@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
+import { AppState } from 'react-native';
 import {
   MobileRemoteControl,
   type MobileRemoteState,
@@ -37,7 +38,13 @@ export function useMobileRemoteControl({
     next.setTarget(target.current.targetSocketId, target.current.allowed);
     next.setInputEnabled(inputEnabled.current);
     controller.current = next;
+    // Only the controller loses input on backgrounding. The phone sharing
+    // another app is governed independently by its native projection grant.
+    const focus = AppState.addEventListener('change', state => {
+      if (state !== 'active') next.stop();
+    });
     return () => {
+      focus.remove();
       next.dispose();
       if (controller.current === next) controller.current = null;
     };
@@ -50,11 +57,16 @@ export function useMobileRemoteControl({
     controller.current?.setInputEnabled(enabled);
   }, []);
   const request = useCallback(
-    (targetId?: string) => controller.current?.request(targetId) ?? false,
+    () => controller.current?.request() ?? false,
     [],
   );
   const cancel = useCallback(() => controller.current?.cancel(), []);
   const stop = useCallback(() => controller.current?.stop(), []);
+  const fromSurface = useCallback(
+    (sessionId: string, data: unknown, repeat = false) =>
+      controller.current?.fromSurface(sessionId, data, repeat) ?? false,
+    [],
+  );
   const send = useCallback(
     (input: RemoteControlInput) => controller.current?.send(input) ?? false,
     [],
@@ -99,6 +111,7 @@ export function useMobileRemoteControl({
     request,
     cancel,
     stop,
+    fromSurface,
     send,
     pointer,
     button,

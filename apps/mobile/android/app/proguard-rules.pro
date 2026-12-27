@@ -11,6 +11,7 @@
 
 # RNNoise 采集拦截通过反射读取 WebRTC JavaAudioDeviceModule / WebRtcAudioRecord
 # 的私有字段与方法，混淆后字段名会变，必须保留。
+-keep class com.oney.WebRTCModule.CoveScreenAvcEncoder { native <methods>; }
 -keep class org.webrtc.audio.JavaAudioDeviceModule { *; }
 -keep class org.webrtc.audio.WebRtcAudioRecord { *; }
 -keep class org.webrtc.audio.WebRtcAudioRecord$AudioRecordThread { *; }
