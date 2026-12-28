@@ -77,8 +77,12 @@ jobs:
 
       - name: Build shared runtime packages
         run: |
-          npm ci --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com
-          npm run build:packages
+          # The mobile lockfile already provides tsc. Install only the shared
+          # workspaces so Android builds don't bootstrap Electron or mediasoup.
+          npm ci --workspace=@cove/contracts --workspace=@cove/client-core \
+            --workspace=@cove/media-core --workspace=@cove/diagnostics \
+            --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com
+          PATH="$PWD/apps/mobile/node_modules/.bin:$PATH" npm run build:packages
 
       - name: Test mobile client
         working-directory: apps/mobile
