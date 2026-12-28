@@ -359,12 +359,30 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
       baseSha256:'69097e8b781967f73186197ab9b67c31b3d128dff6f20e19252a9635c2942e2d',
       sha256:'4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506',
     }]]));
+  const playbackChanges = new Map([
+    ['apps/mobile/android/app/src/main/java/com/covemobile/MainApplication.kt', {
+      baseSha256:'d0f0ae9594c0d55ff778cd5532d22cc812920d1b8025401f852ab18cd6e40088',
+      sha256:'62ec0921b5885a5fb2f1c67cbc5e4fdcc0b703f6a8c31c93630b9c77e95c0bcc',
+    }],
+    ['apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenModule.java', {
+      baseSha256:'54a6bdea41527b08fa3bf0f6cd0136d673a59ee38a857c9fea9f710f98860d7a',
+      sha256:'c96a16a914b426e4e680dbf2f812e2c8d4eab9e00b7794a34ca47b14af2c2cee',
+    }],
+    ['apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitorFactory.java', {
+      baseSha256:'ee911fff29d1e0d3e34df3bc38f3feedfc015a637d5776e09d7eb03bd84624ff',
+      sha256:'966218f8ab9017a17cc2b2590e020060a5589a7765081dbb9a6b38cdb65e2c0c',
+    }],
+  ]);
+  for (const filePath of playbackChanges.keys()) {
+    if (!overrides.has(filePath)) overrides.set(filePath,originalHashes.get(filePath));
+  }
+  applyNativeOverrides(contracts.nativeExtensionEvidence.mobileControlPlayback,overrides,
+    '9383a7af53fc655c2192a8b3409c3d677ab52dc7',playbackChanges);
   for(const file of contracts.native){
     const buffer=fs.readFileSync(path.join(root,file.path));
     let content=file.path.endsWith('.wasm')?buffer:buffer.toString('utf8').replace(/\r\n/g,'\n');
     if(file.path==='apps/mobile/android/app/src/main/java/com/covemobile/MainApplication.kt') {
-      // The only new native entry behavior disables Metro in the separate
-      // acceptance build. Keep the original whole-file hash for everything else.
+      // Exclude only the independent Metro guard from the reviewed release hash.
       const acceptanceGuard='      useDevSupport = BuildConfig.DEBUG && !BuildConfig.COVE_ACCEPTANCE_BUILD,\n';
       assert.equal(content.split(acceptanceGuard).length,2,'exactly one reviewed offline acceptance guard');
       content=content.replace(acceptanceGuard,'');

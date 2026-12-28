@@ -15,15 +15,19 @@ export function useMobileRemoteControl({
   socket,
   roomId,
   targetSocketId,
+  onControlInput,
   allowed = true,
 }: {
   socket: Socket | null;
   roomId: string;
   targetSocketId: string | null;
+  onControlInput?: (peerId: string) => void;
   allowed?: boolean;
 }) {
   const controller = useRef<MobileRemoteControl | null>(null);
   const inputEnabled = useRef(true);
+  const onInput = useRef(onControlInput);
+  onInput.current = onControlInput;
   const target = useRef({ targetSocketId, allowed });
   target.current = { targetSocketId, allowed };
   const [state, setState] = useState<MobileRemoteState>({
@@ -34,7 +38,9 @@ export function useMobileRemoteControl({
   useEffect(() => {
     setState({ session: null, pending: null, error: null });
     if (!socket) return;
-    const next = new MobileRemoteControl({ socket, roomId, onState: setState });
+    const next = new MobileRemoteControl({
+      socket, roomId, onState: setState, onControlInput: peerId => onInput.current?.(peerId),
+    });
     next.setTarget(target.current.targetSocketId, target.current.allowed);
     next.setInputEnabled(inputEnabled.current);
     controller.current = next;

@@ -1220,6 +1220,29 @@
     "node_modules/yocto-queue": "0.1.0"
   },
   "nativeExtensionEvidence": {
+    "mobileControlPlayback": {
+      "baseCommit": "9383a7af53fc655c2192a8b3409c3d677ab52dc7",
+      "modifiedOriginal": [
+        {
+          "path": "apps/mobile/android/app/src/main/java/com/covemobile/MainApplication.kt",
+          "baseSha256": "d0f0ae9594c0d55ff778cd5532d22cc812920d1b8025401f852ab18cd6e40088",
+          "sha256": "62ec0921b5885a5fb2f1c67cbc5e4fdcc0b703f6a8c31c93630b9c77e95c0bcc",
+          "reason": "Shorten the audio delay history and limit the impact of isolated large video frames on WebRTC playout."
+        },
+        {
+          "path": "apps/mobile/android/app/src/main/java/com/oney/WebRTCModule/CoveScreenModule.java",
+          "baseSha256": "54a6bdea41527b08fa3bf0f6cd0136d673a59ee38a857c9fea9f710f98860d7a",
+          "sha256": "c96a16a914b426e4e680dbf2f812e2c8d4eab9e00b7794a34ca47b14af2c2cee",
+          "reason": "Bind refresh requests to the active controlled video track and its paired audio on the WebRTC executor."
+        },
+        {
+          "path": "apps/mobile/android/build-logic/src/main/java/com/cove/instrumentation/ScreenSharingVisitorFactory.java",
+          "baseSha256": "ee911fff29d1e0d3e34df3bc38f3feedfc015a637d5776e09d7eb03bd84624ff",
+          "sha256": "966218f8ab9017a17cc2b2590e020060a5589a7765081dbb9a6b38cdb65e2c0c",
+          "reason": "Instrument the video decoder and audio output for interactive playback and paced paired audio."
+        }
+      ]
+    },
     "desktopPointerAndHold": {
       "baseCommit": "22e2ab4ecf250cf70376ceae5ec2c05426a36c25",
       "modifiedOriginal": [

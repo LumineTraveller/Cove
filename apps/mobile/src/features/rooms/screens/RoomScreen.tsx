@@ -211,6 +211,7 @@ export function RoomScreen({
   const remote = useMobileRemoteControl({
     socket,
     roomId: room.id,
+    onControlInput: media.onScreenControlInput,
     targetSocketId: watching?.socketId ?? null,
     allowed:
       roomReady && Boolean(screenURL) && remoteControlAllowed,
@@ -227,10 +228,11 @@ export function RoomScreen({
     };
   const cursor = useRef({ x: 0.5, y: 0.5 });
   const controlling = Boolean(remote.session);
+  const controlledPeerId = remote.session?.sharerSocketId;
   const setScreenRemoteControlActive = media.setScreenRemoteControlActive;
   useEffect(() => {
-    setScreenRemoteControlActive?.(controlling);
-  }, [controlling, setScreenRemoteControlActive]);
+    setScreenRemoteControlActive?.(controlling, controlledPeerId);
+  }, [controlling, controlledPeerId, setScreenRemoteControlActive]);
   const { setInputEnabled, button, pointer } = remote;
   useEffect(() => {
     setInputEnabled(controlling);

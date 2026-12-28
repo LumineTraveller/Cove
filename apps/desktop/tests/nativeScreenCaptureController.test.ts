@@ -198,6 +198,34 @@ function harness(overrides: { enabled?: boolean; platform?: string; electron?: s
     failTargetSend() { sendFrameError = true; } };
 }
 
+test('interaction hints are opt-in, scoped to the active capture and coalesced without blocking credits', async () => {
+  for (const supported of [false, true]) {
+    const h = harness();
+    const started = h.start(), child = h.children[0];
+    const input = () => h.controller.noteRemoteInput(h.target as any);
+    input();
+    child.emitMessage(supported ? { ...ready, interactionRefresh: true } : ready);
+    assert.equal((await started).ok, true);
+    h.controller.noteRemoteInput({} as any);
+    assert.deepEqual(child.writes, []);
+    for (let i = 0; i < 50; ++i) input();
+    h.advance(99);
+    input();
+    assert.deepEqual(child.writes, supported ? ['interaction\n'] : []);
+    h.advance(1);
+    child.stdin.writableLength = 4096;
+    input();
+    child.stdin.writableLength = 0;
+    input();
+    assert.deepEqual(child.writes, supported ? ['interaction\n', 'interaction\n'] : []);
+    h.controller.reset();
+    h.advance(100);
+    input();
+    assert.equal(child.writes.at(-1), 'stop\n');
+    child.close();
+  }
+});
+
 test('cached GPU slots import once and reuse only after an acknowledgment from the owning frame', async () => {
   const h = harness({ reuseGpuTextures: true });
   const started = h.start(), child = h.children[0];

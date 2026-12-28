@@ -10,16 +10,38 @@ namespace {
 using SetJitterDelay = void (*)(void*, std::optional<double>);
 constexpr size_t kSetJitterDelaySlot = 13;
 
-SetJitterDelay GetSetJitterDelay(void* receiver) {
+// api/media_stream_interface.h, from the same pinned AAR. GetSource returns
+// a borrowed VideoTrackSourceProxy. GenerateKeyFrame is dispatched on its
+// worker thread, including for software decoders and mobile renditions.
+using GetSource = void* (*)(const void*);
+using CheckSource = bool (*)(const void*);
+using GenerateKeyFrame = void (*)(void*);
+constexpr size_t kGetSourceSlot = 11;
+constexpr size_t kRemoteSlot = 5;
+constexpr size_t kSupportsEncodedOutputSlot = 9;
+constexpr size_t kGenerateKeyFrameSlot = 10;
+
+template <typename Method>
+Method Lookup(void* object, size_t slot) {
 #if defined(__aarch64__)
-  const auto* table = *static_cast<const int32_t**>(receiver);
-  return reinterpret_cast<SetJitterDelay>(
-      reinterpret_cast<intptr_t>(table) + table[kSetJitterDelaySlot]);
+  const auto* table = *static_cast<const int32_t**>(object);
+  return reinterpret_cast<Method>(reinterpret_cast<intptr_t>(table) + table[slot]);
 #else
-  const auto* table = *static_cast<SetJitterDelay const**>(receiver);
-  return table[kSetJitterDelaySlot];
+  const auto* table = *static_cast<Method const**>(object);
+  return table[slot];
 #endif
 }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_webrtc_CoveReceiverPlayout_nativeRequestKeyFrame(JNIEnv*, jclass, jlong handle) {
+  auto* track = reinterpret_cast<void*>(static_cast<intptr_t>(handle));
+  if (!track) return JNI_FALSE;
+  auto* source = Lookup<GetSource>(track, kGetSourceSlot)(track);
+  if (!source || !Lookup<CheckSource>(source, kRemoteSlot)(source) ||
+      !Lookup<CheckSource>(source, kSupportsEncodedOutputSlot)(source)) return JNI_FALSE;
+  Lookup<GenerateKeyFrame>(source, kGenerateKeyFrameSlot)(source);
+  return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -31,6 +53,6 @@ Java_org_webrtc_CoveReceiverPlayout_nativeApply(JNIEnv*, jclass,
   for (const auto handle : {video, audio}) {
     if (!handle) continue;
     auto* receiver = reinterpret_cast<void*>(static_cast<intptr_t>(handle));
-    GetSetJitterDelay(receiver)(receiver, delay);
+    Lookup<SetJitterDelay>(receiver, kSetJitterDelaySlot)(receiver, delay);
   }
 }

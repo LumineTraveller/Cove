@@ -10,6 +10,7 @@ import org.webrtc.MediaStreamTrack;
 import org.webrtc.PeerConnection;
 import org.webrtc.PeerConnectionFactory;
 import org.webrtc.RtpTransceiver;
+import org.webrtc.VideoTrack;
 
 /** Exercise the Android WebRTC receiver proxy used by each track in a screen stream. */
 public final class CoveReceiverPlayoutNativeTest {
@@ -28,7 +29,12 @@ public final class CoveReceiverPlayoutNativeTest {
             RtpTransceiver video = connection.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, receiveOnly);
             RtpTransceiver audio = connection.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, receiveOnly);
             CoveReceiverPlayout.apply(video.getReceiver(), audio.getReceiver(), 35);
+            CoveReceiverPlayout.apply(video.getReceiver(), audio.getReceiver(), 0);
+            if (!CoveReceiverPlayout.requestKeyFrame((VideoTrack) video.getReceiver().track()))
+                throw new AssertionError("Remote video source could not request a key frame");
             CoveReceiverPlayout.apply(video.getReceiver(), audio.getReceiver(), -1);
+            CoveReceiverPlayout.apply(video.getReceiver(), null, 0);
+            CoveReceiverPlayout.apply(null, audio.getReceiver(), 0);
             CoveReceiverPlayout.apply(video.getReceiver(), audio.getReceiver(), 35);
             CoveReceiverPlayout.apply(video.getReceiver(), null, -1);
             CoveReceiverPlayout.apply(null, audio.getReceiver(), -1);

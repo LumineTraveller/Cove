@@ -3,7 +3,9 @@ import com.facebook.react.bridge.*;
 import java.lang.reflect.Method;
 import org.webrtc.CoveReceiverPlayout;
 import org.webrtc.PeerConnection;
+import org.webrtc.MediaStreamTrack;
 import org.webrtc.RtpReceiver;
+import org.webrtc.VideoTrack;
 
 public final class CoveScreenModule extends ReactContextBaseJavaModule {
     public CoveScreenModule(ReactApplicationContext context) { super(context); }
@@ -18,6 +20,24 @@ public final class CoveScreenModule extends ReactContextBaseJavaModule {
     }
     @ReactMethod public void readScreenFrames(String trackId, Promise promise) {
         promise.resolve(CoveScreenRenderStats.read(trackId));
+    }
+    @ReactMethod public void refreshControlledScreen(String trackId, boolean stalledOnly, Promise promise) {
+        // Look up the live remote track on the same executor that disposes
+        // receivers. No native pointer survives a rotation or a new share.
+        ThreadUtils.runOnExecutor(() -> {
+            try {
+                int connectionId = CoveScreenRenderStats.claimRefresh(trackId, stalledOnly);
+                if (connectionId < 0) {
+                    promise.resolve(false);
+                    return;
+                }
+                WebRTCModule module = getReactApplicationContext().getNativeModule(WebRTCModule.class);
+                MediaStreamTrack track = module == null ? null : module.getTrack(connectionId, trackId);
+                promise.resolve(track instanceof VideoTrack && CoveReceiverPlayout.requestKeyFrame((VideoTrack) track));
+            } catch (RuntimeException | LinkageError error) {
+                promise.reject("SCREEN_REFRESH", error.getMessage(), error);
+            }
+        });
     }
     @ReactMethod public void setScreenPlayoutDelay(int connectionId, String videoId, String audioId,
                                                     int targetMs, Promise promise) {
@@ -47,6 +67,8 @@ public final class CoveScreenModule extends ReactContextBaseJavaModule {
                     return;
                 }
                 CoveReceiverPlayout.apply(video, audio, targetMs);
+                CoveScreenRenderStats.selectPlayback(connectionId, video == null ? null : video.track().id(),
+                    targetMs == 0, audio != null);
                 promise.resolve(true);
             } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
                 promise.reject("SCREEN_PLAYOUT", error.getMessage(), error);

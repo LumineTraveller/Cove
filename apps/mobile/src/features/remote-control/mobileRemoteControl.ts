@@ -86,6 +86,7 @@ export class MobileRemoteControl {
       roomId: string;
       socket: MobileRemoteSocket;
       onState: (state: MobileRemoteState) => void;
+      onControlInput?: (peerId: string) => void;
       now?: () => number;
     },
   ) {
@@ -327,10 +328,14 @@ export class MobileRemoteControl {
   private emitInput(input: RemoteControlInput) {
     if (!this.canConnect() || !this.allowed || !this.state.session)
       return false;
+    const session = this.state.session;
     this.options.socket.emit('remote-control:input', {
-      sessionId: this.state.session.sessionId,
+      sessionId: session.sessionId,
       input,
     });
+    if (input.type !== 'pointer' || this.buttons.size > 0) {
+      this.options.onControlInput?.(session.sharerSocketId);
+    }
     return true;
   }
   // Native events can be queued across a change of view or a socket reconnect.

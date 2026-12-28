@@ -767,7 +767,9 @@ app.whenReady().then(async () => {
         typeof sessionId !== "string"
       )
         return false;
-      return remoteInputController.send(sessionId, input as RemoteControlInput);
+      const sent = remoteInputController.send(sessionId, input as RemoteControlInput);
+      if (sent && !remoteInputController.usesDesktopInput) nativeScreenCapture.noteRemoteInput(event.sender);
+      return sent;
     },
   );
   ipcMain.handle("cove:update:get-settings", (event, ...args: unknown[]) =>

@@ -181,11 +181,14 @@ export function MobileDiagnostics({
                       <Text style={styles.metric}>收帧　{display(receive?.receivedFps, ' FPS')}</Text>
                       <Text style={styles.metric}>解码　{display(receive?.decodedFps, ' FPS')}</Text>
                       <Text style={styles.metric}>出屏　{display(receive?.presentedFps, ' FPS')}</Text>
+                      <Text style={styles.metric}>接收缓冲　{display(receive?.receiveBufferMs, ' ms')}</Text>
+                      <Text style={styles.metric}>收包至解码完成　{display(receive?.receiveToDecodeMs, ' ms')}</Text>
                       <Text style={styles.metric}>解码耗时　{display(receive?.decodeMsPerFrame, ' ms／帧')}</Text>
                       <Text style={styles.metric}>最长出屏间隔　{display(receive?.longestPresentGapMs, ' ms')}</Text>
-                      <Text style={styles.metric}>平滑观看　{viewing.playout.targetMs < 0 ? '关闭'
+                      <Text style={styles.metric}>播放模式　{viewing.playout.targetMs < 0 ? '普通观看'
                         : viewing.playout.appliedMs === viewing.playout.targetMs
-                        ? `${viewing.playout.targetMs} ms` : '等待应用'}</Text>
+                        ? viewing.playout.targetMs === 0 ? '远控低延迟' : `平滑观看 ${viewing.playout.targetMs} ms`
+                        : '等待应用'}</Text>
                     </>
                   )}
                   <Text style={styles.metric}>

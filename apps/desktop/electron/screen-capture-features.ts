@@ -1,11 +1,12 @@
 const ZERO_COPY_CAPTURE = 'ZeroCopyDesktopCapture';
 const MF_SOFTWARE_RATE_CONTROL = 'MediaFoundationUseSoftwareRateCtrl';
 
-// The screen transport's ALR pacer has its own queue limit in Chromium 152.
-// Drain a frame burst at 1.35x the current estimate. Leave bitrate allocation,
-// loss feedback and the ALR detection thresholds to the sender.
+// The motion-hinted mobile rendition takes Chromium's video pacing path,
+// while the primary screen uses a separate ALR queue. Give both the same
+// short drain budget for the first large frame after a static desktop.
 export const SCREEN_FIELD_TRIALS = 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
-  'WebRTC-ProbingScreenshareBwe/1.35,70,80,40,-60,3/';
+  'WebRTC-ProbingScreenshareBwe/1.35,70,80,40,-60,3/' +
+  'WebRTC-Video-Pacing/factor:1.35,max_delay:70ms/';
 
 interface ScreenCaptureFeatureOptions {
   platform: string;

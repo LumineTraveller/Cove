@@ -9,7 +9,7 @@ import {
   textToRemoteInputs,
 } from '../src/features/remote-control/remoteInput';
 
-function fixture() {
+function fixture(onControlInput?: (peerId: string) => void) {
   const listeners = new Map<string, Set<(...args: any[]) => void>>();
   const emitted: { event: string; payload: any; ack?: (reply: any) => void }[] =
     [];
@@ -32,6 +32,7 @@ function fixture() {
     socket,
     roomId: 'room',
     onState: state,
+    onControlInput,
   });
   control.setTarget('desktop', true);
   const receive = (event: string, payload?: any) => {
@@ -78,6 +79,23 @@ beforeEach(() => {
 afterEach(() => {
   jest.clearAllTimers();
   jest.useRealTimers();
+});
+
+test('checks for visual feedback only after sending authorized input', () => {
+  const feedback = jest.fn();
+  const f = fixture(feedback);
+  const point = { x: 0.3, y: 0.4 };
+  expect(f.control.click(point)).toBe(false);
+  f.activate();
+  f.control.pointer(point);
+  jest.advanceTimersByTime(50);
+  expect(feedback).not.toHaveBeenCalled();
+  expect(f.control.wheel(point, 0, 60)).toBe(true);
+  expect(feedback).toHaveBeenCalledWith('desktop');
+  f.control.stop();
+  expect(f.control.wheel(point, 0, 60)).toBe(false);
+  expect(feedback).toHaveBeenCalledTimes(1);
+  f.control.dispose();
 });
 
 test('a native surface sends bounded ordered touch frames only to its negotiated desktop', () => {

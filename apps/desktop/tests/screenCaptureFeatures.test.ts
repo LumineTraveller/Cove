@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { screenCaptureFeaturePolicy } from '../electron/screen-capture-features';
+import { SCREEN_FIELD_TRIALS, screenCaptureFeaturePolicy } from '../electron/screen-capture-features';
+
+test('motion-hinted mobile video and screen content use the same burst budget', () => {
+  const trials = SCREEN_FIELD_TRIALS.split('/');
+  assert.equal(trials.pop(), '');
+  const settings = new Map<string, string>();
+  for (let i = 0; i < trials.length; i += 2) {
+    assert.ok(!settings.has(trials[i]));
+    settings.set(trials[i], trials[i + 1]);
+  }
+  assert.equal(settings.get('WebRTC-ForceSendPlayoutDelay'), 'min_ms:0,max_ms:0');
+  assert.equal(settings.get('WebRTC-ProbingScreenshareBwe'), '1.35,70,80,40,-60,3');
+  assert.equal(settings.get('WebRTC-Video-Pacing'), 'factor:1.35,max_delay:70ms');
+});
 
 test('the measured Windows engine merges capture defaults with external features', () => {
   assert.deepEqual(screenCaptureFeaturePolicy({

@@ -6,11 +6,12 @@ import type { UseMediaTransportsDependencies } from '../transport/useMediaTransp
 import { screenPlaybackNative } from './screenPlaybackNative';
 
 const SMOOTH_SCREEN_TARGET_MS = 35;
-type Playout = { key: string; target: number; applied: number | null };
+type Playout = { key: string; trackId?: string; target: number; applied: number | null };
 type NativeReceiver = { id: string; _peerConnectionId: number };
 
 export function screenPlayoutTarget(policy: ScreenPlaybackPolicy | undefined, localControl: boolean) {
-  return policy?.smoothPlayback === true && policy.remoteControlActive !== true && !localControl
+  if (localControl) return 0;
+  return policy?.smoothPlayback === true && policy.remoteControlActive !== true
     ? SMOOTH_SCREEN_TARGET_MS : -1;
 }
 
@@ -22,7 +23,16 @@ export function useScreenPlayback(
 ) {
   const policies = useRef(new Map<string, ScreenPlaybackPolicy>());
   const active = useRef(new Map<string, Playout>());
-  const controlling = useRef(false);
+  const controlling = useRef<string | null>(null);
+  const frameCheck = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelFrameCheck = useCallback(() => {
+    if (frameCheck.current !== null) clearTimeout(frameCheck.current);
+    frameCheck.current = null;
+  }, []);
+  const policyFor = useCallback((peerId: string, producerId?: string) => {
+    const policy = policies.current.get(peerId);
+    return policy?.producerId === producerId ? policy : undefined;
+  }, []);
   const update = useCallback(async (peerId: string) => {
     const entries = [...consumers.current.values()].filter(entry => entry.socketId === peerId);
     const videoEntry = entries.find(entry => entry.sourceType === 'screen');
@@ -33,23 +43,23 @@ export function useScreenPlayback(
       active.current.delete(peerId);
       return;
     }
-    const candidate = policies.current.get(peerId);
-    const policy = candidate?.producerId === videoEntry?.producerId ? candidate : undefined;
-    const target = screenPlayoutTarget(policy, controlling.current);
+    const policy = policyFor(peerId, videoEntry?.producerId);
+    const target = screenPlayoutTarget(policy, controlling.current === peerId);
     const previous = active.current.get(peerId);
-    if (!previous && target < 0) return;
+    // Configure even an ordinary first receiver, before the SFU resumes it.
+    if (!screenPlaybackNative?.setScreenPlayoutDelay) return;
     const audioId = audio?._peerConnectionId === connectionId ? audio.id : null;
     const key = JSON.stringify([connectionId, video?.id, audioId, target]);
     if (previous?.key === key) return;
-    const next: Playout = { key, target, applied: null };
+    const next: Playout = { key, trackId: videoEntry?.consumer.track.id, target, applied: null };
     active.current.set(peerId, next);
-    const applied = await screenPlaybackNative?.setScreenPlayoutDelay?.(
+    const applied = await screenPlaybackNative.setScreenPlayoutDelay(
       connectionId, video?.id ?? null, audioId, target,
     ).catch(() => false);
     if (active.current.get(peerId) !== next) return;
     if (applied) next.applied = target;
     else active.current.delete(peerId);
-  }, [consumers]);
+  }, [consumers, policyFor]);
 
   useEffect(() => {
     const roomPolicies = policies.current;
@@ -64,20 +74,43 @@ export function useScreenPlayback(
       socket.off('screen:playback-policy', receive);
       roomPolicies.clear();
       roomPlayout.clear();
-      controlling.current = false;
+      controlling.current = null;
+      cancelFrameCheck();
     };
-  }, [roomId, screens, socket, update]);
+  }, [roomId, screens, socket, update, cancelFrameCheck]);
 
-  const setRemoteControlActive = useCallback((value: boolean) => {
-    if (controlling.current === value) return;
-    controlling.current = value;
-    for (const peer of policies.current.keys()) void update(peer);
-  }, [update]);
+  const setRemoteControlActive = useCallback((value: boolean, peerId?: string) => {
+    // A grant can precede the policy packet, including on an older server.
+    const current = value ? peerId ?? null : null;
+    const previous = controlling.current;
+    if (previous === current) return;
+    cancelFrameCheck();
+    controlling.current = current;
+    if (previous) void update(previous);
+    if (current) void update(current);
+  }, [cancelFrameCheck, update]);
 
   const describe = useCallback((peerId: string) => ({
-    targetMs: screenPlayoutTarget(policies.current.get(peerId), controlling.current),
+    targetMs: screenPlayoutTarget(
+      policyFor(peerId, screens.current.get(peerId)?.videoProducerId),
+      controlling.current === peerId,
+    ),
     appliedMs: active.current.get(peerId)?.applied ?? null,
-  }), []);
+  }), [policyFor, screens]);
 
-  return { update, setRemoteControlActive, describe };
+  const isControlling = useCallback((peerId: string) => controlling.current === peerId, []);
+  // One check per burst. Never block input or wait for another decode callback
+  // when a missing reference frame has already stopped the decoder.
+  const onControlInput = useCallback((peerId: string) => {
+    if (frameCheck.current !== null || !isControlling(peerId) || !screenPlaybackNative?.refreshControlledScreen) return;
+    const trackId = active.current.get(peerId)?.trackId;
+    if (!trackId) return;
+    frameCheck.current = setTimeout(() => {
+      frameCheck.current = null;
+      if (isControlling(peerId) && active.current.get(peerId)?.trackId === trackId) {
+        void screenPlaybackNative?.refreshControlledScreen?.(trackId, true).catch(() => {});
+      }
+    }, 180);
+  }, [isControlling]);
+  return { update, setRemoteControlActive, describe, isControlling, onControlInput };
 }

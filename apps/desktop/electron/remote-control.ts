@@ -33,6 +33,7 @@ export class RemoteInputController {
 
   get supported(): boolean { return process.platform === 'win32'; }
   get active(): boolean { return this.helper !== null; }
+  get usesDesktopInput(): boolean { return this.desktopInput; }
   waitForStop(): Promise<void> { return this.stopped; }
 
   setActive(sessionId: string | null, desktopInput?: 1): Promise<boolean> {

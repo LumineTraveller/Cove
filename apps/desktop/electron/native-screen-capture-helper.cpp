@@ -591,9 +591,10 @@ struct Slot {
   Lease lease;
   uint64_t sentAt = 0;
 };
-struct Command { enum Kind { Stop, Imported, Released } kind; UINT slot = 0; uint64_t serial = 0; };
+struct Command { enum Kind { Stop, Imported, Released, Interaction } kind; UINT slot = 0; uint64_t serial = 0; };
 static Command parseCommand(const std::string& line) {
   if (line == "stop") return {Command::Stop, 0, 0};
+  if (line == "interaction") return {Command::Interaction, 0, 0};
   const size_t first = line.find(' '), second = line.find(' ', first == std::string::npos ? 0 : first + 1);
   require(first != std::string::npos && second != std::string::npos &&
     line.find(' ', second + 1) == std::string::npos, "invalid_owner_command");
@@ -619,6 +620,31 @@ static void applyLeaseCommand(const Command& command, Slot& slot, CaptureTiming*
   auto& metric = command.kind == Command::Imported ? timing->importedResidence : timing->leaseResidence;
   metric.add(observed - slot.sentAt, timing->periodUs);
 }
+// A 30 fps mobile encoder can sample just before a click, and a decoder may
+// keep one picture until its successor arrives. Finish an isolated change
+// with two refreshes, within the normal tick and texture credit limits.
+struct InteractionRefresh {
+  uint64_t until = 0, lastChange = 0;
+  unsigned remaining = 0;
+  static constexpr uint64_t spacing = 38000;
+
+  void arm(uint64_t now) {
+    // The compositor may present before the input notification reaches us.
+    if (now >= until) remaining = lastChange && now - lastChange < spacing ? 2 : 0;
+    until = now + 320000;
+  }
+  bool due(uint64_t now, uint64_t lastSent) const {
+    return now - lastSent >= 250000 ||
+      (remaining && now < until && now - lastSent >= spacing);
+  }
+  void delivered(uint64_t now, bool refresh) {
+    if (!refresh) {
+      lastChange = now;
+      remaining = now < until ? 2 : 0;
+    } else if (remaining) --remaining;
+  }
+};
+
 class Input {
   std::string pending_;
   // Non-owning bindings. capture declares Clock/Timing before Input, and passes
@@ -626,6 +652,7 @@ class Input {
   const Clock* clock_ = nullptr;
   CaptureTiming* timing_ = nullptr;
 public:
+  InteractionRefresh interaction;
   Input() = default; // Synthetic empty-lease input pumps do not need residence metrics.
   Input(const Clock& clock, CaptureTiming& timing) : clock_(&clock), timing_(&timing) {}
   bool pump(HANDLE owner, std::array<Slot, 3>& slots) {
@@ -649,6 +676,10 @@ public:
       if (!line.empty() && line.back() == '\r') line.pop_back();
       const auto command = parseCommand(line);
       if (command.kind == Command::Stop) return false;
+      if (command.kind == Command::Interaction) {
+        if (clock_) interaction.arm(clock_->us());
+        continue;
+      }
       auto& slot = slots[command.slot];
       applyLeaseCommand(command, slot, timing_, [&] { return clock_->us(); });
     }
@@ -1700,7 +1731,7 @@ static void capture(const Options& option) {
     << nv12ColorSpaceName(option.colorSpace) << '"';
   std::cout << ",\"width\":" << size.width << ",\"height\":" << size.height
     << ",\"sourceWidth\":" << source.width << ",\"sourceHeight\":" << source.height
-    << ",\"poolSize\":3,\"cursorSupported\":true}" << std::endl;
+    << ",\"poolSize\":3,\"cursorSupported\":true,\"interactionRefresh\":true}" << std::endl;
   require(bool(std::cout), "owner_output_closed");
   startup.report(true);
   uint64_t serial = 0, lastTimestamp = 0, nextTick = clock.us(), lastSent = 0, nextDisplayCheck = 0;
@@ -1841,7 +1872,7 @@ static void capture(const Options& option) {
         }
       }
       now = clock.us();
-      refresh = !dirty && haveDesktop && now - lastSent >= 250000;
+      refresh = !dirty && haveDesktop && input.interaction.due(now, lastSent);
       if (haveDesktop && (dirty || refresh)) { frameReady = true; window.complete(); break; }
       if (!window.waitedPresent) {
         window.waitedPresent = true;
@@ -1980,6 +2011,7 @@ static void capture(const Options& option) {
     timing.recordDelivery(slot.sentAt, refresh, deliverySnapshot);
     if (refresh) ++refreshFrames; else ++newFrames;
     if (timing.enabled) { if (refresh) ++timing.refreshFrames; else ++timing.newFrames; }
+    input.interaction.delivered(slot.sentAt, refresh);
     dirty = false; lastSent = slot.sentAt; latest = available;
   } catch (const DesktopUnavailable&) {
     if (!running) break;
@@ -2004,6 +2036,7 @@ static void capture(const Options& option) {
     pipeline.values.cursorVisible = 0;
     lastPresent = lastMouse = 0;
     lastSent = nextDisplayCheck = 0;
+    input.interaction = {};
     foreground.clear();
     duplicationRestoredAt = nextTick = clock.us();
   }
@@ -2850,6 +2883,30 @@ static void selfTest() {
   expect(ackSlot.lease.busy && !ackSlot.lease.imported && ackClockReads == 2 && ackTiming.leaseResidence.count == 1);
   expectFailure([&] { applyLeaseCommand({Command::Stop, 0, 0}, ackSlot, &ackTiming, shouldNotReadAckClock); }, "invalid_owner_command");
   expect(ackSlot.lease.busy && !ackSlot.lease.imported && ackClockReads == 2);
+  expect(parseCommand("interaction").kind == Command::Interaction);
+  expectFailure([&] { parseCommand("interaction 0 1"); }, "invalid_owner_command");
+  {
+    InteractionRefresh cadence;
+    cadence.delivered(10000, false);
+    expect(!cadence.due(259999, 10000) && cadence.due(260000, 10000));
+    cadence.arm(300000);
+    expect(!cadence.due(349000, 280000));
+    cadence.delivered(310000, false);
+    expect(!cadence.due(347999, 310000) && cadence.due(348000, 310000));
+    cadence.delivered(348000, true);
+    expect(cadence.due(386000, 348000));
+    cadence.delivered(386000, true);
+    expect(!cadence.due(424000, 386000) && cadence.due(636000, 386000));
+    for (unsigned i = 1; i <= 10; ++i) {
+      const uint64_t t = 386000 + i * 16667;
+      expect(!cadence.due(t, t - 16667));
+      cadence.delivered(t, false);
+    }
+    expect(!cadence.due(620000, 552670));
+    cadence.delivered(710000, false);
+    cadence.arm(713000);
+    expect(cadence.due(748000, 710000));
+  }
   const auto command = parseCommand("imported 2 9007199254740991");
   expect(command.kind == Command::Imported && command.slot == 2 && command.serial == kSafeInteger);
   for (const auto* invalid : {"released 3 1", "imported 0 0", "stop ", "released 0 1 extra", "imported  1"}) {

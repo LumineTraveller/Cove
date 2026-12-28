@@ -91,6 +91,7 @@ interface Session {
   closed: boolean;
   notified: boolean;
   ready?: Ready;
+  interactionRefreshAt?: number;
   lastSerial: number;
   lastTimestamp: number;
   pending: Buffer;
@@ -364,6 +365,20 @@ export class NativeScreenCaptureController {
     return true;
   }
 
+  noteRemoteInput(target: WebContents): void {
+    const now = performance.now();
+    for (const session of this.sessions) {
+      if (!session.active || session.closed || session.target !== target || session.frame !== target.mainFrame ||
+          session.interactionRefreshAt === undefined || now - session.interactionRefreshAt < 100) continue;
+      // A refresh hint must never delay a texture credit, retire the share or
+      // cause a successfully queued input to be retried.
+      const pipe = session.child.stdin;
+      if (pipe.destroyed || pipe.writableLength > MAX_STDIN_BYTES / 2) continue;
+      session.interactionRefreshAt = now;
+      try { pipe.write('interaction\n'); } catch { /* Best effort. */ }
+    }
+  }
+
   acknowledgeCpuFrame(target: WebContents, metadata: unknown): boolean {
     if (!record(metadata)) return false;
     const session = [...this.sessions].find(value => value.active && value.target === target &&
@@ -544,6 +559,7 @@ export class NativeScreenCaptureController {
     }
     session.ready = { width, height, sourceWidth: message.sourceWidth, sourceHeight: message.sourceHeight, pixelFormat, storage,
       ...(cpu ? { colorSpace: cpuColorSpace as NativeScreenColorSpace } : {}) };
+    if (message.interactionRefresh === true) session.interactionRefreshAt = -Infinity;
     if (cpu && session.cpuOwnership === 'copy-complete') {
       const useCpuPatches = session.packedScreenCapture && this.config.cpuPatches === true;
       const readRowsDirectly = useCpuPatches && typeof session.childHandles?.readFrameCachedRowsInto === 'function';

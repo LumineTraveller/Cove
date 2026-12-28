@@ -132,8 +132,11 @@ export function useMobileMedia(
   const watchingScreenPeerRef = useRef<string | null>(null);
   const screenReceiveVolumeRef = useRef(1);
   const screenPlayback = useScreenPlayback(socket, roomId, availableScreensRef, consumers);
-  const screenStats = useScreenReceiveDiagnostics(remoteScreen, remoteScreen
-    ? consumers.current.get(remoteScreen.consumerId)?.consumer : undefined);
+  const screenStats = useScreenReceiveDiagnostics(
+    remoteScreen,
+    remoteScreen ? consumers.current.get(remoteScreen.consumerId)?.consumer : undefined,
+    screenPlayback.isControlling,
+  );
   const { storeAvailableScreen, removeAvailableScreen, clearAvailableScreens } =
     useAvailableScreens({
       setAvailableScreens,
@@ -596,6 +599,7 @@ export function useMobileMedia(
     remoteScreen,
     collectMediaDiagnostics,
     setScreenRemoteControlActive: screenPlayback.setRemoteControlActive,
+    onScreenControlInput: screenPlayback.onControlInput,
     availableScreens,
     applicationAudioShares,
     setApplicationAudioVolume,

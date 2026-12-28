@@ -57,6 +57,15 @@ class MainApplication : Application(), ReactApplication {
       .createAudioDeviceModule()
     WebRTCModuleOptions.getInstance().audioDeviceModule = audioDeviceModule
     WebRTCModuleOptions.getInstance().enableMediaProjectionService = true
+    // A long NetEq history keeps paired video waiting for old audio arrival
+    // spikes. Follow recent packets while retaining the 95th percentile and
+    // WebRTC's adaptive handling of loss and reordering.
+    // A single large update after an idle desktop shouldn't size the video
+    // playout queue for the next several seconds.
+    WebRTCModuleOptions.getInstance().fieldTrials =
+      "WebRTC-Audio-NetEqDelayManagerConfig/quantile:0.95,forget_factor:0.97,resample_interval_ms:10/" +
+      "WebRTC-Audio-NetEqDecisionLogicConfig/packet_history_size_ms:120/" +
+      "WebRTC-JitterEstimatorConfig/max_frame_size_percentile:0.95,frame_size_window:60/"
 
     AudioRouteRuntime.bind(this, audioDeviceModule)
 

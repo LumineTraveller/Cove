@@ -12,6 +12,7 @@ export const screenPlaybackNative = Platform.OS === 'android'
       getScreenDecoderLimits?: () => Promise<ScreenDecodeLimit[]>;
       observeScreenFrames?: (trackId: string, enable: boolean) => Promise<void>;
       readScreenFrames?: (trackId: string) => Promise<ScreenRenderCounters | null>;
+      refreshControlledScreen?: (trackId: string, stalledOnly: boolean) => Promise<boolean>;
       setScreenPlayoutDelay?: (connectionId: number, video: string | null, audio: string | null, targetMs: number) => Promise<boolean>;
     } | undefined
   : undefined;
