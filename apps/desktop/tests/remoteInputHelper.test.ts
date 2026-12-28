@@ -74,7 +74,7 @@ internal static class ShortcutTest {
   assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
 });
 
-test('Windows detects captured game cursors, releases menus and ignores stationary hidden pointers', {
+test('Windows selects relative move flags for pinned and window-confined cursors and releases menus', {
   skip: process.platform !== 'win32',
 }, t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-mouse-mode-'));
@@ -105,6 +105,28 @@ internal class MouseModes {
         if (!detector.Observe(b, true, true, false, false, 94, 81)) return 10;
         if (detector.Observe(IntPtr.Zero, false, false, false, false, 0, 0)) return 11;
         if (detector.Observe(b, true, false, false, false, 450, 101)) return 12;
+        // Observed at 2560x1600: Windows can report either side of the
+        // center pixel for a zero-area clip. Do not compare cursor == anchor.
+        bool pinned = RemoteMouseMode.IsPointClip(1280, 800, 1280, 800);
+        if (!pinned || !RemoteMouseMode.IsPointClip(1280, 800, 1281, 801)) return 13;
+        if (RemoteMouseMode.IsPointClip(0, 0, 2560, 1600) ||
+            RemoteMouseMode.IsPointClip(1280, 0, 1280, 1600) ||
+            RemoteMouseMode.IsPointClip(2, 2, 1, 1)) return 14;
+        if (detector.Observe(a, true, true, true, true, 1279, 799, pinned)) return 15;
+        if (!detector.Observe(a, true, true, true, true, 1280, 800, pinned) || detector.RelativeMoveFlags != 1) return 16;
+        if (!detector.Observe(a, true, false, true, true, 1280, 800) || detector.RelativeMoveFlags != 1) return 17;
+        // Alt / UI cursor, then return to the same gameplay window.
+        if (detector.Observe(a, false, false, true, true, 1279, 799)) return 18;
+        if (detector.Observe(a, true, true, true, true, 1280, 800, pinned)) return 19;
+        if (!detector.Observe(a, true, true, true, true, 1279, 799, pinned) || detector.RelativeMoveFlags != 1) return 20;
+        // Same window changes clip kind without dropping pointer lock.
+        if (!detector.Observe(a, true, true, true, true, 1280, 800) || detector.RelativeMoveFlags != 0x2001) return 21;
+        if (!detector.Observe(a, true, true, true, true, 1280, 800, pinned) || detector.RelativeMoveFlags != 1) return 22;
+        if (detector.Observe(b, true, false, true, true, 800, 450)) return 23;
+        if (!detector.Observe(b, true, false, true, true, 800, 450) || detector.RelativeMoveFlags != 0x2001) return 24;
+        if (!detector.Observe(b, true, true, false, false, 477, 331) || detector.RelativeMoveFlags != 0x2001) return 25;
+        if (detector.Observe(IntPtr.Zero, false, false, false, false, 0, 0, pinned)) return 26;
+        if (detector.Observe(a, false, true, true, true, 1280, 800, pinned)) return 27;
         return 0;
     }
 }`);

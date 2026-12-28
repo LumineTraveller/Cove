@@ -218,6 +218,91 @@ test('server installer metadata/asset failure discovers GitHub lazily and retain
   }
 });
 
+test('a matching server manifest stays authoritative when the GitHub release cannot be checked', async t => {
+  for (const failure of ['offline', 'same', 'older']) {
+    const calls = [];
+    const h = harness({ downloadBaseUrl: 'https://updates.example.test/cove',
+      resolveSources: (url, signal) => discoverUpdateSources(url, async input => {
+        calls.push(String(input));
+        if (String(input).includes('api.github.com') && failure === 'offline') throw new Error('offline');
+        const older = String(input).includes('api.github.com') && failure === 'older';
+        return Response.json({ tag_name: older ? 'v2.1.0' : 'v2.2.0' });
+      }, 100, Date.now, { signal, currentVersion: cloud.version }) });
+    t.after(() => h.controller.dispose());
+    h.updater.checkForUpdates = async () => h.updater.emit('update-not-available', { version: cloud.version });
+    const state = await h.controller.checkNow();
+    assert.equal(state.status, 'not-available');
+    assert.equal(state.source, 'cloud');
+    assert.equal(calls[0], 'https://updates.example.test/cove/releases/latest.json');
+    assert.deepEqual(h.feeds.map(feed => feed.url), [cloud.feedUrl]);
+  }
+});
+
+test('a stale server index and unreachable GitHub assets recover the exact release on the saved HTTPS prefix', async t => {
+  for (const failure of ['manifest', 'installer']) {
+    const calls = [];
+    const h = harness({ downloadBaseUrl: 'https://updates.example.test/cove/',
+      resolveSources: (url, signal) => discoverUpdateSources(url, async (input, init) => {
+        calls.push(String(input));
+        assert.equal(init.headers['Cache-Control'], 'no-cache');
+        return Response.json({ tag_name: String(input).includes('api.github.com') ? 'v2.2.0' : 'v2.1.1' });
+      }, 100, Date.now, { signal, currentVersion: '2.1.1' }) });
+    t.after(() => h.controller.dispose());
+    h.updater.checkForUpdates = async () => {
+      const feed = h.feeds.at(-1);
+      if (feed.expectedVersion === '2.1.1') {
+        h.updater.emit('update-not-available', { version: '2.1.1' });
+      } else if (feed.url === github.feedUrl) {
+        if (failure === 'manifest') throw new Error('fetch failed');
+        h.updater.emit('update-available', { version: github.version, files: [{ url: 'Cove-Setup.exe', sha512: 'verified-hash' }] });
+        return { downloadPromise: Promise.reject(new Error('net::ERR_CONNECTION_CLOSED')) };
+      } else {
+        h.updater.emit('update-available', { version: cloud.version });
+        h.updater.emit('update-downloaded', { version: cloud.version });
+      }
+    };
+    await h.controller.checkNow();
+    await tick(); await tick();
+    assert.deepEqual(calls, ['https://updates.example.test/cove/releases/latest.json',
+      'https://api.github.com/repos/LumineTraveller/Cove/releases/latest']);
+    assert.deepEqual(h.feeds.map(feed => feed.url), [
+      'https://updates.example.test/cove/releases/v2.1.1/', github.feedUrl, cloud.feedUrl,
+    ]);
+    assert.equal(h.feeds.at(-1).expectedVersion, github.version);
+    assert.equal(h.feeds.at(-1).expectedSha512, failure === 'installer' ? 'verified-hash' : undefined);
+    assert.equal(h.controller.getState().status, 'downloaded');
+    assert.equal(h.controller.getState().source, 'cloud');
+  }
+});
+
+test('a failed server index is diagnosed without leaking response data; failed mirrors are each attempted once', async t => {
+  const entries = [];
+  const logger = { info: (...a) => entries.push(a), warn: (...a) => entries.push(a), error: (...a) => entries.push(a) };
+  const h = harness({ downloadBaseUrl: 'https://updates.example.test/cove', logger,
+    resolveSources: (url, signal) => discoverUpdateSources(url, async input => {
+      if (String(input).includes('api.github.com')) return Response.json({ tag_name: 'v2.2.0' });
+      return new Response('private error page: do-not-log');
+    }, 100, Date.now, { signal, logger, currentVersion: '2.1.1' }) });
+  t.after(() => h.controller.dispose());
+  h.updater.checkForUpdates = async () => { throw new Error('fetch failed'); };
+  assert.equal((await h.controller.checkNow()).status, 'error');
+  assert.deepEqual(h.feeds.map(feed => feed.url), [github.feedUrl, cloud.feedUrl]);
+  assert.ok(entries.some(([event, data]) => event.includes('版本索引请求失败') && data.source === 'cloud'));
+  assert.doesNotMatch(JSON.stringify(entries), /do-not-log/);
+  assert.equal((await h.controller.checkGithub()).status, 'error');
+  assert.deepEqual(h.feeds.map(feed => feed.url), [github.feedUrl, cloud.feedUrl, github.feedUrl]);
+  assert.ok(entries.some(([event]) => event.includes('仅检查 GitHub')));
+});
+
+test('a fallback cannot replace an installer with different bytes under the same version', async () => {
+  const provider = new BoundedUpdateProvider({ provider: 'custom', url: cloud.feedUrl,
+    expectedVersion: cloud.version, expectedSha512: 'first-source-digest', getCheckSignal: () => null,
+    fetchImpl: async () => Response.json({ version: cloud.version, sha512: 'first-source-digest',
+      files: [{ url: 'Cove-Setup-2.2.0.exe', size: 10, sha512: 'different-digest' }] }),
+  }, { channel: null, isAddNoCacheQuery: false }, { executor: {}, platform: 'win32', isUseMultipleRangeRequest: false });
+  await assert.rejects(provider.getLatestVersion(), /SHA512/);
+});
+
 test('metadata provider aborts its fetch and rejects index/manifest version skew', async () => {
   const abort = new AbortController();
   let requestSignal;

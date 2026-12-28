@@ -77,7 +77,7 @@ export function startAutoUpdater(isPackaged: boolean, isMaintenanceBusy: () => b
     resolveSources: async (serverUrl, signal) => {
       await cleanup;
       signal?.throwIfAborted();
-      return discoverUpdateSources(serverUrl, fetch, 6_000, Date.now, { signal, currentVersion: app.getVersion() });
+      return discoverUpdateSources(serverUrl, fetch, 6_000, Date.now, { signal, currentVersion: app.getVersion(), logger });
     },
   });
 }

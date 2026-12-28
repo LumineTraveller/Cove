@@ -4,8 +4,9 @@ import { UpdateCenter } from './UpdateCenter';
 import { CLIENT_VERSION, type ClientUpgradeRequirement } from '../clientVersion';
 import { UPDATE_SETTINGS_OPEN_EVENT } from '../update';
 
-function UpdateSettingsDialog({ onClose, requiredUpgrade, onRetryVersion }: {
+function UpdateSettingsDialog({ onClose, serverURL, requiredUpgrade, onRetryVersion }: {
   onClose(): void;
+  serverURL?: string;
   requiredUpgrade?: ClientUpgradeRequirement;
   onRetryVersion?: () => Promise<unknown>;
 }) {
@@ -23,12 +24,13 @@ function UpdateSettingsDialog({ onClose, requiredUpgrade, onRetryVersion }: {
         <div><h2 id="login-update-title">更新设置</h2><p>设置下载来源，检查并获取新版 Cove。</p></div>
         <button type="button" className="update-status-close" aria-label="关闭更新设置" onClick={onClose}><X size={19} /></button>
       </header>
-      <UpdateCenter embedded requiredUpgrade={requiredUpgrade} onRetryVersion={onRetryVersion} />
+      <UpdateCenter embedded serverURL={serverURL} requiredUpgrade={requiredUpgrade} onRetryVersion={onRetryVersion} />
     </div>
   </dialog>;
 }
 
-export function LoginUpdateSettings({ requiredUpgrade, onRetryVersion, inBrand = false }: {
+export function LoginUpdateSettings({ serverURL, requiredUpgrade, onRetryVersion, inBrand = false }: {
+  serverURL?: string;
   requiredUpgrade?: ClientUpgradeRequirement;
   onRetryVersion?: () => Promise<unknown>;
   inBrand?: boolean;
@@ -48,6 +50,6 @@ export function LoginUpdateSettings({ requiredUpgrade, onRetryVersion, inBrand =
       {inBrand ? <><span className="auth-update-version">v{CLIENT_VERSION}</span><span>检查更新</span></>
         : <><RefreshCw size={16} />更新设置</>}
     </button>
-    {open && <UpdateSettingsDialog onClose={close} requiredUpgrade={requiredUpgrade} onRetryVersion={onRetryVersion} />}
+    {open && <UpdateSettingsDialog onClose={close} serverURL={serverURL} requiredUpgrade={requiredUpgrade} onRetryVersion={onRetryVersion} />}
   </>;
 }

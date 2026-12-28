@@ -4,12 +4,13 @@ import type { CancellationToken, CustomPublishOptions, UpdateInfo, WindowsUpdate
 import { CancellationError } from './updater-runtime';
 import type { AppUpdater } from 'electron-updater/out/AppUpdater';
 import { GenericProvider } from 'electron-updater/out/providers/GenericProvider';
-import type { ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
+import { findFile, type ProviderRuntimeOptions } from 'electron-updater/out/providers/Provider';
 import { isSafeUpdateAssetUrl } from './update-download-transport';
 
 interface UpdateProviderOptions extends CustomPublishOptions {
   url: string;
   expectedVersion?: string;
+  expectedSha512?: string;
   getCheckSignal: () => AbortSignal | null;
   /** Only explicitly constructed local fixtures may opt into loopback HTTP. */
   allowLoopbackHttpForTests?: boolean;
@@ -97,6 +98,9 @@ export class BoundedUpdateProvider extends GenericProvider {
     if (this.options.getCheckSignal()?.aborted) throw new CancellationError();
     if (this.options.expectedVersion && info.version !== this.options.expectedVersion) {
       throw new Error('Release index and installer manifest identify different versions');
+    }
+    if (this.options.expectedSha512 && findFile(this.resolveFiles(info), 'exe')?.info.sha512 !== this.options.expectedSha512) {
+      throw new Error('Update sources disagree on the installer SHA512 for this version');
     }
     return info;
   }

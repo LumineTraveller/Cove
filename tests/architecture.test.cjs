@@ -359,6 +359,11 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
       baseSha256:'69097e8b781967f73186197ab9b67c31b3d128dff6f20e19252a9635c2942e2d',
       sha256:'4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506',
     }]]));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopPinnedCursor,overrides,
+    '7d60e4e8a9472834836a0d2cd0d8fc89dd1069ad',new Map([[remoteInputPath, {
+      baseSha256:'4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506',
+      sha256:'d36278fc19f2466b41b3906b031658c58764bbacc83609377c4f8d9e04bb557e',
+    }]]));
   const playbackChanges = new Map([
     ['apps/mobile/android/app/src/main/java/com/covemobile/MainApplication.kt', {
       baseSha256:'d0f0ae9594c0d55ff778cd5532d22cc812920d1b8025401f852ab18cd6e40088',

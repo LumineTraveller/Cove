@@ -14,18 +14,34 @@ using System.Windows.Forms;
 // Require consecutive observations from the same window. A hidden pointer on
 // its own (typing, video playback, touch) must not lock the viewer's mouse.
 internal sealed class RemoteMouseMode {
+    internal const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const uint MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000;
     private IntPtr owner;
     private bool candidate;
     private bool stationaryHide;
+    private bool pinned;
     private int lastX, lastY;
     public bool Relative { get; private set; }
+
+    // A game can clip to a single point (including a zero-area Windows RECT).
+    // These games can ignore MOVE_NOCOALESCE even when SendInput succeeds.
+    // Keep the uncoalesced path for games that confine to a whole window.
+    public uint RelativeMoveFlags {
+        get { return Relative && pinned ? MOUSEEVENTF_MOVE : MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE; }
+    }
+
+    public static bool IsPointClip(int left, int top, int right, int bottom) {
+        long width = (long)right - left, height = (long)bottom - top;
+        return width >= 0 && width <= 1 && height >= 0 && height <= 1;
+    }
 
     public void NoteAbsoluteMove(double x, double y) {
         // A game may recenter the pointer before our next observation.
         if (Math.Abs(x - .5) > .01 || Math.Abs(y - .5) > .01) stationaryHide = false;
     }
 
-    public bool Observe(IntPtr window, bool hidden, bool confined, bool centered, bool fullscreen, int x, int y) {
+    public bool Observe(IntPtr window, bool hidden, bool confined, bool centered, bool fullscreen, int x, int y,
+        bool pointClip = false) {
         bool sameWindow = owner == window;
         owner = window;
         if (!hidden) stationaryHide = true;
@@ -39,6 +55,9 @@ internal sealed class RemoteMouseMode {
         // motion can then take the hidden pointer away from the center.
         // Merely timing out at the center of a fullscreen movie isn't evidence.
         bool next = eligible && (confined || (fullscreen && ((centered && !stationaryHide) || (sameWindow && Relative))));
+        // Retain the clip kind through a momentary fullscreen unclip, never
+        // across a menu, a different foreground window or a desktop switch.
+        pinned = next && (confined ? pointClip : sameWindow && pinned);
         Relative = next && candidate && sameWindow;
         candidate = next;
         return Relative;
@@ -49,8 +68,6 @@ internal static class RemoteInputHelper
 {
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
-    private const uint MOUSEEVENTF_MOVE = 0x0001;
-    private const uint MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -238,9 +255,10 @@ internal static class RemoteInputHelper
     private static bool MonitorMouseMode;
 
     private static void ObserveMouseMode(IntPtr window, bool hidden = false,
-        bool confined = false, bool centered = false, bool fullscreen = false, int x = 0, int y = 0) {
+        bool confined = false, bool centered = false, bool fullscreen = false, int x = 0, int y = 0,
+        bool pointClip = false) {
         bool wasRelative = CursorMode.Relative;
-        if (CursorMode.Observe(window, hidden, confined, centered, fullscreen, x, y) == wasRelative) return;
+        if (CursorMode.Observe(window, hidden, confined, centered, fullscreen, x, y, pointClip) == wasRelative) return;
         PendingMinimize = IntPtr.Zero;
         Console.WriteLine(CursorMode.Relative ? "{\"relativeMouse\":true}" : "{\"relativeMouse\":false}");
         Console.Out.Flush();
@@ -286,7 +304,8 @@ internal static class RemoteInputHelper
         bool fullscreen = origin.x <= 2 && origin.y <= 2 &&
             right >= GetSystemMetrics(0) - 2 && bottom >= GetSystemMetrics(1) - 2;
         bool primary = p.x >= 0 && p.y >= 0 && p.x < GetSystemMetrics(0) && p.y < GetSystemMetrics(1);
-        ObserveMouseMode(window, inside && primary, confined, centered, fullscreen, p.x, p.y);
+        ObserveMouseMode(window, inside && primary, confined, centered, fullscreen, p.x, p.y,
+            RemoteMouseMode.IsPointClip(clip.left, clip.top, clip.right, clip.bottom));
     }
 
     private static string DesktopName(IntPtr desktop) {
@@ -422,7 +441,7 @@ internal static class RemoteInputHelper
         if (MonitorMouseMode && CursorMode.Relative != (message.relative == 1)) return;
         if (message.relative != 1) {
             if (MonitorMouseMode) CursorMode.NoteAbsoluteMove(message.x, message.y);
-            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
+            SendMouse(RemoteMouseMode.MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, message.x, message.y);
             return;
         }
         // A locked game's cursor can stay in the centre forever. Feed signed
@@ -433,7 +452,7 @@ internal static class RemoteInputHelper
             type = INPUT_MOUSE,
             U = new InputUnion { mi = new MOUSEINPUT {
                 dx = (int)message.x, dy = (int)message.y,
-                dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+                dwFlags = CursorMode.RelativeMoveFlags,
             } },
         });
     }

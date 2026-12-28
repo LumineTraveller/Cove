@@ -1,6 +1,8 @@
 import { compareSemanticVersions } from '@cove/contracts';
 import { UPDATE_DOWNLOAD_BASE_URL } from './update-config';
 import { normalizeUpdateServerUrl } from './update-settings';
+import { safeUpdateError } from './update-diagnostics';
+import type { LoggerLike } from './updater-core';
 
 // Discover the configured HTTPS download server first and GitHub as fallback.
 export type UpdateSourceId = 'github' | 'cloud';
@@ -50,6 +52,22 @@ export function compareReleaseVersions(left: string, right: string): number {
   return compareSemanticVersions(left.replace(/^v/i, ''), right.replace(/^v/i, '')) ?? 0;
 }
 
+function isStableTag(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^v?\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/.test(value)) return false;
+  const version = value.replace(/^v/, '');
+  return compareSemanticVersions(version, version) !== null;
+}
+
+/** A stale/unavailable index need not mean that the versioned files are missing.
+ * Only the version comes from the release API. The host and prefix belong to
+ * the user's saved HTTPS server, never to a URL supplied by a remote release. */
+export function serverReleaseForVersion(serverUrl: string, version: string): UpdateSourceCandidate | null {
+  const server = createServerSource(serverUrl);
+  if (!server || !isStableTag(version) || version.startsWith('v')) return null;
+  return { id: server.id, label: server.label, version, latencyMs: 0,
+    feedUrl: server.releaseBaseUrl + 'v' + encodeURIComponent(version) + '/' };
+}
+
 async function discoverSource(
   source: SourceDefinition,
   fetchImpl: FetchLike,
@@ -67,7 +85,7 @@ async function discoverSource(
   try {
     controller.signal.throwIfAborted();
     const response = await fetchImpl(source.apiUrl, {
-      headers: { Accept: 'application/json', 'User-Agent': 'Cove-Updater' },
+      headers: { Accept: 'application/json', 'User-Agent': 'Cove-Updater', 'Cache-Control': 'no-cache' },
       signal: controller.signal,
       redirect: 'error',
     });
@@ -90,9 +108,7 @@ async function discoverSource(
     } finally { await reader.cancel().catch(() => undefined); }
     controller.signal.throwIfAborted();
     const release = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tag_name?: unknown; prerelease?: unknown; draft?: unknown };
-    if (release.draft === true || release.prerelease === true || typeof release.tag_name !== 'string' ||
-        !/^v?\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/.test(release.tag_name) ||
-        compareSemanticVersions(release.tag_name.replace(/^v/i, ''), release.tag_name.replace(/^v/i, '')) === null) {
+    if (release.draft === true || release.prerelease === true || !isStableTag(release.tag_name)) {
       throw new Error(`${source.label} 没有可用的正式版本`);
     }
     const tag = release.tag_name;
@@ -121,7 +137,7 @@ export async function discoverUpdateSources(
   fetchImpl: FetchLike = fetch,
   timeoutMs = 6_000,
   now: () => number = Date.now,
-  options: { signal?: AbortSignal; currentVersion?: string } = {},
+  options: { signal?: AbortSignal; currentVersion?: string; logger?: Pick<LoggerLike, 'info' | 'warn'> } = {},
 ): Promise<UpdateSourceCandidate[]> {
   const sources = [createServerSource(serverUrl), GITHUB_SOURCE].filter(
     (source): source is SourceDefinition => source !== null,
@@ -129,18 +145,29 @@ export async function discoverUpdateSources(
   const discovered: UpdateSourceCandidate[] = [];
   for (const source of sources) {
     options.signal?.throwIfAborted();
+    options.logger?.info('[updater] 请求版本索引', { source: source.id, origin: new URL(source.apiUrl).origin });
     try {
       const candidate = await discoverSource(source, fetchImpl, timeoutMs, now, options.signal);
-      if (source.id !== 'cloud' || options.currentVersion === undefined || compareReleaseVersions(candidate.version, options.currentVersion) > 0) discovered.push(candidate);
-      // In the application, a configured server with a newer release is used
-      // immediately. GitHub is discovered only if that server/check/download
-      // fails, or the server has no update for the installed version.
-      if (source.id === 'cloud' && options.currentVersion !== undefined &&
-          compareReleaseVersions(candidate.version, options.currentVersion) > 0) return [candidate];
-    } catch {
+      options.logger?.info('[updater] 版本索引已返回', {
+        source: source.id, version: candidate.version, latencyMs: candidate.latencyMs,
+      });
+      if (source.id === 'cloud' && options.currentVersion !== undefined) {
+        // Validate an equal-version mirror too. Its successful check remains
+        // useful even if the optional probe for a newer GitHub release fails.
+        if (compareReleaseVersions(candidate.version, options.currentVersion) >= 0) return [candidate];
+        options.logger?.warn('[updater] 更新服务器版本低于当前客户端，继续检查 GitHub');
+        continue;
+      }
+      discovered.push(candidate);
+    } catch (cause) {
       options.signal?.throwIfAborted();
-      // Keep probing the lower-priority mirror when the preferred source is
-      // unavailable. The updater will report an error only if both fail.
+      const error = cause instanceof Error ? cause : new Error('版本索引请求失败');
+      const code = (error as Error & { cause?: NodeJS.ErrnoException }).cause?.code;
+      options.logger?.warn('[updater] 版本索引请求失败', {
+        source: source.id,
+        ...safeUpdateError(error instanceof SyntaxError ? new Error('版本索引不是有效的 JSON') : error),
+        ...(error.name === 'AbortError' ? { code: 'TIMEOUT' } : typeof code === 'string' ? { code } : {}),
+      });
     }
   }
   return discovered

@@ -992,7 +992,7 @@ export default function App() {
   if (startupState === 'checking' || startupState === 'offline') {
     return <main className="auth-page">
       <WindowTitleBar />
-      <LoginUpdateSettings requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
+      <LoginUpdateSettings serverURL={updateServerURL} requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
       <UpdateCenter allowDetails={false} serverURL={updateServerURL} requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
       <div className="cove-connection-scrim"><div className="cove-connection-modal" role="status">
         {startupState === 'checking' ? <LoaderCircle size={24} className="animate-spin" /> : <WifiOff size={24} />}
@@ -1014,7 +1014,7 @@ export default function App() {
             <div className="auth-brand">
               <img src="./assets/cove-icon.png" alt="Cove" />
               <span>Cove</span>
-              <LoginUpdateSettings inBrand requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
+              <LoginUpdateSettings inBrand serverURL={updateServerURL} requiredUpgrade={activeUpgrade} onRetryVersion={retryVersionPolicy} />
             </div>
             {/* 装饰性循环动画：静音、循环播放，且不进无障碍树。
                 muted 必须保留 —— 否则 Electron 的自动播放会被拦下。 */}

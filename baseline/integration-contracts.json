@@ -1220,6 +1220,17 @@
     "node_modules/yocto-queue": "0.1.0"
   },
   "nativeExtensionEvidence": {
+    "desktopPinnedCursor": {
+      "baseCommit": "7d60e4e8a9472834836a0d2cd0d8fc89dd1069ad",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506",
+          "sha256": "d36278fc19f2466b41b3906b031658c58764bbacc83609377c4f8d9e04bb557e",
+          "reason": "Use standard relative Windows mouse motion when the foreground game pins the cursor to a single point. Keep uncoalesced movement for window-confined games."
+        }
+      ]
+    },
     "mobileControlPlayback": {
       "baseCommit": "9383a7af53fc655c2192a8b3409c3d677ab52dc7",
       "modifiedOriginal": [

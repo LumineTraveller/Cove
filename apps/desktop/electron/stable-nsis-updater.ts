@@ -48,9 +48,10 @@ export class StableNsisUpdater extends NsisUpdater {
 
   override setFeedURL(options: PublishConfiguration | AllPublishOptions | string): void {
     if (typeof options !== 'string' && options.provider === 'generic') {
-      const source = options as GenericServerOptions & { expectedVersion?: string };
+      const source = options as GenericServerOptions & { expectedVersion?: string; expectedSha512?: string };
       super.setFeedURL({ provider: 'custom', updateProvider: BoundedUpdateProvider,
-        url: source.url, expectedVersion: source.expectedVersion, getCheckSignal: () => this.checkSignal,
+        url: source.url, expectedVersion: source.expectedVersion, expectedSha512: source.expectedSha512,
+        getCheckSignal: () => this.checkSignal,
         allowLoopbackHttpForTests: this.testPolicy?.allowLoopbackHttp === true });
     } else super.setFeedURL(options);
   }

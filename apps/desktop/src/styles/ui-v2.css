@@ -7620,9 +7620,6 @@ body .cove-window-controls button {
   border-radius: 14px;
   background: var(--surface);
 }
-.update-details-summary .update-check-button {
-  flex: 0 0 auto;
-}
 .update-details-progress {
   padding: 14px;
   border: 1px solid var(--line);
@@ -7769,10 +7766,6 @@ body .cove-window-controls button {
   }
   .update-details-summary {
     flex-wrap: wrap;
-  }
-  .update-details-summary .update-check-button {
-    width: calc(100% - 44px);
-    margin-left: 44px;
   }
   .update-step-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -9693,6 +9686,17 @@ html.viewport-resizing .cove-shell :is(.member-row, .control-ball, .share-status
   line-height: 1.4;
 }
 .update-source-actions button:hover:not(:disabled) { border-color: var(--blue); }
+.update-source-actions button.update-check-button {
+  background: #2867cb;
+  color: #fff;
+  border-color: transparent;
+}
+.update-source-actions button.update-check-button:hover:not(:disabled) { background: #225aaf; }
+:root[data-theme="dark"] .update-source-actions .update-check-button {
+  background: var(--blue);
+  color: #101722;
+}
+:root[data-theme="dark"] .update-source-actions .update-check-button:hover:not(:disabled) { background: #98bdff; }
 .update-source-actions button:disabled { opacity: 0.5; cursor: default; }
 .update-source-feedback { margin: 0; color: var(--green); font-size: 12px; }
 @media (max-width: 720px) {

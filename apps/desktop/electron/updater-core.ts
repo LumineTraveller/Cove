@@ -2,11 +2,15 @@ import { isUpdateBusy, transferPercent, type UpdateDownloadMode, type UpdateStat
 import { UPDATE_DOWNLOAD_BASE_URL } from './update-config';
 import { normalizeUpdateServerUrl, settingsForServerUrl, type UpdateSettings, type UpdateSettingsResult } from './update-settings';
 import { safeDownloadDiagnostic, safeUpdateError } from './update-diagnostics';
+import { compareReleaseVersions, serverReleaseForVersion, type UpdateSourceCandidate } from './update-sources';
+export type { UpdateSourceCandidate } from './update-sources';
 export type { UpdateState, UpdateStatus } from './update-state';
 
 export interface UpdateInfoLike {
   version: string;
   downloadedFile?: string;
+  sha512?: string;
+  files?: Array<{ url: string; sha512: string }>;
 }
 
 export interface DownloadProgressLike {
@@ -18,14 +22,6 @@ export interface DownloadProgressLike {
 
 export interface UpdateCheckResultLike {
   downloadPromise?: Promise<unknown> | null;
-}
-
-export interface UpdateSourceCandidate {
-  id: 'github' | 'cloud';
-  label: 'GitHub' | 'Cove 服务器' | '当前服务器' | '更新服务器';
-  version: string;
-  feedUrl: string;
-  latencyMs: number;
 }
 
 export interface LoggerLike {
@@ -187,6 +183,9 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
   let probingSources = false;
   let sources: UpdateSourceCandidate[] = [];
   let sourceIndex = -1;
+  let attemptServerUrl = '';
+  let knownInstaller: { version: string; sha512: string } | undefined;
+  let pendingServerResult: UpdateInfoLike | undefined;
   let deferredDownloadError: Error | null = null;
   let handledError: Error | null = null;
   let activeDownloadPromise: Promise<unknown> | null = null;
@@ -219,11 +218,13 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
     sourceIndex = index;
     sourceGeneration += 1;
     deferredDownloadError = null;
+    pendingServerResult = undefined;
     activeDownloadPromise = null;
     activeSource = source;
     updater.disableDifferentialDownload = false;
-    updater.setFeedURL?.({ provider: 'generic', url: source.feedUrl, useMultipleRangeRequest: false, expectedVersion: source.version });
-    logger.info(`[updater] 使用 ${source.label} 更新源 ${source.feedUrl}`);
+    updater.setFeedURL?.({ provider: 'generic', url: source.feedUrl, useMultipleRangeRequest: false, expectedVersion: source.version,
+      ...(knownInstaller?.version === source.version ? { expectedSha512: knownInstaller.sha512 } : {}) });
+    logger.info('[updater] 选用更新源', { source: source.id, version: source.version, origin: new URL(source.feedUrl).origin });
     logger.info('[updater] 下载方式：优先差分，失败时全量下载');
     return true;
   };
@@ -236,17 +237,25 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
   const onAvailable = (info: UpdateInfoLike) => {
     if (obsoleteCheck()) return;
     checking = false;
+    const sha512 = info.files?.find(file => /\.exe(?:[?#]|$)/i.test(file.url))?.sha512 ?? info.sha512;
+    if (sha512) knownInstaller = { version: info.version, sha512 };
     logger.info(`[updater] 发现新版本 ${info.version}，开始后台下载`);
     setState(stateForSource({ status: 'available', version: info.version, percent: 0,
       message: activeSource?.id === 'cloud' ? '发现新版本，准备从更新服务器下载。' : '发现新版本，准备下载。',
     }));
   };
-  const onNotAvailable = (info: UpdateInfoLike) => {
+  const publishNoUpdate = (info: UpdateInfoLike) => {
     if (obsoleteCheck()) return;
     checking = false;
     logger.info(`[updater] 当前已是最新版本 ${info.version}`);
     setWindowProgress(getWindow, -1);
     setState(stateForSource({ status: 'not-available', version: info.version, message: '当前已经是最新版本。' }));
+  };
+  const onNotAvailable = (info: UpdateInfoLike) => {
+    if (obsoleteCheck()) return;
+    // Do not flash “latest” while checking if a slow mirror is behind GitHub.
+    if (probingSources && activeSource?.id === 'cloud') pendingServerResult = info;
+    else publishNoUpdate(info);
   };
   const onProgress = (progress: DownloadProgressLike) => {
     if (disposed || !isDownloading()) return;
@@ -292,25 +301,46 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
   };
   const publishFinalError = (error: Error) => {
     checking = false;
-    logger.error('[updater] 自动更新失败', safeUpdateError(error));
+    logger.error('[updater] 更新失败', safeUpdateError(error));
     setWindowProgress(getWindow, -1);
     const code = (error as Error & { code?: string }).code;
     setState(stateForSource({ ...state, status: 'error', failedStage: state.status,
       message: state.status === 'finalizing' ? '传输结束，但校验或安装文件准备失败；请重试或手动下载。'
         : state.status === 'installing' ? '无法启动安装，请查看错误详情或手动下载安装。'
+        : !attemptServerUrl && (state.status === 'checking' || isDownloading())
+          ? configuredServerUrl ? 'GitHub 更新失败，请使用「检查更新」从已保存的服务器重试。'
+            : 'GitHub 更新失败，请填写 HTTPS 更新服务器地址后重试。'
         : isDownloading() ? '更新下载失败，请重试或从发布页手动下载。' : '检查更新失败，请检查网络后重试。',
       errorDetail: safeDownloadDiagnostic(error.message || String(error)), errorCode: typeof code === 'string' ? code : undefined,
     }));
   };
-  const appendGithubFallback = async () => {
+  const addVersionedServerFallback = () => {
+    const last = sources[sources.length - 1];
+    if (!attemptServerUrl || last?.id !== 'github' ||
+        sources.some(source => source.id === 'cloud' && source.version === last.version)) return;
+    // GitHub's API and its download host can fail independently. If the
+    // server index was stale or offline, try its exact versioned feed once
+    // after a GitHub failure. Never switch servers for GitHub-only checks.
+    const server = serverReleaseForVersion(attemptServerUrl, last.version);
+    if (server) sources.push(server);
+  };
+  const appendGithubFallback = async (onlyNewer = false) => {
     if (activeSource?.id !== 'cloud' || sources.some(source => source.id === 'github') || obsoleteCheck()) return;
-    const fallback = await resolveSources('', checkAbort?.signal);
-    if (!obsoleteCheck()) sources.push(...fallback.filter(source => source.id === 'github'));
+    const version = activeSource.version;
+    try {
+      const fallback = await resolveSources('', checkAbort?.signal);
+      if (obsoleteCheck()) return;
+      sources.push(...fallback.filter(source => source.id === 'github' &&
+        compareReleaseVersions(source.version, version) >= (onlyNewer ? 1 : 0)));
+      addVersionedServerFallback();
+    } catch (cause) {
+      if (!obsoleteCheck()) logger.warn('[updater] GitHub 版本索引不可用', safeUpdateError(cause instanceof Error ? cause : new Error(String(cause))));
+    }
   };
   const retryDownloadFromFallback = async (initialError: Error) => {
     retryingDownload = true;
     let lastError = initialError;
-    try { await appendGithubFallback(); } catch (cause) { logger.warn('[updater] GitHub fallback discovery failed', safeUpdateError(cause instanceof Error ? cause : new Error(String(cause)))); }
+    await appendGithubFallback();
     if (obsoleteCheck()) { retryingDownload = false; return; }
     while (selectSource(sourceIndex + 1)) {
       checking = true;
@@ -333,11 +363,12 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
     if (obsoleteCheck() || handledError === error) return;
     if (probingSources || retryingDownload) {
       if (isDownloading()) deferredDownloadError = error;
-      logger.warn('[updater] 当前更新源失败，准备尝试备用源', safeUpdateError(error));
+      logger.warn('[updater] 当前更新源请求失败', safeUpdateError(error));
       return;
     }
     handledError = error;
-    if (isDownloading() && (sourceIndex + 1 < sources.length || activeSource?.id === 'cloud')) {
+    if (isDownloading() && (sourceIndex + 1 < sources.length ||
+        (activeSource?.id === 'cloud' && !sources.some(source => source.id === 'github')))) {
       // Let electron-updater finish clearing its rejected download promise before
       // starting another source, or it may return the previous failed download.
       retryingDownload = true;
@@ -380,14 +411,20 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
     checkAbort = attempt;
     updater.setCheckSignal?.(attempt.signal);
     activeSource = undefined;
+    attemptServerUrl = githubOnly ? '' : configuredServerUrl;
+    knownInstaller = undefined;
     handledError = null;
     deferredDownloadError = null;
-    setState({ status: 'checking', message: '正在连接更新服务器。' });
+    logger.info(githubOnly ? '[updater] 用户选择仅检查 GitHub'
+      : attemptServerUrl ? '[updater] 优先检查已保存的更新服务器' : '[updater] 未配置更新服务器，手动检查 GitHub');
+    setState({ status: 'checking', message: attemptServerUrl ? '正在检查更新服务器。' : '正在检查 GitHub 更新。' });
     try {
-      sources = (await resolveSources(githubOnly ? '' : configuredServerUrl, attempt.signal))
+      sources = (await resolveSources(attemptServerUrl, attempt.signal))
         .filter(source => source.id === 'github' || source.id === 'cloud');
       if (obsoleteCheck()) return state;
-      if (!sources.length) throw new Error('更新服务器和 GitHub 均无法访问，请检查网络后重试。');
+      if (!sources.length) throw new Error(attemptServerUrl
+        ? '更新服务器和 GitHub 均未返回可用的版本信息。' : 'GitHub 版本信息不可用，请检查网络或设置更新服务器。');
+      addVersionedServerFallback();
       probingSources = true;
       let lastError: Error | null = null;
       for (let index = 0; index < sources.length; index += 1) {
@@ -401,9 +438,11 @@ export function configureAutoUpdater(options: AutoUpdaterOptions): AutoUpdaterCo
           observeDownload(result, generation);
           lastError = null;
           // A stale server manifest must not conceal a newer GitHub release.
-          if (sources[index]?.id === 'cloud' && state.status === 'not-available') {
-            await appendGithubFallback();
+          if (pendingServerResult) {
+            await appendGithubFallback(true);
+            if (obsoleteCheck()) return state;
             if (index + 1 < sources.length) continue;
+            publishNoUpdate(pendingServerResult);
           }
           break;
         } catch (cause) {

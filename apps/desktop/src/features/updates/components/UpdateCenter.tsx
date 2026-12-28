@@ -33,7 +33,8 @@ import {
 } from '../update';
 import '../../../styles/ui-v2.css';
 import type { UpdateSettings } from '../../../../electron/update-settings-types';
-import { UpdateSourceSettings } from './UpdateSourceSettings';
+import { normalizeUpdateServerUrl } from '../../../../electron/update-server-url';
+import { readPrefillPreference, UpdateSourceSettings } from './UpdateSourceSettings';
 
 const initialState: UpdateState = { status: 'idle' };
 
@@ -277,11 +278,11 @@ function UpdateProgress({
           <pre>{state.errorDetail}</pre>
         </details>
       )}
-      {stepIndex >= 0 && (
+      {stepIndex >= 0 && state.status !== 'downloaded' && (
         <p className="update-details-note">
           {state.status === 'installing'
             ? '安装过程由系统安装程序接管。'
-            : '关闭或切换页面不会取消更新；仅在开始安装时退出 Cove。传输 100% 不代表安装包已经就绪。'}
+            : '切换页面不会中断更新。安装包校验完成后即可重启更新。'}
         </p>
       )}
     </div>
@@ -340,6 +341,26 @@ export function UpdateCenter({
     }
   }, [embedded, onRetryVersion, requiredUpgrade]);
 
+  // Profile shortcuts and compact retries have no visible URL field. Ask for
+  // confirmation in the source form before using a suggested chat server.
+  const checkFromShortcut = useCallback(async () => {
+    if (readPrefillPreference() && normalizeUpdateServerUrl(serverURL)) {
+      try {
+        const current = await window.coveUpdater?.getSettings();
+        if (!current?.serverUrl) {
+          if (allowDetails) openUpdateDetails();
+          else openUpdateSettings();
+          return;
+        }
+      } catch {
+        setActionError('读取更新设置失败，请打开更新设置后重试。');
+        setOpen(true);
+        return;
+      }
+    }
+    await checkNow();
+  }, [allowDetails, checkNow, serverURL]);
+
   useEffect(() => {
     let active = true;
     const updater = window.coveUpdater;
@@ -353,7 +374,7 @@ export function UpdateCenter({
   }, []);
 
   useEffect(() => {
-    if (!requiredUpgrade || !settings?.automaticEnabled) {
+    if (embedded || !requiredUpgrade || !settings?.automaticEnabled) {
       requiredCheckRef.current = '';
       return;
     }
@@ -361,7 +382,7 @@ export function UpdateCenter({
     if (requiredCheckRef.current === key) return;
     requiredCheckRef.current = key;
     void checkNow(false, 'automatic');
-  }, [checkNow, requiredUpgrade, settings?.automaticEnabled]);
+  }, [checkNow, embedded, requiredUpgrade, settings?.automaticEnabled]);
 
   useEffect(() => {
     const updater = window.coveUpdater;
@@ -403,16 +424,18 @@ export function UpdateCenter({
         setOpen(true);
       }
     });
-    const handleOpen = () => {
-      void checkNow();
-    };
-    window.addEventListener(UPDATE_CENTER_OPEN_EVENT, handleOpen);
     return () => {
       active = false;
       unsubscribe?.();
-      window.removeEventListener(UPDATE_CENTER_OPEN_EVENT, handleOpen);
     };
-  }, [checkNow, embedded]);
+  }, [embedded]);
+
+  useEffect(() => {
+    if (embedded) return;
+    const handleOpen = () => { void checkFromShortcut(); };
+    window.addEventListener(UPDATE_CENTER_OPEN_EVENT, handleOpen);
+    return () => window.removeEventListener(UPDATE_CENTER_OPEN_EVENT, handleOpen);
+  }, [checkFromShortcut, embedded]);
 
   useEffect(() => {
     if ((!embedded && !open) || !isUpdateBusy(state.status)) return;
@@ -506,8 +529,9 @@ export function UpdateCenter({
   };
   const retryLabel = state.status === 'not-available' ? '重新检查' : '检查更新';
   const currentVersion = `Cove v${packageInfo.version}`;
-  const targetVersion = state.version ? ` → v${state.version}` : '';
+  const targetVersion = state.version && state.version !== packageInfo.version ? ` → v${state.version}` : '';
   const busy = isUpdateBusy(state.status);
+  const readyForInstall = state.status === 'downloaded' || state.status === 'installing';
   const installable = !requiredUpgrade || Boolean(state.version && !requiresClientUpgrade(requiredUpgrade, state.version));
   const upgradeNotice = requiredUpgrade ? (
     <p className="update-warning" role="alert">
@@ -523,8 +547,10 @@ export function UpdateCenter({
   if (embedded) {
     return (
       <section className="update-center-details" aria-label="Cove 更新详情">
-        <UpdateSourceSettings settings={settings} currentServerUrl={serverURL} busy={busy} loadError={settingsError} onSaved={setSettings}
-          onGithubCheck={() => { void checkNow(true, 'github'); }} />
+        {!readyForInstall && (
+          <UpdateSourceSettings settings={settings} currentServerUrl={serverURL} busy={busy} loadError={settingsError}
+            onSaved={setSettings} onCheck={() => checkNow()} />
+        )}
         <div className="update-details-summary">
           <StatusIcon state={state} />
           <div className="update-details-summary-copy" aria-live="polite">
@@ -536,27 +562,11 @@ export function UpdateCenter({
             </small>
             <p>{state.message ?? compactStatusMessage(state)}</p>
           </div>
-          <button
-            type="button"
-            className="update-check-button"
-            onClick={() => {
-              void checkNow();
-            }}
-            disabled={busy}
-          >
-            {busy ? (
-              <LoaderCircle size={16} className="update-status-spin" />
-            ) : (
-              <RefreshCw size={16} />
-            )}
-            {busy ? '检查中…' : '检查更新'}
-          </button>
         </div>
 
-        <UpdateProgress state={state} clock={clock} />
         {upgradeNotice}
 
-        {(state.status === 'downloaded' || state.status === 'installing') && (
+        {readyForInstall && (
           <div className="update-details-actions">
             {state.status === 'downloaded' && installable && (
               <button
@@ -584,9 +594,15 @@ export function UpdateCenter({
           </p>
         )}
 
+        <UpdateProgress state={state} clock={clock} />
         <details className="update-manual-tools">
           <summary>排查与手动下载</summary>
           <div>
+            {!readyForInstall && (
+              <button type="button" disabled={busy || !settings} onClick={() => void checkNow(true, 'github')}>
+                <Download size={14} />仅用 GitHub 检查并下载
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -679,7 +695,7 @@ export function UpdateCenter({
             type="button"
             className="update-secondary-action"
             onClick={() => {
-              void checkNow();
+              void checkFromShortcut();
             }}
           >
             <RefreshCw size={15} />
