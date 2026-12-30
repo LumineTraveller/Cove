@@ -140,6 +140,112 @@ internal class MouseModes {
   assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
 });
 
+test('desktop pointer pacing preserves turns, barriers and the last target across burst delivery', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-pointer-playout-'));
+  const fixture = path.join(temp, 'playout.cs');
+  const executable = path.join(temp, 'playout.exe');
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
+  fs.writeFileSync(fixture, `
+using System;
+internal class PlayoutTest {
+    public static int Main() {
+        double x = 0, y = 0;
+        int count = 0;
+        var m = new RemotePointerPlayout((relative, a, b) => {
+            if (relative && (Math.Truncate(a) != a || Math.Truncate(b) != b)) throw new Exception("fraction");
+            x = relative ? x + a : a;
+            y = relative ? y + b : b;
+            ++count;
+        });
+        m.Push(false, .1, .5, 0);
+        if (m.Pending || x != .1 || count != 1) return 1;
+        m.Push(false, .2, .5, 8);
+        if (!m.Pending || x <= .1 || x >= .2) return 2;
+        var due = m.Due;
+        m.Push(false, .22, .5, 8.2);
+        if (m.Due != due) return 3;
+        m.Advance(due);
+        if (x <= .1 || x > .22) return 4;
+        m.Advance(14.1);
+        if (m.Pending || x != .22) return 5;
+        m.Push(false, .23, .5, 16);
+        m.Finish(); // release button before the final tick
+        int edge = count;
+        m.Advance(30);
+        if (x != .23 || m.Pending || edge != count) return 6;
+        m.Push(false, .8, .2, 36);
+        if (x != .8 || m.Pending) return 7;
+        m.Push(false, .81, .2, 46);
+        m.Cancel(); // local priority, secure desktop or session teardown
+        edge = count;
+        m.Advance(52);
+        if (edge != count || m.Pending) return 8;
+        x = y = 0;
+        int expectedX = 0, expectedY = 0;
+        double now = 70;
+        for (int i = 0; i < 600; ++i) {
+            int dx = (i % 21 < 10 ? 1 : -1) * (i % 17 + 1), dy = i % 7 - 3;
+            expectedX += dx; expectedY += dy;
+            now += i % 4 == 0 ? 17 : i % 4 == 1 ? .2 : 8;
+            while (m.Pending && m.Due <= now) m.Advance(m.Due);
+            m.Push(true, dx, dy, now);
+            if (i % 29 == 28) m.Finish();
+        }
+        m.Advance(now + 7);
+        if (m.Pending || x != expectedX || y != expectedY) return 9;
+        m.Push(true, 1, 1, now + 12);
+        m.Push(false, .33, .47, now + 12.2);
+        m.Advance(now + 40);
+        if (x != .33 || y != .47 || m.Pending) return 10;
+        // After a network gap the first movement is immediate. A coalesced
+        // update cannot keep delaying completion or pass the known target.
+        now += 100;
+        m.Push(false, .33, .47, now);
+        m.Push(false, .43, .47, now + 18);
+        if (x < .38 || x > .43 || !m.Pending) return 11;
+        double nextTick = m.Due;
+        m.Push(false, .46, .47, now + 18.25);
+        if (nextTick != m.Due) return 12;
+        m.Advance(nextTick);
+        m.Advance(now + 25);
+        if (x != .46 || m.Pending) return 13;
+        // Recurring stalls followed by batches of positions must keep a
+        // moving target alive without extrapolating, including after a turn.
+        now += 200;
+        m.Push(false, .1, .5, now);
+        m.Push(false, .12, .5, now + 24);
+        m.Advance(now + 31);
+        m.Push(false, .14, .5, now + 32);
+        m.Advance(now + 39);
+        m.Push(false, .16, .5, now + 55);
+        m.Advance(now + 62);
+        m.Push(false, .18, .5, now + 63);
+        m.Advance(now + 72);
+        if (!m.Pending || x <= .16 || x >= .18) return 14;
+        m.Push(false, .15, .5, now + 73);
+        m.Finish();
+        edge = count;
+        m.Advance(now + 97);
+        if (x != .15 || m.Pending || edge != count) return 15;
+        m.Push(false, .17, .5, now + 101);
+        m.Push(false, .18, .5, now + 109);
+        m.Advance(now + 116);
+        if (m.Pending || x != .18) return 16;
+        return 0;
+    }
+}`);
+  const compiler = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+  const source = fileURLToPath(new URL('../electron/remote-input-helper.cs', import.meta.url));
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 10_000 } as const;
+  const built = spawnSync(compiler, ['/nologo', '/target:exe', '/platform:x64', '/main:PlayoutTest',
+    '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', `/out:${executable}`, source, fixture], options);
+  assert.equal(built.status, 0, built.error?.message ?? built.stdout + built.stderr);
+  const run = spawnSync(executable, [], options);
+  assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
+});
+
 test('Windows helper starts, acknowledges consumption and stops without consuming later input', { skip: process.platform !== 'win32' }, t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-input-test-'));
   const executable = path.join(directory, 'remote-input-helper.exe');
@@ -186,6 +292,8 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         Console.WriteLine(new JavaScriptSerializer().Serialize(record));
         return count;
     }`).replace('        StartMouseActivityHook();', '        // No global hook in this owned fixture.')
+      .replace('long now = TouchClock.ElapsedMilliseconds;', `long now = TouchClock.ElapsedMilliseconds;
+        if (Environment.GetEnvironmentVariable("COVE_TEST_DUE_HOLD") == "1") LastFrame = now - 41;`)
       .replace('private static bool InputDesktopIsActive() {', `private static bool InputDesktopIsActive() {
         var signal = Environment.GetEnvironmentVariable("COVE_FIXTURE_DESKTOP_SIGNAL");
         if (signal != null) return !System.IO.File.Exists(signal);`)
@@ -217,9 +325,11 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
         `/out:${executable}`, '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', fixtureSource],
         { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
       assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
-      const run = (messages: object[]) => {
+      assert.match(stubbed, /COVE_TEST_DUE_HOLD/);
+      const run = (messages: object[], holdDue = false) => {
         const child = spawnSync(executable, ['0'], { input: messages.map(message => JSON.stringify(message)).join('\n') + '\n',
-          encoding: 'utf8', windowsHide: true, timeout: 3000, env: fixtureEnv });
+          encoding: 'utf8', windowsHide: true, timeout: 3000,
+          env: { ...fixtureEnv, COVE_TEST_DUE_HOLD: holdDue ? '1' : '0' } });
         assert.equal(child.status, 0, child.stderr);
         return child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
       };
@@ -227,6 +337,15 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       const first = { id: 31, x: .25, y: .25 };
       const second = { id: 3, x: .5, y: .5 };
       const moved = { ...second, x: .75 };
+      const delayed = run([
+        { type: 'touch', seq: 1, phase: 'start', contacts: [second] },
+        { type: 'touch', seq: 2, phase: 'move', contacts: [moved] },
+        { type: 'touch', seq: 3, phase: 'end', contacts: [] },
+      ], true).flatMap(row => row.touches ?? []);
+      assert.deepEqual(delayed.map(p => p.flags), [0x10006, 0x20006, 0x40000],
+        'a pending touch replaces a due stationary frame');
+      assert.ok(delayed[1].x > delayed[0].x);
+      assert.equal(delayed[1].x, delayed[2].x);
       const gesture = run([
         { phase: 'move', contacts: [first] },
         { phase: 'start', contacts: [first] },

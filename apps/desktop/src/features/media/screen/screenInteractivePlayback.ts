@@ -1,3 +1,4 @@
+import { ScreenFrameProgress, type ScreenProgress } from './screenFrameProgress';
 import { ScreenOutputClock } from './screenFrameCadence';
 import { openScreenSpeaker } from './screenAudioOutput';
 import { av1ScreenCodec, screenVideoCodec } from './screenVideoCodec';
@@ -229,10 +230,14 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown, a
     let disposed = false;
     let generation = 0;
     let delivering = false;
+    let deliveredAt = -Infinity;
     let observer: Observer | undefined;
     const receiver: Receiver = {
       resumed: new Set(),
-      hasVideoOutput: () => delivering && !failed,
+      // A mobile projection can legitimately hold the decoder for ten
+      // seconds while idle. Only recent output vetoes an independent,
+      // positively confirmed stall on the incoming video track.
+      hasVideoOutput: () => delivering && !failed && performance.now() - deliveredAt < 1_100,
       softwareVideo: supported === 'software',
       reconnectSpeaker(port) {
         if (kind !== 'audio' || disposed || failed || !observer) return false;
@@ -290,7 +295,13 @@ export async function prepareScreenReceiver(kind: string, parameters: unknown, a
         receiver.resumed.forEach(resume => resume(true));
       }
       else if (data.id === generation) {
+        if (data.type === 'progress') {
+          if (delivering && Number.isFinite(data.at))
+            deliveredAt = Math.min(performance.now(), data.at - performance.timeOrigin);
+          return;
+        }
         delivering = data.type === 'video';
+        if (delivering) deliveredAt = performance.now();
         observer?.(data.type);
       }
     };
@@ -633,21 +644,71 @@ class ScreenDecoderHealth {
 export function guardScreenVideo(
   receiver: RTCRtpReceiver,
   current: () => boolean,
-  recover: () => void,
+  recover: (reason?: 'assembly' | 'decoder' | 'silent') => boolean | void,
   requestKeyFrame?: (reason: 'loss' | 'startup') => void,
-  replaceDecoder?: () => void,
+  replaceDecoder?: () => boolean | void,
+  probeFlow?: () => Promise<boolean>,
+  nativeOnly = false,
 ) {
   const watchingSince = performance.now();
   const decoder = new ScreenDecoderHealth();
   let disposed = false;
-  type Progress = {
-    ssrc: number; packetsReceived: number; pliCount: number; framesDecoded: number;
-    framesReceived: number; packetsLost: number; nackCount: number; timestamp: number;
-  };
-  let previous: Progress | undefined;
+  const progress = new ScreenFrameProgress();
+  let previous: ScreenProgress | undefined;
+  let lastPacketAt = watchingSince;
+  let nextHealthCheck = -Infinity;
+  let endedSample = false;
+  let nextProbe = watchingSince + 2_400;
+  let probing = false;
+  let confirmed = false;
+  let failures = 0;
+  let delivered: RTCRtpSynchronizationSource | undefined;
+  function syncAdvanced() {
+    // A native track can be rendering while its RTCStatsReport is empty.
+    // Check the independent playout timestamp again after the server replies.
+    try {
+      if (typeof receiver.getSynchronizationSources !== 'function') return undefined;
+      const latest = receiver.getSynchronizationSources()
+        .find(s => s.source !== 1234 && Number.isFinite(s.rtpTimestamp));
+      if (!latest) return false;
+      const prior = delivered;
+      delivered = latest;
+      return !prior || latest.source !== prior.source || latest.rtpTimestamp !== prior.rtpTimestamp;
+    } catch { return undefined; }
+  }
+
+  function checkSilence(row?: ScreenProgress, prior?: ScreenProgress) {
+    const now = performance.now();
+    if (!probeFlow) return false;
+    const changed = !endedSample && row && (!prior || row.ssrc !== prior.ssrc || row.packetsReceived !== prior.packetsReceived ||
+      row.framesDecoded !== prior.framesDecoded);
+    const advanced = !endedSample && syncAdvanced();
+    // When both observation APIs fail there is no evidence of a local stall.
+    if (changed || tracks.get(receiver.track)?.hasVideoOutput() || advanced ||
+        (statsFailures && advanced === undefined)) {
+      confirmed = false;
+      lastPacketAt = now;
+      failures = 0;
+      return false;
+    }
+    if (confirmed) {
+      confirmed = false;
+      return true;
+    }
+    if (probing || now - lastPacketAt < (started ? 1_600 : 2_400) || now < nextProbe) return false;
+    const sample = lastPacketAt;
+    nextProbe = now + Math.min(30_000, 5_000 * 2 ** failures);
+    failures = Math.min(failures + 1, 3);
+    probing = true;
+    // No packets can also mean an idle source. Only act on positive evidence
+    // from the current publisher, rechecking local progress on the next tick.
+    void probeFlow().then(active => {
+      if (active && !disposed && current() && sample === lastPacketAt) confirmed = true;
+    }).catch(() => {}).finally(() => { probing = false; });
+    return false;
+  }
   let started = false;
   let stalled = 0;
-  let samples = 0;
   let statsFailures = 0;
   let lastRequest = -Infinity;
   let requestedAtFrame = -1;
@@ -655,21 +716,40 @@ export function guardScreenVideo(
     if (disposed || !current()) return;
     let verifyGap = false;
     try {
-      const report = await receiver.getStats();
+      let report: RTCStatsReport | undefined;
+      try {
+        report = await receiver.getStats();
+        statsFailures = 0;
+      } catch {
+        // A rejected read breaks consecutive counters but need not disable
+        // the independent synchronization-source and upstream checks.
+        statsFailures++;
+      }
       if (disposed || !current()) return;
-      statsFailures = 0;
-      const row = [...report.values()].find(entry => entry.type === 'inbound-rtp' &&
+      const row = report && [...report.values()].find(entry => entry.type === 'inbound-rtp' &&
         entry.kind === 'video' && entry.ssrc !== 1234 &&
         (!entry.trackIdentifier || entry.trackIdentifier === receiver.track.id));
       if (row && (row.framesReceived > 0 || row.framesDecoded > 0 || row.codecId)) started = true;
       const prev = previous;
       previous = row;
-      if (replaceDecoder) {
+      // Chromium can keep advancing the receiver's RTP and decode counters
+      // after its output track ends. Check two samples taken after the end,
+      // so progress from before an intentional teardown cannot qualify.
+      const wasEnded = endedSample;
+      endedSample = receiver.track.readyState === 'ended';
+      const endedWithInput = endedSample && wasEnded && row && prev && row.ssrc === prev.ssrc &&
+        row.timestamp >= prev.timestamp + 250 && row.packetsReceived >= prev.packetsReceived + 3 &&
+        (row.framesDecoded > prev.framesDecoded || row.framesReceived > prev.framesReceived) &&
+        !tracks.get(receiver.track)?.hasVideoOutput();
+      if (nativeOnly) {
+        nextHealthCheck = !endedSample && row && row.framesDecoded >= 5 &&
+          (!prev || row.ssrc !== prev.ssrc || row.framesDecoded > prev.framesDecoded)
+          ? performance.now() + 4_500 : -Infinity;
+      }
+      if (!endedSample && replaceDecoder) {
         const action = decoder.observe(row, prev);
         if (action === 'replace' && !tracks.get(receiver.track)?.hasVideoOutput()) {
-          disposed = true;
-          replaceDecoder();
-          return;
+          if (replaceDecoder() !== false) { disposed = true; return; }
         }
         verifyGap = action === 'check';
       }
@@ -677,7 +757,7 @@ export function guardScreenVideo(
       // seconds despite repeated NACKs. The first AV1 temporal-layer change
       // can also forward just the tail of a frame with continuous RTP sequence
       // numbers. In that case the server must confirm the layer change.
-      if (requestKeyFrame && row?.framesDecoded > 0 && Number.isFinite(row.framesReceived) &&
+      if (!endedSample && requestKeyFrame && row?.framesDecoded > 0 && Number.isFinite(row.framesReceived) &&
           Number.isFinite(row.pliCount) && row.timestamp - lastRequest >= 3_000 &&
           row.framesDecoded !== requestedAtFrame && !tracks.get(receiver.track)?.hasVideoOutput()) {
         const startup = performance.now() - watchingSince < 2_700 &&
@@ -703,7 +783,7 @@ export function guardScreenVideo(
         }
       }
       let restart = false;
-      if (row && prev && row.ssrc === prev.ssrc && row.packetsReceived >= prev.packetsReceived + 5 &&
+      if (!endedSample && row && prev && row.ssrc === prev.ssrc && row.packetsReceived >= prev.packetsReceived + 5 &&
           row.pliCount > prev.pliCount && !tracks.get(receiver.track)?.hasVideoOutput()) {
         if (!started && row.framesReceived === 0 && row.framesDecoded === 0 &&
             prev.packetsReceived > 0 && prev.pliCount > 0) restart = true;
@@ -719,20 +799,33 @@ export function guardScreenVideo(
         stalled = stuck ? stalled + 1 : 0;
         if (stalled >= 2) restart = true;
       } else stalled = 0;
-      if (restart) {
-        disposed = true;
-        recover();
-        return;
+      const stopped = progress.sample(row, prev, endedSample || Boolean(tracks.get(receiver.track)?.hasVideoOutput()));
+      const silent = endedWithInput || checkSilence(row, prev);
+      if (endedSample && !wasEnded) verifyGap = true;
+      // The flow check samples two publisher counters 420 ms apart.
+      // Revalidate promptly after it returns instead of adding a full second.
+      if (probing || (progress.verifying && row && prev &&
+          row.packetsReceived - prev.packetsReceived >= 12)) verifyGap = true;
+      if (restart || stopped || silent) {
+        if (recover(stopped ?? (silent ? 'silent' : 'decoder')) !== false) {
+          disposed = true;
+          return;
+        }
+        stalled = 0;
+        progress.reset();
       }
     } catch {
       // A transient stats error is not a stalled interval. Do not join the
       // observations on either side of it, or abandon a working watchdog.
       previous = undefined;
       stalled = 0;
-      if (++statsFailures >= 5) return;
+      progress.reset();
+      lastPacketAt = performance.now();
+      confirmed = false;
+      statsFailures++;
     }
-    if (!disposed && current() && (started || ++samples < 5))
-      schedule(verifyGap ? 300 : started ? 1_000 : 700);
+    if (!disposed && current())
+      schedule(verifyGap ? 300 : statsFailures >= 5 ? 5_000 : started ? 1_000 : 700);
   };
 
   // The synchronization source advances only when a frame is delivered
@@ -755,8 +848,27 @@ export function guardScreenVideo(
     } catch { /* Keep the normal stats interval. */ }
     return false;
   }
+  // Native playback needs no full RTC report while its presentation
+  // timestamp advances. Keep occasional decoder checks, and resume the
+  // normal repair loop immediately on a missed timestamp or an API error.
+  function watchNative() {
+    if (disposed || !current()) return;
+    const now = performance.now();
+    if (receiver.track.readyState === 'ended' || now >= nextHealthCheck || !syncAdvanced()) {
+      void check();
+      return;
+    }
+    lastPacketAt = now;
+    failures = 0;
+    timer = setTimeout(watchNative, 450);
+  }
   function schedule(delay: number) {
-    if (!requestKeyFrame || delay <= 300 || typeof receiver.getSynchronizationSources !== 'function') {
+    if (nativeOnly && delay > 300 && !statsFailures && !probing && !confirmed &&
+        typeof receiver.getSynchronizationSources === 'function' && performance.now() < nextHealthCheck) {
+      timer = setTimeout(watchNative, 450);
+      return;
+    }
+    if (!requestKeyFrame || delay <= 300 || statsFailures >= 5 || typeof receiver.getSynchronizationSources !== 'function') {
       timer = setTimeout(check, delay);
       return;
     }

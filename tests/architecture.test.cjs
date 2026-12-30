@@ -364,6 +364,29 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
       baseSha256:'4df72c430f483dadfc24c3fe4a3d24f5aa23d9c0fb7f70610fb8ef4cc2490506',
       sha256:'d36278fc19f2466b41b3906b031658c58764bbacc83609377c4f8d9e04bb557e',
     }]]));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopTouchTiming,overrides,
+    '7c30b8c21160de074393aaa6369480b39ecec358',new Map([[remoteInputPath, {
+      baseSha256:'d36278fc19f2466b41b3906b031658c58764bbacc83609377c4f8d9e04bb557e',
+      sha256:'b5c8a79525913311f8af33f70de0d660bd8aed66ae6f536291626b850ea819d5',
+    }]]));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopPointerPlayout,overrides,
+    '7c30b8c21160de074393aaa6369480b39ecec358',new Map([[remoteInputPath, {
+      baseSha256:'b5c8a79525913311f8af33f70de0d660bd8aed66ae6f536291626b850ea819d5',
+      sha256:'fa5f2a062ad2dff678c300eb7b11a16481057398cb0ae304e26b75f52d37043f',
+    }]]));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopPointerBurstRecovery,overrides,
+    '7c30b8c21160de074393aaa6369480b39ecec358',new Map([[remoteInputPath, {
+      baseSha256:'fa5f2a062ad2dff678c300eb7b11a16481057398cb0ae304e26b75f52d37043f',
+      sha256:'b713829de2168853df9bb3466df29c3b643574f42aeb85206d70272708e3182f',
+    }]]));
+  const voiceAdapter = 'apps/desktop/src/features/media/microphone/rnnoiseProcessor.js';
+  assert.ok(!overrides.has(voiceAdapter));
+  overrides.set(voiceAdapter,originalHashes.get(voiceAdapter));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopVoiceWorkletGain,overrides,
+    '7c30b8c21160de074393aaa6369480b39ecec358',new Map([[voiceAdapter, {
+      baseSha256:'983a1625a8d1cee19127753c71764a374978632398740946ed1af28b59886075',
+      sha256:'5bfdd701a2d8a340eaa303b2a1beab6eb74deb8c8329d5956841184185021542',
+    }]]));
   const playbackChanges = new Map([
     ['apps/mobile/android/app/src/main/java/com/covemobile/MainApplication.kt', {
       baseSha256:'d0f0ae9594c0d55ff778cd5532d22cc812920d1b8025401f852ab18cd6e40088',

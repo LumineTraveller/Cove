@@ -70,4 +70,49 @@ public class CoveScreenResumeRateTest {
         assertEquals(0, rate.resumed(22000));
         assertEquals(0, idle().resumed(26000));
     }
+
+    @Test public void movingEstimateNeedsCleanFeedbackAndHasNoRecurringFloor() {
+        CoveScreenResumeRate r = new CoveScreenResumeRate();
+        assertEquals(0, r.motionProbe(1000, 30, 27, 300000, 5_000_000, 1, .02, 0));
+        assertEquals(0, r.motionProbe(2000, 60, 28, 314000, 80_000, 4, .03, .05));
+        assertEquals(0, r.motionProbe(3000, 90, 30, 324000, 90_000, 4, .02, 0));
+        assertEquals(350_000, r.motionProbe(4000, 120, 31, 340000, 95_000, 4, .022, 0));
+        assertEquals(0, r.motionProbe(5000, 150, 32, 360000, 200_000, 4, .02, 0));
+        assertEquals(0, r.motionProbe(6000, 180, 33, 380000, 300_000, 4, .02, 0));
+        assertEquals(0, r.resumed(6001));
+    }
+
+    @Test public void noMotionProbeForIdleSourceHealthyFpsOrUnconfirmedNetwork() {
+        for (int variant = 0; variant < 7; variant++) {
+            CoveScreenResumeRate r = new CoveScreenResumeRate();
+            for (int i = 1; i <= 8; ++i)
+                assertEquals(0, r.motionProbe(i * 1000L, (variant == 0 ? 1 : 30) * i,
+                    (variant == 1 ? 30 : 2) * i, variant == 6 ? 500000 : i * 10000,
+                    variant == 2 ? 2000000 : 160000, variant == 3 ? i : 0,
+                    variant == 4 ? .16 : .04, variant == 5 ? Double.NaN : 0));
+        }
+    }
+
+    @Test public void recoveryUsesRecentMotionOnlyAfterHealthyReports() {
+        CoveScreenResumeRate r = new CoveScreenResumeRate();
+        assertEquals(0, r.motionProbe(1000, 30, 30, 1250000, 10_000_000, 1, .020, 0));
+        assertEquals(0, r.motionProbe(2000, 60, 60, 2500000, 10_000_000, 1, .020, 0));
+        assertEquals(0, r.motionProbe(3000, 90, 68, 2560000, 480_000, 2, .025, 0));
+        assertFalse(r.verifyingMotion());
+        assertEquals(0, r.motionProbe(4000, 120, 76, 2620000, Double.NaN, 2, .022, 0));
+        assertTrue(r.verifyingMotion());
+        assertEquals(1_920_000, r.motionProbe(4500, 135, 80, 2650000, Double.NaN, 2, .022, 0));
+        assertFalse(r.verifyingMotion());
+        assertEquals(0, r.motionProbe(5500, 165, 88, 2710000, 480_000, 2, .022, 0));
+    }
+
+    @Test public void noRestartFromStaleThroughputOrWhenOutputIsStillDense() {
+        CoveScreenResumeRate r = new CoveScreenResumeRate();
+        for (int n = 1; n <= 3; n++)
+            assertEquals(0, r.motionProbe(n * 1000L, 30*n, 30*n, 500000*n, 4_000_000, 0, .02, 0));
+        for (int n = 16; n <= 20; n++)
+            assertEquals(0, r.motionProbe(n * 1000L, 30*n, 6*n, 3000000+n*50000, Double.NaN, 0, .02, 0));
+        for (int n = 21; n <= 25; n++)
+            assertEquals(0, r.motionProbe(n * 1000L, 30*n, 6*n, 3000000+n*250000, 550_000, 0, .02, 0));
+    }
 }

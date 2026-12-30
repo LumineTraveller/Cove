@@ -29,6 +29,7 @@ import { NavigationRailV2 } from './components/NavigationRailV2';
 import { SharedBadges } from '../profiles/MemberAvatar';
 import { MeteredMemberAvatar, MeteredVolumeControl, MeteredVerticalVolume } from '../media/components/AudioMeterBindings';
 import { ShareViewV2 } from '../media/screen/ShareViewV2';
+import { VoiceDiagnostics } from '../media/diagnostics/VoiceDiagnostics';
 import { ControlBallV2 } from '../media/components/ControlBallV2';
 import { AudioShareMenuV2 } from '../media/application-audio/AudioShareMenuV2';
 import { RoomAppearanceSettings } from './components/RoomAppearanceSettings';
@@ -331,6 +332,12 @@ export default function ChatRoomV2({
                   </span>
                 </div>
               </header>
+              {!shareLayout && rtc.inVoice && debug && (
+                <VoiceDiagnostics onExport={rtc.exportMediaDiagnostics} onClose={() => {
+                  setDebug(false);
+                  rtc.toggleStats();
+                }} />
+              )}
               <div className="member-list-view">
                 <div className="member-rows">
                   {sortedMembers.map((member) => {

@@ -2,6 +2,7 @@ import type { RemoteControlInput } from './remoteControl';
 import type { RemoteControlActivation } from '../../../electron/remote-control-activation';
 import { needsDesktopInput, RemoteInputRoute, type RemoteInputOffer, type RemoteInputSwitch } from '@cove/client-core';
 import { DesktopInputSender } from './desktopInput';
+import { interactionTiming } from '../media/diagnostics/interactionTiming';
 import { openRemoteInputWire, remoteInputHost } from './remoteInputWire';
 
 export interface ApprovedController {
@@ -243,6 +244,8 @@ export class RemoteControlLifecycle {
     if (!input || typeof input !== 'object' || input.type === 'text' ||
         (input.type === 'touch' && session.nativeTouch !== 1) ||
         (needsDesktopInput(input) && session.desktopInput !== 1)) return;
+    if (input.type === 'pointer' && session.desktopInput === 1)
+      interactionTiming.move('receive', input.relative === 1, this.inputRoute?.active ? 'QUIC' : 'Socket.IO');
     // While the helper starts it accepts input only into its bounded ready queue.
     void this.options.bridge?.sendInput(sessionId, input).then(
       (accepted) => {
@@ -272,7 +275,11 @@ export class RemoteControlLifecycle {
   private transmit(input: RemoteControlInput) {
     if (!this.canUseConnection() || this.current?.role !== 'controller') return;
     const sessionId = this.current.sessionId;
-    if (this.inputRoute?.send(input)) return;
+    if (this.inputRoute?.send(input)) {
+      if (input.type === 'pointer' && this.desktopSender)
+        interactionTiming.move('send', input.relative === 1, 'QUIC');
+      return;
+    }
     if (!this.canUseConnection() || this.current?.sessionId !== sessionId) return;
     if (input.type === 'pointer') {
       // Socket.IO's reliable write buffer otherwise retains every old position
@@ -320,6 +327,7 @@ export class RemoteControlLifecycle {
     this.pendingMove = null;
     this.clearTransportWait();
     this.options.socket.emit('remote-control:input', move);
+    if (this.desktopSender) interactionTiming.move('send', move.input.relative === 1, 'Socket.IO');
   }
 
   stop(notifyServer = true, reason?: string) {
@@ -329,6 +337,7 @@ export class RemoteControlLifecycle {
     if (this.relativeMouse && session?.role === 'controller') this.options.onMouseMode?.(false);
     this.relativeMouse = false;
     this.desktopSender?.close();
+    if (session?.desktopInput === 1) interactionTiming.endMotion();
     this.desktopSender = undefined;
     this.pendingMove = null;
     this.clearTransportWait();

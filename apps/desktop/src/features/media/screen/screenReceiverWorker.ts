@@ -33,7 +33,8 @@ type Pipe = {
 const scope = globalThis as unknown as {
   onrtctransform: (event: { transformer: Pipe }) => void;
   onmessage: (event: MessageEvent<Start | 'stop' | { id: number; replaceSpeaker: MessagePort }>) => void;
-  postMessage(message: 'ready' | 'error' | 'flow' | 'audio-running' | { id: number; type: 'video' | 'unavailable' }): void;
+  postMessage(message: 'ready' | 'error' | 'flow' | 'audio-running' |
+    { id: number; type: 'video' | 'unavailable' } | { id: number; type: 'progress'; at: number }): void;
 };
 
 const videoConfig: VideoDecoderConfig = {
@@ -157,6 +158,7 @@ scope.onmessage = ({ data }) => {
   const beforeAt = lastAudioAt;
   let firstOutput = 0;
   let announced = false;
+  let heartbeat = -Infinity;
   let firstFrame = 0;
   let requested = false;
   let continuity = new ScreenOpusContinuity();
@@ -232,7 +234,12 @@ scope.onmessage = ({ data }) => {
       presented++;
       if (!announced && presented >= 5 && lastOutput - firstOutput >= 100) {
         announced = true;
+        heartbeat = lastOutput;
         scope.postMessage({ id, type: 'video' });
+      } else if (announced && lastOutput - heartbeat >= 350) {
+        // A frozen decoder must not keep the video watchdog disabled.
+        heartbeat = lastOutput;
+        scope.postMessage({ id, type: 'progress', at: performance.timeOrigin + lastOutput });
       }
     } catch { stop(); }
     finally { frame.close(); }

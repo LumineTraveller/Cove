@@ -1,12 +1,13 @@
 const ZERO_COPY_CAPTURE = 'ZeroCopyDesktopCapture';
 const MF_SOFTWARE_RATE_CONTROL = 'MediaFoundationUseSoftwareRateCtrl';
 
-// The motion-hinted mobile rendition takes Chromium's video pacing path,
-// while the primary screen uses a separate ALR queue. Give both the same
-// short drain budget for the first large frame after a static desktop.
+// Give screen sharing and motion-hinted video the same send queue target,
+// shorter than a 120 Hz frame. This controls how fast WebRTC drains bursts
+// while keeping its bandwidth estimator, pacing factor and playout policy.
+const SCREEN_SEND_QUEUE_MS = 6;
 export const SCREEN_FIELD_TRIALS = 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
-  'WebRTC-ProbingScreenshareBwe/1.35,70,80,40,-60,3/' +
-  'WebRTC-Video-Pacing/factor:1.35,max_delay:70ms/';
+  `WebRTC-ProbingScreenshareBwe/1.35,${SCREEN_SEND_QUEUE_MS},80,40,-60,3/` +
+  `WebRTC-Video-Pacing/factor:1.35,max_delay:${SCREEN_SEND_QUEUE_MS}ms/`;
 
 interface ScreenCaptureFeatureOptions {
   platform: string;

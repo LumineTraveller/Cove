@@ -20,6 +20,7 @@ function tryVoiceDevice(
   let closed = false;
   let active = false;
   let selectedAt = Infinity;
+  let slowReports = 0;
   let reported = performance.now();
   let gain = -1;
   const now = () => performance.timeOrigin + performance.now();
@@ -68,7 +69,20 @@ function tryVoiceDevice(
     if (closed || !bridge) return;
     if (!usable()) return close();
     if (lead == null) return lost();
-    if (active) { reported = performance.now(); return; }
+    if (active) {
+      reported = performance.now();
+      // The USB clock can stall after the initial handoff. Let the native
+      // reset finish, but do not retain it if three fresh measurements
+      // confirm the ordinary graph is now substantially faster.
+      const position = context.getOutputTimestamp();
+      if (!position.contextTime || !position.performanceTime) { slowReports = 0; return; }
+      const graph = (context.currentTime - position.contextTime) * 1000 +
+        position.performanceTime - performance.now();
+      const behind = lead > 35 && graph >= 0 && graph + 8 < lead;
+      slowReports = behind ? slowReports + 1 : 0;
+      if (slowReports >= 3) lost();
+      return;
+    }
     // The device clock and the browser clock must agree on exactly when
     // the web path stops. Do not select the helper if it saves no time.
     const stamp = context.getOutputTimestamp();
@@ -120,7 +134,7 @@ export function voiceDeviceSession(output: Output, track: MediaStreamTrack, gate
   let stop: (() => void) | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let attempts = 0;
-  const delays = [160, 500, 1500, 4000];
+  const delays = [90, 350, 1200, 4000];
   const live = () => !disposed && offered && !output.closed && track.readyState === 'live' &&
     track.enabled && !track.muted && context.state === 'running';
 
@@ -136,7 +150,9 @@ export function voiceDeviceSession(output: Output, track: MediaStreamTrack, gate
     stop = tryVoiceDevice(output, track, gate, worker, allowed, (stable) => {
       if (stable) attempts = 0;
       if (!live() || attempts >= delays.length || retry) return;
-      retry = setTimeout(start, delays[attempts++]);
+      const wait = stable ? 40 : delays[attempts];
+      ++attempts;
+      retry = setTimeout(start, wait);
     });
   }
   function changed() {

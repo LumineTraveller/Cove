@@ -132,6 +132,152 @@ test('a native surface sends bounded ordered touch frames only to its negotiated
   expect(f.inputs()[2].contacts[0].x).toBe(.4);
 });
 
+test.each([60, 90, 120])('%i Hz touch does not lose alternate positions to the mouse timer', hz => {
+  const f = fixture();
+  f.control.request();
+  f.ack();
+  f.start({ nativeTouch: 1 });
+  const frame = (phase: string, y: number) =>
+    f.control.fromSurface('session', {
+      type: 'touch', phase, contacts: [{ id: 0, x: 0.5, y }],
+    });
+  frame('start', 0);
+  let last = 0;
+  for (let i = 1; i <= hz; i++) {
+    const now = Math.round(i * 1000 / hz) + (i % 2);
+    jest.advanceTimersByTime(now - last);
+    last = now;
+    frame('move', i / hz);
+    expect(f.inputs()).toHaveLength(i + 1);
+  }
+  f.control.fromSurface('session', { type: 'touch', phase: 'end', contacts: [] });
+  jest.advanceTimersByTime(100);
+  expect(f.inputs().at(-2).contacts[0].y).toBe(1);
+  expect(f.inputs().at(-1).phase).toBe('end');
+  f.control.dispose();
+});
+
+test('a busy bridge retains the latest touch, bounds bursts and never replays after cancellation', () => {
+  const f = fixture();
+  f.control.request();
+  f.ack();
+  f.start({ nativeTouch: 1 });
+  const send = (phase: string, y: number) =>
+    f.control.fromSurface('session', {
+      type: 'touch', phase, contacts: [{ id: 1, x: 0.2, y }],
+    });
+  send('start', 0);
+  for (let i = 0; i < 1000; i++) {
+    jest.advanceTimersByTime(1);
+    send('move', i / 1000);
+  }
+  expect(f.inputs().length).toBeLessThanOrEqual(127);
+  jest.advanceTimersByTime(100);
+  expect(f.inputs().at(-1).contacts[0].y).toBe(0.999);
+  const count = f.inputs().length;
+  for (let i = 1; i <= 50; i++) send('move', i / 100);
+  expect(f.inputs()).toHaveLength(count + 1);
+  f.control.fromSurface('session', { type: 'touch', phase: 'cancel', contacts: [] });
+  send('start', 0.1);
+  send('move', 0.2);
+  jest.advanceTimersByTime(100);
+  expect(f.inputs().slice(-3).map(frame => frame.phase)).toEqual(['cancel', 'start', 'move']);
+  expect(f.inputs().at(-1).contacts[0].y).toBe(0.2);
+  f.control.dispose();
+});
+
+function foregroundTouch() {
+  const feedback = jest.fn();
+  const f = fixture(feedback);
+  const arm = jest.fn();
+  const ws = {
+    _socketId: 0, readyState: 1,
+    url: 'wss://test.invalid/socket.io/?EIO=4&transport=websocket',
+  };
+  const listeners = new Map<string, (packet?: unknown) => void>();
+  const transport = { name: 'websocket', writable: true, ws };
+  const engine = {
+    transport,
+    writeBuffer: [] as unknown[],
+    on: (event: string, fn: (packet?: unknown) => void) => listeners.set(event, fn),
+    off: (event: string) => listeners.delete(event),
+  };
+  f.socket.io = { engine };
+  const emit = f.socket.emit;
+  const parser = { prefix: '2' };
+  f.socket.emit = (event, ...args) => {
+    listeners.get('packetCreate')?.({
+      type: 'message', data: parser.prefix + JSON.stringify([event, args[0]]),
+    });
+    return emit(event, ...args);
+  };
+  f.control.request();
+  f.ack();
+  f.start({ nativeTouch: 1 });
+  const point = { id: 31, x: 0.4, y: 0.6 };
+  const frame = (phase: string, nativeMoveSent = false) => f.control.fromSurface('session', {
+    type: 'touch', phase, nativeMoveSent,
+    contacts: phase === 'end' ? [] : [point],
+  }, false, arm);
+  return { ...f, frame, arm, engine, transport, listeners, parser, feedback };
+}
+
+test('a foreground move is offered only after the first normal send; previews never duplicate it', async () => {
+  const f = foregroundTouch();
+  expect(f.frame('move', true)).toBe(false);
+  expect(f.frame('start')).toBe(true);
+  expect(f.frame('move')).toBe(true);
+  expect(f.arm).not.toHaveBeenCalled();
+  await Promise.resolve();
+  expect(f.arm).toHaveBeenCalledWith(0);
+  expect(f.listeners.size).toBe(0);
+  expect(f.frame('move', true)).toBe(true);
+  expect(f.feedback).toHaveBeenCalledTimes(3);
+  expect(f.frame('end')).toBe(true);
+  expect(f.inputs().map(p => p.phase)).toEqual(['start', 'move', 'end']);
+  expect(f.frame('move', true)).toBe(false);
+  f.control.dispose();
+});
+
+test.each(['disconnect', 'stop', 'pause', 'end', 'replacement', 'busy'])(
+  'a %s before transport drain invalidates the motion offer',
+  async reason => {
+    const f = foregroundTouch();
+    f.frame('start');
+    f.frame('move');
+    if (reason === 'disconnect') f.receive('disconnect');
+    if (reason === 'stop') f.control.stop();
+    if (reason === 'pause') f.control.setInputEnabled(false);
+    if (reason === 'end') f.frame('end');
+    if (reason === 'replacement') f.engine.transport = { ...f.transport };
+    if (reason === 'busy') f.engine.writeBuffer.push({});
+    await Promise.resolve();
+    expect(f.arm).not.toHaveBeenCalled();
+    expect(f.listeners.size).toBe(0);
+    f.control.dispose();
+  },
+);
+
+test.each(['polling', 'parser', 'id', 'protocol', 'closed'])(
+  '%s mismatch keeps the standard Socket.IO sender and delivers final position',
+  async kind => {
+    const f = foregroundTouch();
+    if (kind === 'polling') f.transport.name = 'polling';
+    if (kind === 'parser') f.parser.prefix = '2/other,';
+    if (kind === 'id') f.transport.ws._socketId = -1;
+    if (kind === 'protocol') f.transport.ws.url = 'wss://test.invalid/?EIO=3&transport=websocket';
+    if (kind === 'closed') f.transport.ws.readyState = 3;
+    f.frame('start');
+    f.frame('move');
+    await Promise.resolve();
+    f.frame('end');
+    expect(f.arm).not.toHaveBeenCalled();
+    expect(f.inputs().map(p => p.phase)).toEqual(['start', 'move', 'end']);
+    expect(f.listeners.size).toBe(0);
+    f.control.dispose();
+  },
+);
+
 test('external keys only repeat held codes and release on surface loss', () => {
   const f = fixture();
   f.activate();

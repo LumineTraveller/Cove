@@ -10,6 +10,53 @@ final class CoveScreenResumeRate {
     private double lastFrames, lastNacks, lastBytes;
     private int seed, consecutiveHealthy;
 
+    private long lastMotionMs = -1, motionProbeMs = -COOLDOWN_MS;
+    private double source, encoded, bytes, requests;
+    private int slow;
+    private long goodMotionMs = -1;
+    private int recentRate;
+
+    boolean verifyingMotion() { return slow > 0; }
+
+    // A screen that is still moving never calls resumed(). After two
+    // consecutive clean feedback intervals, restart only the bandwidth
+    // estimate, with no minimum rate or changes to the actual video profile.
+    int motionProbe(long now, double frames, double output, double sentBytes,
+                    double target, double nacks, double rtt, double fractionLost) {
+        long elapsed = now - lastMotionMs;
+        double input = frames - source, completed = output - encoded;
+        double sent = sentBytes - bytes;
+        boolean fresh = lastMotionMs >= 0 && elapsed >= 400 && elapsed <= 1600 &&
+            input * 1000 >= 18 * elapsed && completed >= 0 && sent > 0 && nacks == requests &&
+            rtt > 0 && rtt < .080 && fractionLost >= 0 && fractionLost < .005;
+        // Remember proven throughput, not a peak encoder target. After a lost
+        // transport feedback window a single IDR must not seed the next probe.
+        double delivered = elapsed > 0 ? sent * 8000.0 / elapsed : 0;
+        if (fresh && completed * 1000 >= 25 * elapsed && delivered >= 1_800_000 &&
+                Double.isFinite(target) && target >= 1_800_000) {
+            recentRate = (int) Math.min(2_200_000, Math.min(delivered, target) * .50);
+            goodMotionMs = now;
+        }
+        boolean recent = goodMotionMs >= 0 && now >= goodMotionMs && now - goodMotionMs <= 12_000;
+        // Some Android WebRTC builds omit targetBitrate. Delivered bytes
+        // alone are only actionable after a fast interval on this connection.
+        if (!Double.isFinite(target) && recent) target = delivered;
+        boolean starved = fresh && completed * 1000 < 14 * elapsed &&
+            target >= 25_000 && target < 850_000 && delivered < 1_100_000 &&
+            now - lastProbe >= COOLDOWN_MS && now - motionProbeMs >= COOLDOWN_MS;
+        lastMotionMs = now;
+        source = frames;
+        encoded = output;
+        bytes = sentBytes;
+        requests = nacks;
+        if (!starved) { slow = 0; return 0; }
+        if (++slow < 2) return 0;
+        motionProbeMs = lastProbe = now;
+        slow = 0;
+        int step = (int) Math.min(1_500_000, Math.max(350_000, target * 2));
+        return recent ? Math.max(step, Math.min(recentRate, (int) (target * 4))) : step;
+    }
+
     int resumed(long now) {
         if (seed == 0 || consecutiveHealthy < 2 || now - lastProbe < COOLDOWN_MS ||
                 now - healthyAt > 20000 || now < lastMs || now - lastMs > 2200) return 0;

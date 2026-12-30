@@ -590,7 +590,8 @@ test(`screen frame protection handles ${state} without disturbing the paired aud
   if (state === 'unsupported') assert.equal(reads, 5);
   assert.equal(held, requests.includes('native'));
   assert.equal(repairingScreenVideo(audio), false);
-  assert.deepEqual(requests, state === 'stalled' || state === 'retry-failed' || state === 'late-stall' || state === 'stats-interrupted'
+  assert.deepEqual(requests, state === 'retry-failed' ? ['video', 'audio', 'native', 'native', 'native']
+    : state === 'stalled' || state === 'late-stall' || state === 'stats-interrupted'
     ? ['video', 'audio', 'native'] : ['video', 'audio']);
   assert.equal(f.deps.watchingScreenPeerRef.current,
     state === 'cancelled' || state === 'retry-failed' ? null : 'peer-1');

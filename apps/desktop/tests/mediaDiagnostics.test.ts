@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement, useState, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { InteractionTiming, interactionTiming } from '../src/features/media/diagnostics/interactionTiming';
+import { VoiceDiagnostics } from '../src/features/media/diagnostics/VoiceDiagnostics';
 import { DiagnosticsOverlayV2 } from '../src/features/media/diagnostics/DiagnosticsOverlayV2';
 import { useMediaDiagnostics, type useMediaDiagnosticsDependencies } from '../src/features/media/diagnostics/useMediaDiagnostics';
 import { bindFramePresentation, readFramePresentation } from '../src/features/media/diagnostics/framePresentation';
@@ -185,6 +187,48 @@ test('raw diagnostic counters retain queue windows while excluding identifiers a
 });
 
 type DiagnosticsApi = ReturnType<typeof useMediaDiagnostics>;
+
+test('the voice-only panel separates concealed gaps from silence and expires its view without losing history', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  t.after(interactionTiming.start());
+  const panel = () => renderToStaticMarkup(createElement(VoiceDiagnostics, { onExport() {}, onClose() {} }));
+  assert.match(panel(), /等待接收语音数据/);
+  interactionTiming.packets({ packets: 99, under2ms: 1, late: 1, outOfOrder: 0, maxGapMs: 20.4, maxDecodeQueue: 1 });
+  interactionTiming.playback('wasapi', { underruns: 2, missingSamples: 576, silentSamples: 96, discardedSamples: 0 });
+  const html = panel();
+  assert.match(html, /导出媒体诊断/);
+  assert.match(html, /20\.4 ms/);
+  assert.match(html, /2 次/);
+  assert.match(html, /2 ms/);
+  t.mock.timers.tick(10000);
+  assert.match(panel(), /等待接收语音数据/);
+  assert.equal(interactionTiming.snapshot().voice.length, 2);
+});
+
+test('voice and desktop input timing are bounded, session-local and independent of screen samples', () => {
+  const history = new InteractionTiming();
+  const report = { underruns: 2, missingSamples: 600, silentSamples: 120, discardedSamples: 0, pcm: [1, 2] };
+  history.playback('wasapi', report);
+  assert.equal(history.snapshot().voice.length, 0);
+  const stop = history.start();
+  history.packets({ packets: 100, under2ms: 5, late: 3, outOfOrder: 0, maxGapMs: 42, maxDecodeQueue: 2 });
+  history.playback('wasapi', report);
+  history.move('receive', false, 'QUIC');
+  history.move('receive', true, 'QUIC');
+  const first = history.snapshot();
+  assert.deepEqual(first.voice.map(v => v.stage), ['receive', 'wasapi']);
+  assert.ok(!JSON.stringify(first).includes('pcm'));
+  assert.deepEqual(first.pointer.map(p => p.relative), [false, true]);
+  for (let i = 0; i < 1000; ++i) {
+    history.playback('worklet', report);
+    history.move('send', i % 2 === 0, 'Socket.IO');
+  }
+  assert.equal(history.snapshot().voice.length, 720);
+  assert.equal(history.snapshot().pointer.length, 180);
+  stop();
+  assert.deepEqual(history.snapshot(), { sampleRate: 48000, voice: [], pointer: [] });
+  assert.equal(first.voice.length, 2);
+});
 
 // React's server renderer supports render-phase updates, so useRef/useCallback
 // retain their real React identity across these CPU-only dependency replacements.

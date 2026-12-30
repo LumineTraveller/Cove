@@ -69,8 +69,8 @@ export function useMobileRemoteControl({
   const cancel = useCallback(() => controller.current?.cancel(), []);
   const stop = useCallback(() => controller.current?.stop(), []);
   const fromSurface = useCallback(
-    (sessionId: string, data: unknown, repeat = false) =>
-      controller.current?.fromSurface(sessionId, data, repeat) ?? false,
+    (sessionId: string, data: unknown, repeat = false, armMotion?: (id: number) => void) =>
+      controller.current?.fromSurface(sessionId, data, repeat, armMotion) ?? false,
     [],
   );
   const send = useCallback(

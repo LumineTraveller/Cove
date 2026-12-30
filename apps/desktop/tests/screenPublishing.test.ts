@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { useScreenPublishing, type useScreenPublishingDependencies } from '../src/features/media/screen/useScreenPublishing';
 import { useScreenAnalysis, type useScreenAnalysisDependencies } from '../src/features/media/screen/useScreenAnalysis';
 import { useMediaDiagnostics, type useMediaDiagnosticsDependencies } from '../src/features/media/diagnostics/useMediaDiagnostics';
+import { interactionTiming } from '../src/features/media/diagnostics/interactionTiming';
 import { createScreenEncodingPlan, type ScreenFps, type ScreenPreset, type ScreenActivity } from '../src/features/media/screen/screenCapture';
 import type { NativeScreenBridge } from '../src/features/media/screen/nativeScreenCapture';
 
@@ -295,6 +296,26 @@ test('screen analysis preserves unavailable sender and error handling behavior',
   assert.deepEqual(activities, ['active', 'static', 'motion', 'active', 'motion', 'active']);
   assert.equal(activityRef.current, 'active');
   assert.deepEqual(hintWrites, ['detail', 'motion', 'detail', 'motion', 'detail']);
+});
+
+test('a voice-only room exports independent packet and playout timing without screen samples', async context => {
+  let exported: Blob | undefined;
+  context.mock.method(URL, 'createObjectURL', (blob: Blob) => { exported = blob; return 'blob:test'; });
+  context.mock.method(URL, 'revokeObjectURL', () => {});
+  replaceGlobal(context, 'document', { createElement: () => ({ click() {} }) });
+  const deps = {
+    screenProducer: { current: null }, diagnosticHistory: { current: [] },
+    roomId: 'voice-only', socket: { id: 'receiver' },
+  } as unknown as useMediaDiagnosticsDependencies;
+  context.after(interactionTiming.start());
+  interactionTiming.packets({ packets: 98, under2ms: 3, late: 4, outOfOrder: 1, maxGapMs: 29, maxDecodeQueue: 1 });
+  interactionTiming.playback('wasapi', { underruns: 2, missingSamples: 720, silentSamples: 0, discardedSamples: 0 });
+  renderHook(() => useMediaDiagnostics(deps)).exportMediaDiagnostics();
+  const payload = JSON.parse(await exported!.text());
+  assert.deepEqual(payload.samples, []);
+  assert.equal(payload.interaction.voice[0].maxGapMs, 29);
+  assert.equal(payload.interaction.voice[1].missingSamples, 720);
+  assert.equal(payload.interaction.voice[1].silentSamples, 0);
 });
 
 test('diagnostic export reports selected 120 in game mode and keeps actual track cadence distinct', async (context) => {

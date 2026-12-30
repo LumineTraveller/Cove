@@ -188,6 +188,18 @@ public class CoveScreenEncoderFactoryTest {
         assertEquals(key, cadence.next(12, delta).frameTypes[0]);
     }
 
+    @Test public void congestionIsNotACapturePause() {
+        CoveScreenEncoderFactory.KeyFrameCadence cadence = new CoveScreenEncoderFactory.KeyFrameCadence();
+        EncodedImage.FrameType key = EncodedImage.FrameType.VideoFrameKey;
+        VideoEncoder.EncodeInfo delta = new VideoEncoder.EncodeInfo(
+            new EncodedImage.FrameType[]{EncodedImage.FrameType.VideoFrameDelta});
+        VideoEncoder.EncodeInfo forced = new VideoEncoder.EncodeInfo(new EncodedImage.FrameType[]{key});
+        assertEquals(key, cadence.next(0, delta, 1).frameTypes[0]);
+        assertSame(delta, cadence.next(2_000_000_000L, delta, 61));
+        assertSame(forced, cadence.next(3_000_000_000L, forced, 91));
+        assertEquals(key, cadence.next(5_000_000_000L, delta, 92).frameTypes[0]);
+    }
+
     @Test public void nativeSoftwareEncoderIsReturnedIntactAndIsNeverProbedThroughJavaRelease() {
         WrappedNativeVideoEncoder nativeEncoder = new WrappedNativeVideoEncoder() {
             @Override public boolean isHardwareEncoder() { return false; }

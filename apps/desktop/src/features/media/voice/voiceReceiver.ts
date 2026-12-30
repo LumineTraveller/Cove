@@ -1,6 +1,7 @@
 import type { createRemoteAudioOutput } from '../audio/audioDevices';
 import { voiceWorker, restoreVoiceRtp } from './voiceTransform';
 import { voiceDeviceSession } from './voiceDevice';
+import { interactionTiming } from '../diagnostics/interactionTiming';
 import decoderSource from './voiceDecoder.js?raw';
 import processorSource from './voicePlayout.js?raw';
 
@@ -65,6 +66,9 @@ export function createVoiceReceiver() {
         worker = voiceWorker(decoderSource);
         worker.onerror = worker.onmessageerror = forwardingFailed;
         worker.onmessage = ({ data }) => {
+          if (closed) return;
+          if (data?.voicePackets) interactionTiming.packets(data.voicePackets);
+          if (data?.wasapi) interactionTiming.playback('wasapi', data.wasapi);
           if (data === 'device-ready') device?.ready();
           if (data === 'device-stop') device?.stop();
           if (data === 'native') stopDecoding();
@@ -94,6 +98,11 @@ export function createVoiceReceiver() {
         });
         node.onprocessorerror = stopDecoding;
         const gate = allowDevice && window.coveVoiceOutput ? context.createGain() : undefined;
+        node.port.onmessage = ({ data }) => {
+          // A muted worklet is the warm standby for the native device.
+          if (!closed && !native && data?.voicePlayback && gate?.gain.value !== 0)
+            interactionTiming.playback('worklet', data.voicePlayback);
+        };
         if (gate && allowDevice)
           device = voiceDeviceSession(output, receiver.track, gate, worker, allowDevice);
         restore = output.insertProcessor(node, gate) ?? undefined;

@@ -28,7 +28,7 @@ export async function createRealtimeMicrophone(
     };
   const track = raw.getAudioTracks()[0];
   if (!Processor || !Generator || typeof Worker !== 'function' || typeof AudioData !== 'function' ||
-      track?.readyState !== 'live' || track.getSettings().sampleRate !== 48000) return;
+      track?.readyState !== 'live' || (track.getSettings().sampleRate ?? 48000) !== 48000) return;
 
   let worker: Worker | undefined;
   let output: Output | undefined;

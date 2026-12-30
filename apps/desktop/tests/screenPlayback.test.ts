@@ -1089,6 +1089,9 @@ test('software AV1 stays on the original track until a paired screen requests ti
 });
 
 test('a failed screen worker rebinds forwarding without retiring the WebRTC track', async t => {
+  let now = performance.now();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => now);
   const workers: FakeWorker[] = [];
   class FakeWorker {
     terminated = false;
@@ -1141,6 +1144,23 @@ test('a failed screen worker rebinds forwarding without retiring the WebRTC trac
   await Promise.resolve();
   assert.equal(frames.length, 1);
   confirmInteractiveDisplay(frames[0]!);
+  let repairs = 0;
+  const guard = guardScreenVideo({ track: input, async getStats() {
+    return new Map([['v', { kind: 'video', type: 'inbound-rtp', ssrc: 42, timestamp: now,
+      framesDecoded: 120, framesReceived: 120, packetsReceived: Math.round(now),
+      packetsLost: 0, pliCount: 0, nackCount: 0 }]]);
+  } } as never, () => true, () => { ++repairs; });
+  t.after(guard);
+  for (let tick = 0; tick < 11; ++tick) {
+    now += 1_000;
+    // startScreenResync used generation 1, stop invalidated it, interactive
+    // playback owns generation 3. A late message must not refresh that lease.
+    workers[0].onmessage?.({ data: { type: 'progress', id: tick < 5 ? 3 : 1, at: performance.timeOrigin + now } });
+    t.mock.timers.tick(1_000);
+    await Promise.resolve();
+    if (tick < 6) assert.equal(repairs, 0);
+  }
+  assert.equal(repairs, 1);
   workers[0].onerror!();
   assert.equal(frames.at(-1), null);
   assert.equal(failed, 1);
@@ -2076,6 +2096,60 @@ test('timed recovery paces variable-rate pictures by source time, including a ba
   assert.equal(newKey.closed, 1);
 });
 
+test('small 60 Hz timestamp errors do not consume a whole display refresh', () => {
+  const q = new ScreenTimedFrames<Frame & { frame: { timestamp: number } }>(0);
+  const push = (stamp: number, at: number) => {
+    const f = Object.assign(new Frame(stamp), { frame: { timestamp: stamp * 1000 } });
+    q.push(f, at);
+    return f;
+  };
+  const first = push(0, 0);
+  const second = push(18, 18);
+  const third = push(33, 33);
+  const interval = 1000 / 60;
+  assert.equal(q.take(20, 55, interval), undefined, 'never advance the first picture');
+  assert.equal(q.take(23, 55, interval), first);
+  assert.equal(q.take(23 + interval, 55, interval), second);
+  assert.equal(q.take(23 + interval * 2, 55, interval), third);
+  const slow = push(66, 66);
+  assert.equal(q.take(23 + interval * 3, 55, interval), undefined);
+  assert.equal(q.take(23 + interval * 4, 55, interval), slow);
+  q.reset();
+  const rotated = push(0, 100);
+  assert.equal(q.take(120, 55, interval), undefined, 'no cadence survives a clock change');
+  q.reset();
+  assert.equal(rotated.closed, 1);
+});
+
+test('timed repair smooths bunched 60 fps timestamps on a fast display within the existing audio budget', () => {
+  const q = new ScreenTimedFrames<Frame & { frame: { timestamp: number } }>(0);
+  const frames: Frame[] = [];
+  const output: number[] = [];
+  const delay: number[] = [];
+  const period = 1_000 / 120;
+  let i = 0;
+  const at = (n: number) => n * (1_000 / 60) + (n % 2 ? 12 : 0);
+  for (let tick = 0; tick < 4_100; tick += period) {
+    while (i < 240 && at(i) <= tick) {
+      const stamp = at(i++);
+      const frame = Object.assign(new Frame(stamp), { frame: { timestamp: stamp * 1_000 } });
+      frames.push(frame);
+      q.push(frame, stamp);
+    }
+    const selected = q.take(tick, 55, period);
+    if (selected) {
+      output.push(tick);
+      delay.push(tick - selected.frame.timestamp / 1_000);
+      selected.close();
+    }
+  }
+  assert.ok(output.length >= 229);
+  assert.ok(output.slice(24).every((time, i) => time - output[i + 23] <= 25.1));
+  assert.ok(delay.every(d => d >= 0 && d < 52));
+  q.reset();
+  assert.ok(frames.every(f => f.closed === 1));
+});
+
 test('a blocked slow monitor keeps bounded frame ownership and returns to a healthy native player', () => {
   const frames = Array.from({ length: 80 }, (_, i) => Object.assign(new Frame(i), { frame: { timestamp: i * 16667 } }));
   const queue = new ScreenTimedFrames<(typeof frames)[number]>(0);
@@ -2330,4 +2404,186 @@ test('a duplicate older than the original eight-frame history is discarded at 12
   assert.equal(seen.length, 31);
   assert.equal(seen.at(-1), 22_500);
   order.close();
+});
+
+test('reassemble a collapsed-rate stream even while fresh loss and PLIs continue', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const variant of ['loss', 'startup', 'static', 'transient', 'active', 'bad-stats', 'decoder']) {
+    let repairs = 0;
+    const row = { type: 'inbound-rtp', kind: 'video', ssrc: 56, codecId: 'av1', framesReceived: 30, framesDecoded: 30,
+      packetsReceived: 1_002, packetsLost: 2, pliCount: 2, nackCount: 10, timestamp: 100 };
+    if (variant === 'startup') row.framesReceived = row.framesDecoded = 0;
+    let skipped = variant === 'bad-stats' ? 6 : 0;
+    const receiver = { track: {}, async getStats() {
+      if (skipped-- > 0) throw Error('transient sample error');
+      return new Map([['v', { ...row }]]);
+    } };
+    const stop = guardScreenVideo(receiver as never, () => true, () => { repairs++; });
+    for (let i = 0; i < 12; ++i) {
+      row.timestamp += 1_000;
+      if (variant !== 'static') {
+        row.packetsReceived += 10;
+        row.packetsLost += 10;
+        row.nackCount += 26;
+        if (i % 3 === 0) row.pliCount++;
+        if (variant === 'active' || (variant === 'transient' && i > 1)) {
+          row.framesDecoded += 2;
+          row.framesReceived += 2;
+        }
+        if (variant === 'decoder') row.framesReceived += 7;
+      }
+      t.mock.timers.tick(3_000);
+      await Promise.resolve();
+      if (i === 3 && variant === 'loss') assert.equal(repairs, 1);
+    }
+    assert.equal(repairs, ['static', 'active', 'transient'].includes(variant) ? 0 : 1, variant);
+    stop();
+  }
+});
+
+test('an idle viewer requires live upstream evidence and rechecks traffic after the probe', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const mode of ['active', 'idle', 'late', 'no-row', 'rejected']) {
+    let probes = 0, repairs = 0;
+    const row = { type: 'inbound-rtp', kind: 'video', ssrc: 3, framesReceived: 20, framesDecoded: 20,
+      packetsReceived: 50, packetsLost: 0, pliCount: 0, nackCount: 0 };
+    const receiver = { track: {}, async getStats() {
+      return mode === 'no-row' ? new Map() : new Map([['v', { ...row, timestamp: now }]]);
+    } };
+    const stop = guardScreenVideo(receiver as never, () => true, why => {
+      assert.equal(why, 'silent');
+      ++repairs;
+    }, undefined, undefined, async () => {
+      probes++;
+      if (mode === 'late') { row.framesDecoded++; row.framesReceived++; row.packetsReceived++; }
+      if (mode === 'rejected') throw Error('older server');
+      return mode !== 'idle';
+    });
+    for (let i = 0; i < 9; i++) {
+      now += 1000; t.mock.timers.tick(1_000);
+      for (let j = 0; j < 5; j++) await Promise.resolve();
+    }
+    assert.equal(repairs, mode === 'active' || mode === 'no-row' ? 1 : 0, mode);
+    assert.ok(probes > 0 && probes <= 2);
+    stop();
+  }
+});
+
+test('a changing video sync source vetoes repair with missing or rejected stats', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const mode of ['empty', 'rejected', 'lost', 'resumed', 'neither']) {
+    let probes = 0, repairs = 0, timestamp = 442;
+    const receiver = {
+      track: {},
+      async getStats() {
+        if (mode === 'empty') return new Map();
+        throw Error('stats temporarily unavailable');
+      },
+      getSynchronizationSources() {
+        if (mode === 'neither') throw Error('receiver is unavailable');
+        return [{ source: 42, rtpTimestamp: timestamp }];
+      },
+    };
+    const stop = guardScreenVideo(receiver as never, () => true, reason => {
+      assert.equal(reason, 'silent');
+      repairs++;
+    }, undefined, undefined, async () => {
+      probes++;
+      if (mode === 'resumed') timestamp++;
+      return true;
+    });
+    for (let i = 0; i < 10; i++) {
+      if (mode === 'empty' || mode === 'rejected' || (mode === 'resumed' && probes)) timestamp++;
+      now += 1_000;
+      t.mock.timers.tick(1_000);
+      for (let j = 0; j < 5; j++) await Promise.resolve();
+    }
+    stop();
+    assert.equal(repairs, mode === 'lost' ? 1 : 0, mode);
+    assert.equal(probes, mode === 'lost' || mode === 'resumed' ? 1 : 0, mode);
+  }
+});
+
+test('a live native screen avoids full stats on every tick and still catches a later outage', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0, timestamp = 100, reads = 0, probes = 0, repairs = 0, sources = 0;
+  t.mock.method(performance, 'now', () => now);
+  const receiver = {
+    track: {},
+    async getStats() {
+      reads++;
+      const row = { type: 'inbound-rtp', kind: 'video', ssrc: 91, timestamp: now, framesReceived: timestamp,
+        framesDecoded: timestamp, packetsReceived: 10 * timestamp, packetsLost: 0, nackCount: 0, pliCount: 0 };
+      return new Map([['v', row]]);
+    },
+    getSynchronizationSources() { sources++; return [{ source: 91, rtpTimestamp: timestamp * 1500 }]; },
+  };
+  const stop = guardScreenVideo(receiver as never, () => true, reason => {
+    assert.equal(reason, 'silent');
+    ++repairs;
+  }, () => assert.fail('unexpected keyframe'), undefined, async () => { ++probes; return true; }, true);
+  const advance = async (ticks: number, active: boolean) => {
+    for (let i = 0; i < ticks; i++) {
+      if (active) timestamp += 3;
+      now += 50;
+      t.mock.timers.tick(50);
+      for (let j = 0; j < 5; j++) await Promise.resolve();
+    }
+  };
+  await advance(240, true);
+  assert.ok(reads > 1 && reads <= 4, 'occasional decoder health checks: ' + reads);
+  assert.ok(sources < 50, 'source checks: ' + sources);
+  assert.equal(probes, 0);
+  await advance(70, false);
+  assert.equal(probes, 1);
+  assert.equal(repairs, 1);
+  stop();
+  const final = [reads, sources];
+  await advance(120, true);
+  assert.deepEqual([reads, sources], final);
+});
+
+test('a locally ended track cannot display the frames still counted by a live receiver', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const mode of ['packets', 'missing', 'stopped', 'idle', 'replaced']) {
+    let count = 100, live = true, probes = 0, repairs = 0;
+    const track = { readyState: 'live' };
+    const receiver = {
+      track,
+      getSynchronizationSources: () => [{ source: 14, rtpTimestamp: count * 1500 }],
+      async getStats() {
+        if (track.readyState === 'ended' && mode === 'missing') throw Error('statistics unavailable');
+        return new Map([['v', { type: 'inbound-rtp', kind: 'video', ssrc: 14, packetsReceived: 3 * count,
+          framesReceived: count, framesDecoded: count, timestamp: now, packetsLost: 0, nackCount: 0, pliCount: 0 }]]);
+      },
+    };
+    const stop = guardScreenVideo(receiver as never, () => live, reason => {
+      assert.equal(reason, 'silent');
+      repairs++;
+    }, () => assert.fail('no keyframe request for an ended track'), undefined, async () => {
+      ++probes;
+      if (mode === 'replaced') live = false;
+      return mode !== 'idle';
+    }, true);
+    for (let i = 0; i < 136; i++) {
+      if (i === 60) {
+        track.readyState = 'ended';
+        if (mode === 'stopped') live = false;
+      }
+      if (i < 60 || !['idle', 'replaced'].includes(mode)) count += 3;
+      now += 50;
+      t.mock.timers.tick(50);
+      for (let j = 0; j < 4; j++) await Promise.resolve();
+    }
+    stop();
+    assert.equal(repairs, mode === 'packets' || mode === 'missing' ? 1 : 0, mode);
+    if (mode === 'stopped') assert.equal(probes, 0);
+    if (mode === 'replaced') assert.equal(probes, 1);
+  }
 });

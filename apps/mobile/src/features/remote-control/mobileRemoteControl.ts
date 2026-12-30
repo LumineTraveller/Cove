@@ -3,6 +3,7 @@ import {
   isRemoteKeyCode,
   isRemotePoint,
   MOBILE_REMOTE_POINTER_INTERVAL_MS,
+  MOBILE_REMOTE_TOUCH_INTERVAL_MS,
   remoteShortcut,
   remoteWheel,
   remoteCharacterKeys,
@@ -13,11 +14,19 @@ import {
 } from './remoteInput';
 
 type Listener = (...args: any[]) => void;
+// React Native exposes the monotonic clock without the DOM type library.
+const motionClock = globalThis as typeof globalThis & {
+  performance?: { now(): number };
+};
 interface InputEngine {
-  transport?: { writable: boolean };
+  transport?: {
+    writable: boolean;
+    name?: string;
+    ws?: { _socketId?: number; readyState: number; url?: string };
+  };
   writeBuffer?: readonly unknown[];
-  on(event: 'drain' | 'upgrade', listener: () => void): unknown;
-  off(event: 'drain' | 'upgrade', listener: () => void): unknown;
+  on(event: 'drain' | 'upgrade' | 'packetCreate', listener: (packet?: unknown) => void): unknown;
+  off(event: 'drain' | 'upgrade' | 'packetCreate', listener: (packet?: unknown) => void): unknown;
 }
 export interface MobileRemoteSocket {
   id?: string;
@@ -70,6 +79,7 @@ export class MobileRemoteControl {
   private pendingMove: Extract<RemoteControlInput, { type: 'pointer' | 'touch' }> | null =
     null;
   private lastMoveAt = -Infinity;
+  private nextTouchAt = -Infinity;
   private waitingEngine: InputEngine | null = null;
   private readonly keys = new Set<string>();
   private readonly buttons = new Map<RemoteMouseButton, RemotePoint>();
@@ -104,6 +114,9 @@ export class MobileRemoteControl {
   private now() {
     return this.options.now?.() ?? Date.now();
   }
+  private motionTime() {
+    return this.options.now?.() ?? motionClock.performance?.now() ?? Date.now();
+  }
   private canConnect() {
     return !this.disposed && this.connected && this.options.socket.connected;
   }
@@ -131,6 +144,7 @@ export class MobileRemoteControl {
   private releaseHeldInputs() {
     if (this.touchMask) {
       this.touchMask = 0;
+      this.nextTouchAt = -Infinity;
       this.emitInput({ type: 'touch', phase: 'cancel', contacts: [] });
     }
     for (const edge of [...this.heldEdges].reverse()) {
@@ -338,9 +352,55 @@ export class MobileRemoteControl {
     }
     return true;
   }
+  // Verify the actual encoder output before letting this foreground gesture
+  // use the RN WebSocket. A custom namespace, an incompatible parser or a
+  // buffered send simply keeps using the regular Socket.IO path.
+  private offerMotion(
+    sessionId: string,
+    input: Extract<RemoteControlInput, { type: 'touch' }>,
+    arm: (socketId: number) => void,
+  ) {
+    const engine = this.options.socket.io?.engine;
+    const transport = engine?.transport;
+    const ws = transport?.ws;
+    const id = ws?._socketId;
+    if (!engine || transport?.name !== 'websocket' || !transport.writable ||
+        engine.writeBuffer?.length || ws?.readyState !== 1 || !ws.url ||
+        !/[?&]EIO=4(?:&|$)/.test(ws.url) || !/[?&]transport=websocket(?:&|$)/.test(ws.url) ||
+        typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 0x7fffffff)
+      return this.send(input);
+
+    const generation = this.inputGeneration;
+    const expected = '2' + JSON.stringify(['remote-control:input', { sessionId, input }]);
+    let matched = false;
+    const inspect = (packet?: unknown) => {
+      const event = packet as { type?: string; data?: unknown } | undefined;
+      matched = event?.type === 'message' && event.data === expected;
+    };
+    engine.on('packetCreate', inspect);
+    try {
+      if (!this.send(input)) return false;
+    } finally {
+      engine.off('packetCreate', inspect);
+    }
+    if (matched) {
+      // Recheck after Engine.IO's drain microtask. Native also requires
+      // the same view and latest move, so a late offer cannot reorder input.
+      Promise.resolve().then(() => {
+        if (generation === this.inputGeneration && this.inputEnabled && this.allowed &&
+            this.canConnect() && this.state.session?.sessionId === sessionId &&
+            !this.pendingMove && nextTouchMask(this.touchMask, input) !== null &&
+            this.options.socket.io?.engine === engine && engine.transport === transport &&
+            transport.ws === ws && ws.readyState === 1 && transport.writable && !engine.writeBuffer?.length)
+          arm(id);
+      });
+    }
+    return true;
+  }
+
   // Native events can be queued across a change of view or a socket reconnect.
   // Never apply them to the next approved desktop.
-  fromSurface(sessionId: string, data: unknown, repeat = false): boolean {
+  fromSurface(sessionId: string, data: unknown, repeat = false, armMotion?: (id: number) => void): boolean {
     if (!this.inputEnabled || !this.state.session || this.state.session.sessionId !== sessionId) return false;
     if (data === null) {
       this.clearMoveWait();
@@ -350,6 +410,17 @@ export class MobileRemoteControl {
     }
     const input = sanitizeRemoteControlInput(data);
     if (!input || needsDesktopInput(input)) return false;
+    if (input.type === 'touch' && input.phase === 'move' && input.contacts.length === 1) {
+      if ((data as { nativeMoveSent?: boolean }).nativeMoveSent === true) {
+        // The foreground Android surface has already sent this position.
+        // Mirror it for the cursor and playback watchdog without sending twice.
+        if (!this.canConnect() || !this.allowed || this.state.session.nativeTouch !== 1 ||
+            nextTouchMask(this.touchMask, input) === null) return false;
+        this.options.onControlInput?.(this.state.session.sharerSocketId);
+        return true;
+      }
+      if (armMotion) return this.offerMotion(sessionId, input, armMotion);
+    }
     if (repeat) {
       if (input.type !== 'key' || !input.down || !this.keys.has(input.code)) return false;
       this.flushMove(true);
@@ -384,6 +455,7 @@ export class MobileRemoteControl {
       } else this.flushMove(true);
       if (!this.emitInput(clean)) return false;
       this.touchMask = next;
+      this.nextTouchAt = -Infinity;
       return true;
     }
     if (input.type === 'key') {
@@ -549,19 +621,25 @@ export class MobileRemoteControl {
       }
       return;
     }
-    const remaining =
-      MOBILE_REMOTE_POINTER_INTERVAL_MS - (this.now() - this.lastMoveAt);
+    const now = this.motionTime();
+    // A sample can cross the bridge a few ms early. Don't defer it to a
+    // later Android display tick. Carry the debt, but never bank idle time.
+    const remaining = move.type === 'touch'
+      ? this.nextTouchAt - now - 3
+      : MOBILE_REMOTE_POINTER_INTERVAL_MS - (now - this.lastMoveAt);
     if (!force && remaining > 0) {
       if (!this.moveTimer)
         this.moveTimer = setTimeout(() => {
           this.moveTimer = null;
           this.flushMove();
-        }, remaining);
+        }, Math.ceil(remaining));
       return;
     }
     this.clearMoveWait();
     this.pendingMove = null;
-    this.lastMoveAt = this.now();
+    if (move.type === 'touch') {
+      this.nextTouchAt = Math.max(now, this.nextTouchAt) + MOBILE_REMOTE_TOUCH_INTERVAL_MS;
+    } else this.lastMoveAt = now;
     this.emitInput(move);
   }
   cancel() {
@@ -585,6 +663,7 @@ export class MobileRemoteControl {
     this.clearMoveWait();
     this.pendingMove = null;
     this.lastMoveAt = -Infinity;
+    this.nextTouchAt = -Infinity;
     this.earlyResult = null;
     if (this.earlyStart && notifyServer && this.options.socket.connected)
       this.options.socket.emit('remote-control:stop', {

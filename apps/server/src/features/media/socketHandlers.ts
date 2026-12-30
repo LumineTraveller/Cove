@@ -655,6 +655,43 @@ export function registerMediaSocketHandlers(deps: RegisterMediaSocketHandlersDep
     },
   );
 
+  // No video RTP can mean either a static scene or a dead consumer. Check
+  // source progress over a short interval, without asking the encoder to send
+  // a large refresh on every idle desktop. Return no media details.
+  const flowChecks = new WeakMap<import('mediasoup').types.Consumer, number>();
+  deps.socket.on('ms:check-screen-flow', async (payload: { consumerId?: unknown } | null,
+    reply?: (value: { active: boolean }) => void) => {
+    if (typeof reply !== 'function') return;
+    const idle = () => reply({ active: false });
+    const id = payload?.consumerId;
+    const peer = peers.get(deps.socket.id);
+    if (typeof id !== 'string' || !peer?.roomId) return idle();
+    const consumer = peer.consumers.get(id);
+    if (!consumer || consumer.kind !== 'video') return idle();
+    const owner = deps.findProducerOwner(consumer.producerId);
+    if (!owner || owner.producer.appData.type !== 'screen') return idle();
+    const room = peer.roomId;
+    const generation = mediaGeneration(peer);
+    const source = owner.producer;
+    const valid = () => sessionIsCurrent(peer, room, generation) &&
+      peer.consumers.get(id) === consumer && !consumer.closed && !consumer.paused && !consumer.producerPaused &&
+      peers.get(owner.socketId) === owner.peer && owner.peer.roomId === room &&
+      owner.peer.producers.get(source.id) === source && !source.paused && !source.closed;
+    const start = performance.now();
+    if (!valid() || start - (flowChecks.get(consumer) ?? -Infinity) < 4_000) return idle();
+    flowChecks.set(consumer, start);
+    try {
+      const [a] = await source.getStats();
+      if (!a || !valid()) return idle();
+      await new Promise(resolve => setTimeout(resolve, 420));
+      if (!valid()) return idle();
+      const [b] = await source.getStats();
+      if (!b || !valid() || performance.now() - start > 1_400 ||
+          a.ssrc !== b.ssrc || b.packetCount - a.packetCount < 3) return idle();
+    } catch { return idle(); }
+    reply({ active: true });
+  });
+
   // A missing fragment may prevent the browser from assembling any more
   // pictures while it keeps asking for the same packet. Verify the media
   // feedback and ownership locally before requesting one new picture.

@@ -119,6 +119,47 @@ async fn serve(
     Ok(())
 }
 
+// Node's "pipe" is a socketpair on Linux. Tokio's generic stdin uses a
+// blocking thread for each read. Register the socket with the same reactor
+// as QUIC so the return trip from the parent needs no extra thread wakeup.
+// Non-socket stdin (e.g. a pipe in a command-line test) uses the portable path.
+#[cfg(target_os = "linux")]
+fn ipc_socket(
+    input: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<Option<tokio::net::UnixStream>> {
+    use std::os::{fd::OwnedFd, unix::fs::FileTypeExt, unix::net::UnixStream};
+
+    let file = std::fs::File::from(input.try_clone_to_owned()?);
+    if !file.metadata()?.file_type().is_socket() {
+        return Ok(None);
+    }
+    let socket = UnixStream::from(OwnedFd::from(file));
+    if socket.peer_addr().is_err() {
+        return Ok(None);
+    }
+    let source = socket.try_clone()?;
+    socket.set_nonblocking(true)?;
+    match tokio::net::UnixStream::from_std(source) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(_) => {
+            // Duplicated socket descriptors share the nonblocking bit.
+            socket.set_nonblocking(false)?;
+            Ok(None)
+        }
+    }
+}
+
+fn commands() -> std::io::Result<Box<dyn tokio::io::AsyncRead + Unpin>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        if let Some(socket) = ipc_socket(std::io::stdin().as_fd())? {
+            return Ok(Box::new(socket));
+        }
+    }
+    Ok(Box::new(tokio::io::stdin()))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let addr: SocketAddr = std::env::args().nth(1).ok_or("missing address")?.parse()?;
@@ -128,7 +169,7 @@ async fn main() -> Result<()> {
     let mut pipes: HashMap<u64, mpsc::Sender<String>> = HashMap::new();
     let (done, mut completed) = mpsc::channel(128);
     let mut next = 0u64;
-    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut stdin = BufReader::new(commands()?);
     let mut partial = Vec::new();
     let rotate = Duration::from_secs(7 * 86400);
     let rotation = sleep(rotate);
@@ -182,4 +223,45 @@ async fn main() -> Result<()> {
     }
     server.close(0u32.into(), b"shutdown");
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn socket_commands_survive_partial_reads_and_cancellation() {
+        let (input, mut parent) = UnixStream::pair().unwrap();
+        let mut rx = BufReader::new(ipc_socket(input.as_fd()).unwrap().unwrap());
+        let mut partial = Vec::new();
+        parent.write_all(b"D1 part").unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), line(&mut rx, &mut partial))
+                .await
+                .is_err()
+        );
+        assert_eq!(partial, b"D1 part");
+        parent.write_all(b"ial\nR1 release\nX1\n").unwrap();
+        drop(parent);
+        for expected in ["D1 partial", "R1 release", "X1"] {
+            assert_eq!(line(&mut rx, &mut partial).await.unwrap(), expected);
+        }
+        assert!(line(&mut rx, &mut partial).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn socket_input_still_rejects_oversized_records() {
+        let (input, mut parent) = UnixStream::pair().unwrap();
+        let mut rx = BufReader::new(ipc_socket(input.as_fd()).unwrap().unwrap());
+        parent.write_all(&[b'a'; MAX_LINE + 1]).unwrap();
+        assert!(line(&mut rx, &mut Vec::new()).await.is_err());
+    }
+
+    #[test]
+    fn non_socket_input_keeps_the_standard_reader() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(ipc_socket(file.as_fd()).unwrap().is_none());
+    }
 }

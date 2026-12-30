@@ -27,6 +27,7 @@ import { getAv1ScreenSenderDiagnostics } from '../screen/createAv1ScreenSender';
 import { getNativeScreenCaptureDiagnostics, getLastNativeScreenCaptureAttempt, observeNativeFrameStability } from '../screen/nativeScreenCapture';
 import { readFramePresentation } from './framePresentation';
 import { FRAME_STABILITY_DEFINITION } from './frameStabilityView';
+import { interactionTiming } from './interactionTiming';
 
 import {
   Transport,
@@ -91,6 +92,9 @@ export interface useMediaDiagnosticsDependencies {
 export function useMediaDiagnostics(deps: useMediaDiagnosticsDependencies) {
   const latestDeps = useRef(deps);
   latestDeps.current = deps;
+  useEffect(() => {
+    if (deps.statsEnabled) return interactionTiming.start();
+  }, [deps.statsEnabled, deps.roomId]);
   const previousVideoWindow = useRef<{
     track: MediaStreamTrack | null;
     targetFps: number | null;
@@ -446,6 +450,7 @@ export function useMediaDiagnostics(deps: useMediaDiagnosticsDependencies) {
         av1Sender: getAv1ScreenSenderDiagnostics(producer?.rtpSender),
       },
       samples: deps.diagnosticHistory.current,
+      interaction: interactionTiming.snapshot(),
     };
     const text = JSON.stringify(
       payload,

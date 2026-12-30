@@ -3,8 +3,11 @@ import type { IpcMain, IpcMainEvent, MessagePortMain, WebContents } from 'electr
 
 const channel = 'cove:voice:output';
 const slots = 16;
+// Match the connection's reconnect grace. Mute, teardown, an invalid
+// device clock or a missing helper heartbeat still close immediately.
+const audioIdleMs = 5_000;
 type Start = (path: string, pid: number) => ChildProcessWithoutNullStreams;
-type Member = { id: number; slot: number; port: MessagePortMain; enabled: boolean; confirmed: boolean; missed: boolean; offset: number };
+type Member = { id: number; slot: number; port: MessagePortMain; enabled: boolean; confirmed: boolean; missed: boolean; lastPcm: number; offset: number; expiredSamples: number };
 
 function header(op: number, slot: number, value = 0, payload?: Buffer) {
   const bytes = Buffer.allocUnsafe(16 + (payload?.length ?? 0));
@@ -32,12 +35,21 @@ export function registerVoiceOutput(
     const child = start(helper, pid);
     const members = new Map<number, Member>();
     let pending = '';
-    let lastReport = Date.now();
+    let lastReport = performance.now();
+    let checking = false;
     let ready = false;
     let closed = false;
     const session = { owner, label, members, write, attach, drop, close };
     const watchdog = setInterval(() => {
-      if (owner.isDestroyed() || owner.isAudioMuted() || Date.now() - lastReport > (ready ? 800 : 3000)) close();
+      if (owner.isDestroyed() || owner.isAudioMuted()) return close();
+      if (checking || performance.now() - lastReport <= (ready ? 800 : 3000)) return;
+      // After a blocked main loop, the heartbeat can already be in the
+      // pipe. Give pending I/O one turn before declaring a device failure.
+      checking = true;
+      setImmediate(() => {
+        checking = false;
+        if (!closed && performance.now() - lastReport > (ready ? 800 : 3000)) close();
+      });
     }, 125);
 
     function notify(id: number, lead: number | null) {
@@ -60,7 +72,7 @@ export function registerVoiceOutput(
         notify(id, null);
         return;
       }
-      const entry: Member = { id, slot, port, enabled: false, confirmed: false, missed: false, offset: Infinity };
+      const entry: Member = { id, slot, port, enabled: false, confirmed: false, missed: false, lastPcm: -Infinity, offset: Infinity, expiredSamples: 0 };
       members.set(id, entry);
       port.on('close', () => drop(entry));
       port.on('message', ({ data }) => {
@@ -71,12 +83,16 @@ export function registerVoiceOutput(
         if (!(frame instanceof Float32Array) || (frame.length !== 480 && frame.length !== 960) ||
             typeof at !== 'number' || !Number.isFinite(at)) return drop(entry);
         const transit = performance.timeOrigin + performance.now() - at;
-        if (Math.abs(transit) > 500) return drop(entry);
+        if (transit < -500) return drop(entry);
+        // Stale data after a scheduling pause must not tear down a live
+        // mixer or seed the transit minimum for a new member.
+        if (transit > 500) { entry.expiredSamples += frame.length; return; }
         entry.offset = Math.min(entry.offset, transit);
         const age = transit - entry.offset;
-        if (age > 25) return;
+        if (age > 25) { entry.expiredSamples += frame.length; return; }
         // A 20 ms Opus frame is one arrival. Do not split it into a pair
         // of apparently back-to-back 10 ms packets for the jitter estimator.
+        entry.lastPcm = performance.now();
         write(header(frame.length === 480 ? 4 : 5, slot, age,
           Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)));
       });
@@ -110,19 +126,43 @@ export function registerVoiceOutput(
     child.stdin.on('error', close);
     child.stdout.on('error', close);
     child.stderr.on('error', close);
-    child.stderr.resume();
+    child.stderr.on('data', (chunk: Buffer) => {
+      const status = /^wasapi:([0-9a-f]{8})$/.exec(chunk.toString().trim());
+      if (status && !closed) console.warn('[voice-output] WASAPI', status[1]);
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (data: string) => {
       pending += data;
-      if (pending.length > 512) return close();
+      // A pipe read may batch several heartbeats and all 16 timing reports
+      // after a scheduling pause. Bound the line, not the entire read.
       let newline;
       while ((newline = pending.indexOf('\n')) !== -1) {
+        if (closed) return;
+        if (newline > 64) return close();
         const line = pending.slice(0, newline).trim();
         pending = pending.slice(newline + 1);
+        if (line.startsWith('v ')) {
+          const stats = /^v (\d{1,2}) (\d{1,6}) (\d{1,8}) (\d{1,8}) (\d{1,8})(?: (\d{1,8}))?$/.exec(line);
+          if (!stats || +stats[1] >= slots || +stats[4] > +stats[3]) return close();
+          for (const member of members.values()) {
+            if (member.slot !== +stats[1] || !member.enabled) continue;
+            // Send only aggregate counters back over this member's PCM port.
+            // This message must never count as a readiness acknowledgement.
+            try {
+              member.port.postMessage({ wasapi: {
+                underruns: +stats[2], missingSamples: +stats[3], silentSamples: +stats[4],
+                discardedSamples: +stats[5], expiredSamples: member.expiredSamples,
+                ...(stats[6] !== undefined && { repairedSamples: +stats[6] }),
+              } });
+            } catch { /* The subscription is closing. */ }
+            member.expiredSamples = 0;
+          }
+          continue;
+        }
         const match = /^(\d{1,3}\.\d{3}) (\d{1,5})$/.exec(line);
         if (!match || Number(match[1]) > 400 || Number(match[2]) > 65535) return close();
         ready = true;
-        lastReport = Date.now();
+        lastReport = performance.now();
         // Do not silence the browser just because a sound device opened.
         // The helper must have received fresh PCM for this exact member.
         for (const member of members.values()) {
@@ -131,13 +171,21 @@ export function registerVoiceOutput(
             member.missed = false;
             notify(member.id, Number(match[1]));
           } else if (member.enabled) {
-            // A single 100 ms packet drought can overlap the 200 ms
-            // heartbeat. Do not restart an otherwise live output for it.
-            if (member.missed) drop(member);
+            // The flow bit only covers PCM from the preceding 100 ms.
+            // A healthy hardware clock during an RTP gap is not a failed
+            // speaker. Keep an already selected slot through the reconnect
+            // grace period, without certifying any new member.
+            const idle = lastReport - member.lastPcm;
+            if (idle >= audioIdleMs) drop(member);
+            else if (idle >= 100 && member.confirmed) {
+              member.missed = false;
+              notify(member.id, Number(match[1]));
+            } else if (member.missed) drop(member);
             else member.missed = true;
           } else member.confirmed = false;
         }
       }
+      if (pending.length > 64) close();
     });
     owner.once('destroyed', close);
     owner.once('render-process-gone', close);

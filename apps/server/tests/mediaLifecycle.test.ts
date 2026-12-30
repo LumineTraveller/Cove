@@ -436,3 +436,45 @@ test('ICE restart rejects malformed requests and missing callbacks without throw
   assert.deepEqual(await f.restart({ roomId: 'other-room' }), { ok: false, code: 'SESSION_MISMATCH' });
   assert.equal(f.rotations(), 0);
 });
+
+test('a silent screen needs current producer progress; stale ownership cannot authorize a reconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 1_000, packets = 5, polls = 0;
+  t.mock.method(performance, 'now', () => now);
+  const origin = createPeer('flow-test');
+  origin.roomId = 'room';
+  const screen = Object.assign(producer('screen'), { kind: 'video', getStats: async () => {
+    polls++;
+    return [{ ssrc: 123, packetCount: packets }];
+  } });
+  screen.appData.type = 'screen';
+  origin.producers.set(screen.id, screen as never);
+  const s = setup(t, {
+    findProducerOwner: id => id === screen.id
+      ? { peer: origin, producer: screen as never, socketId: 'flow-test' } : null,
+  });
+  t.after(() => peers.delete('flow-test'));
+  const viewer = { id: 'mine', kind: 'video', producerId: screen.id, closed: false, paused: false, producerPaused: false };
+  s.peer.consumers.set(viewer.id, viewer as never);
+  const probe = async (id: string, step?: () => void) => {
+    const replies: boolean[] = [];
+    const pending = s.handlers.get('ms:check-screen-flow')!({ consumerId: id },
+      (r: { active: boolean }) => replies.push(r.active));
+    await Promise.resolve();
+    step?.();
+    t.mock.timers.tick(440);
+    await pending;
+    assert.equal(replies.length, 1);
+    return replies[0];
+  };
+  assert.equal(await probe('unknown'), false);
+  assert.equal(polls, 0);
+  assert.equal(await probe('mine'), false);
+  assert.equal(await probe('mine'), false);
+  assert.equal(polls, 2);
+  now += 5_000;
+  assert.equal(await probe('mine', () => { packets += 4; }), true);
+  now += 5_000;
+  assert.equal(await probe('mine', () => { packets += 14; origin.roomId = 'another'; }), false);
+  assert.equal(polls, 5);
+});

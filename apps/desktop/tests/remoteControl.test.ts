@@ -79,6 +79,24 @@ test('only a confirmed held key can be lifted by the foreground check, stale che
   assert.equal(check.request(), '13 107 191 222');
 });
 
+test('a slightly early 125 Hz report is sent immediately but pays for its slot', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  const at: number[] = [];
+  const sender = new RemotePointerSender(() => at.push(now), () => now);
+  const sample = { type: 'pointer', relative: 1, x: 1, y: 0 } as const;
+  for (now of [0, 7.5, 15]) sender.send(sample);
+  assert.deepEqual(at, [0, 7.5]);
+  now = 16;
+  sender.send(sample);
+  now = 23.8;
+  sender.send(sample);
+  assert.deepEqual(at, [0, 7.5, 16, 23.8]);
+  sender.cancel();
+  t.mock.timers.tick(50);
+  assert.equal(at.length, 4);
+});
+
 test('relative movement adds every sample while throttle, wheel and button barriers preserve distance', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sent: RemoteControlInput[] = [];

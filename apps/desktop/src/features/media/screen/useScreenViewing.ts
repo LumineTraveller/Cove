@@ -1,3 +1,4 @@
+import { ScreenRepairBudget } from './screenFrameProgress';
 import { useCallback, useEffect, useRef } from 'react';
 import { guardScreenVideo } from './screenInteractivePlayback';
 import { beginScreenVideoRepair, immediateScreens, type ReceiverMode } from '../transport/screenPlayout';
@@ -207,37 +208,65 @@ export function useScreenViewing(deps: useScreenViewingDependencies) {
     );
     const ok = await receive();
     if (!ok || !isCurrent()) return false;
-    const id = deps.consumerByProducer.current.get(videoProducerId);
-    const consumer = id && deps.consumers.current.get(id)?.consumer;
-    const receiver = consumer && consumer.rtpReceiver;
-    const direct = consumer && immediateScreens.get(consumer.track);
-    if (id && consumer && receiver && (receiver.transform || direct || android)) {
+    const budget = new ScreenRepairBudget();
+    let replacing = false;
+    const bind = (mode?: ReceiverMode) => {
+      const id = deps.consumerByProducer.current.get(videoProducerId);
+      if (!id) return;
+      const consumer = deps.consumers.current.get(id)?.consumer;
+      const receiver = consumer?.rtpReceiver;
+      if (!consumer || !receiver || typeof receiver.getStats !== 'function') return;
+      const direct = immediateScreens.get(consumer.track);
       const owns = () => isCurrent() && !consumer.closed &&
         deps.consumerByProducer.current.get(videoProducerId) === id &&
         deps.consumers.current.get(id)?.consumer === consumer;
-      const replace = async (mode: ReceiverMode) => {
-        if (!owns()) return;
+      const replace = (next?: ReceiverMode) => {
+        if (replacing || !owns() || !deps.socket.connected || !budget.take(performance.now())) return false;
+        replacing = true;
         const release = beginScreenVideoRepair(deps.screenStreams.current.get(socketId), consumer.track);
-        let success = false;
-        try {
-          // The replacement cannot recursively request zero-delay signalling.
-          closeLocalConsumer(id, true, 'audio');
-          success = await receive(mode);
-        } catch (error) {
-          console.warn('[screen] 恢复共享画面失败', error);
-        } finally {
-          release?.(success && isCurrent());
-          if (!success && isCurrent() && !deps.consumerByProducer.current.has(videoProducerId))
-            stopWatchingScreen();
-        }
+        closeLocalConsumer(id, true, 'audio');
+        void (async () => {
+          let success = false;
+          try {
+            for (const delay of [0, 200, 750]) {
+              if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+              if (!isCurrent() || !deps.socket.connected) return;
+              if (await receive(next)) {
+                success = true;
+                if (isCurrent()) bind(next);
+                return;
+              }
+            }
+          } catch (error) {
+            console.warn('[screen] 恢复共享画面失败', error);
+          } finally {
+            replacing = false;
+            release?.(success && isCurrent());
+            if (!success && isCurrent() && !deps.consumerByProducer.current.has(videoProducerId))
+              stopWatchingScreen();
+          }
+        })();
+        return true;
       };
       if (direct) direct.restore = () => replace('buffered');
-      const stop = guardScreenVideo(receiver, owns, () => replace('native'), reason => {
-        if (owns() && deps.socket.connected)
-          deps.socket.volatile.emit('ms:request-screen-keyframe', { consumerId: consumer.id, reason });
-      }, () => replace('buffered'));
+      const stop = guardScreenVideo(receiver, owns,
+        // Missing RTP fragments don't imply a decoder fault. A new video-only
+        // subscription retains the negotiated low-delay profile and audio clock.
+        reason => replace(reason === 'decoder' ? 'native' : mode),
+        reason => {
+          if (owns() && deps.socket.connected)
+            deps.socket.volatile.emit('ms:request-screen-keyframe', { consumerId: consumer.id, reason });
+        },
+        mode ? undefined : () => replace('buffered'),
+        async () => {
+          if (!owns() || !deps.socket.connected) return false;
+          const reply = await deps.socket.timeout(1_800).emitWithAck('ms:check-screen-flow', { consumerId: id });
+          return owns() && reply?.active === true;
+        },
+        !receiver.transform && !direct && !android);
       consumer.observer.once('close', stop);
-    }
+    };
+    bind();
     return true;
   }, [deps.consumeProducer, deps.consumers, deps.consumerByProducer, deps.screenStreams, deps.socket, closeLocalConsumer, stopWatchingScreen]);
 

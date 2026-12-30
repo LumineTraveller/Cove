@@ -19,7 +19,8 @@ final class CoveScreenSendHistory {
     private final ArrayDeque<double[]> rows = new ArrayDeque<>(20);
     private final String[] names = { "elapsedMs", "sourceFrames", "framesEncoded", "framesSent",
         "frameWidth", "frameHeight", "totalEncodeTime", "bytesSent", "packetsSent",
-        "totalPacketSendDelay", "keyFramesEncoded", "nackCount", "pliCount", "targetBitrate" };
+        "totalPacketSendDelay", "keyFramesEncoded", "nackCount", "pliCount", "targetBitrate",
+        "captureFrames", "rttSeconds", "lossFraction", "recoveryBitrate" };
     private final long started = SystemClock.elapsedRealtime();
     private PeerConnection peer;
     private boolean reading;
@@ -89,13 +90,27 @@ final class CoveScreenSendHistory {
                     reading = false;
                     if (peer == null) return;
                     if (row != null) {
+                        row[14] = CoveScreenVideoSource.captureSequence();
+                        row[15] = sampleRtt;
+                        row[16] = sampleLoss;
                         if (rows.size() == 20) rows.removeFirst();
                         rows.addLast(row);
                         boolean healthy = resume.update((long) row[0], row[1], row[7], row[13], row[11], sampleRtt, sampleLoss);
                         if (bootstrapping && !healthy) stopBootstrap();
+                        if (!bootstrapping) {
+                            // Keep the input clock independent of WebRTC's rate-limited
+                            // media-source counter when estimating capture demand.
+                            int probe = resume.motionProbe((long) row[0], row[14], row[2], row[7],
+                                row[13], row[11], sampleRtt, sampleLoss);
+                            if (probe > 0) {
+                                try { if (peer.setBitrate(null, probe, null)) row[17] = probe; }
+                                catch (RuntimeException ignored) { /* normal BWE remains active */ }
+                            }
+                        }
                     } else if (bootstrapping) stopBootstrap();
                     handler.removeCallbacks(tick);
-                    handler.postDelayed(tick, SystemClock.elapsedRealtime() - started < checkUntil ? 270 : 1000);
+                    handler.postDelayed(tick, SystemClock.elapsedRealtime() - started < checkUntil ? 270 :
+                        resume.verifyingMotion() ? 500 : 1000);
                 });
             });
         } catch (RuntimeException ignored) {

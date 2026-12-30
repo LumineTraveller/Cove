@@ -10,6 +10,30 @@ let previous;
 let elapsed = 0;
 let packetSamples = 480;
 let failed = false;
+let windowStart = 0, lastDelivery;
+let packets = 0, under2ms = 0, late = 0, outOfOrder = 0, maxGapMs = 0, maxDecodeQueue = 0;
+
+// Count in the decoder worker, before renderer scheduling or device buffering.
+// Compare against each stream's media clock so a 20 ms packet isn't late.
+function measureDelivery(delta) {
+  const now = performance.now();
+  if (!packets) windowStart = now;
+  ++packets;
+  if (lastDelivery !== undefined) {
+    const gap = now - lastDelivery;
+    if (delta <= 0) ++outOfOrder;
+    if (gap < 2) ++under2ms;
+    maxGapMs = Math.max(maxGapMs, gap);
+    if (gap < 250 && gap > packetSamples / 48 + 6) ++late;
+  }
+  lastDelivery = now;
+  maxDecodeQueue = Math.max(maxDecodeQueue, decoder.decodeQueueSize);
+  if (now - windowStart >= 1000) {
+    self.postMessage({ voicePackets: { packets, under2ms, late, outOfOrder,
+      maxGapMs: Math.round(maxGapMs * 10) / 10, maxDecodeQueue } });
+    packets = under2ms = late = outOfOrder = maxGapMs = maxDecodeQueue = 0;
+  }
+}
 
 function stopDecoding() {
   if (failed) return;
@@ -69,6 +93,7 @@ function decode(frame) {
   if (!output || failed || !frame.data.byteLength) return;
   // Signed subtraction also handles the 32-bit RTP clock wrapping.
   const delta = previous === undefined ? 0 : (frame.timestamp - previous) | 0;
+  measureDelivery(delta);
   if (previous !== undefined && delta <= 0 && delta > -48000) return;
   // Bound the backlog by audio duration. Four queued 10 ms packets can
   // be a short delivery burst, not a reason to throw away the decoder.
@@ -79,7 +104,15 @@ function decode(frame) {
     elapsed = 0;
     // A decoder backlog does not invalidate a working audio endpoint.
     // Reopening it here would splice the delayed browser path into speech.
-    if (discontinuity) {
+    // The native mixer drains and clears its PCM history after 100 ms.
+    // A forward timestamp gap with an actual input drought only needs a
+    // new Opus epoch. Keep the selected device through reconnect grace.
+    // A backward timestamp or a stream change without the matching pause
+    // must still revoke the old slot.
+    const idle = performance.now() - lastPacket;
+    const resuming = device && offered && delta > 48000 && delta <= 5 * 48000 &&
+      idle >= 100 && idle < 5000;
+    if (discontinuity && !resuming) {
       consecutive = 0;
       if (offered) self.postMessage('device-stop');
       offered = false;
@@ -104,6 +137,10 @@ self.onmessage = ({ data }) => {
   if (data.device && !failed) {
     device?.close();
     device = data.device;
+    const port = device;
+    port.onmessage = ({ data: report }) => {
+      if (port === device && report?.wasapi) self.postMessage(report);
+    };
     return;
   }
   if (failed || !data.port) return;

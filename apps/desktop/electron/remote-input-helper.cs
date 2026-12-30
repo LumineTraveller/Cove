@@ -64,6 +64,145 @@ internal sealed class RemoteMouseMode {
     }
 }
 
+// Reconstruct the path only up to the most recent authorised position. The
+// network sends absolute positions or (after RemoteInputQueue) signed deltas.
+// There is no prediction, no queue of stale points and no timer when idle.
+internal sealed class RemotePointerPlayout {
+    private const double StepMs = 3.35, TailMs = 6;
+    private const int SamplesPerGap = 11, BurstThreshold = 14;
+    private int settling, burstScore;
+    private bool catchUp, slowInput;
+    private readonly Action<bool, double, double> emit;
+    private bool started, relative;
+    private double last, from, end, x, y, targetX, targetY;
+    public double Due { get; private set; }
+    public bool Pending { get { return started && (x != targetX || y != targetY); } }
+
+    public RemotePointerPlayout(Action<bool, double, double> emit) { this.emit = emit; }
+
+    public void Cancel() { started = false; }
+
+    private void Move(double nextX, double nextY) {
+        if (relative) {
+            // Round the cumulative position, never each fraction of a delta.
+            nextX = Math.Round(nextX);
+            nextY = Math.Round(nextY);
+        }
+        if (nextX == x && nextY == y) return;
+        emit(relative, relative ? nextX - x : nextX, relative ? nextY - y : nextY);
+        x = nextX;
+        y = nextY;
+    }
+
+    public void Finish() {
+        if (Pending) Move(targetX, targetY);
+        Cancel();
+    }
+
+    public void Push(bool delta, double a, double b, double now) {
+        if (delta && ((a == 0 && b == 0) || Math.Abs(a) > 32767 || Math.Abs(b) > 32767)) return;
+        if (delta != relative) Cancel();
+        // A new gesture, a large jump and the first event after idle are
+        // immediate. In particular, do not draw a drag across a cursor warp.
+        bool jump = delta ? Math.Abs(a) > 512 || Math.Abs(b) > 512
+                          : Math.Abs(a - targetX) > .2 || Math.Abs(b - targetY) > .2;
+        if (!started || now - last > 36 || jump) {
+            if (delta) Finish();
+            started = true;
+            relative = delta;
+            last = from = now;
+            settling = burstScore = 0;
+            catchUp = slowInput = false;
+            x = targetX = a;
+            y = targetY = b;
+            emit(delta, a, b);
+            return;
+        }
+        bool moving = Pending;
+        targetX = delta ? targetX + a : a;
+        targetY = delta ? targetY + b : b;
+        // A burst changes the endpoint, not the deadline for the next step.
+        double gap = now - last;
+        catchUp = gap >= 10.5;
+        // A delayed sample is often followed by several arriving together.
+        // Spend more of it immediately. Spread the remainder through at
+        // most one extra millisecond, retiring the reserve over three
+        // regular updates. A burst cannot keep extending the deadline.
+        if (catchUp) settling = 3;
+        else if (gap >= 5 && settling != 0) --settling;
+        // On a sustained display-rate input (rather than a 125 Hz mouse)
+        // a third step can fit before the next event. Do not spend this
+        // reserve on a single late event, a busy sender or a button.
+        bool sustained = gap >= 12.5 && gap <= 22;
+        // Repeated gaps longer than a display interval followed by bursts:
+        // distribute only the known remainder over at most one 60 Hz frame.
+        // The late event itself still catches up immediately. Eleven ordinary
+        // samples retire one gap, and a single late sample never arms this.
+        if (gap >= 18 && gap <= 35) burstScore = Math.Min(38, burstScore + SamplesPerGap);
+        else if (gap >= 4 && gap < 14 && burstScore > 0) --burstScore;
+        if (!moving || gap >= 1.5) {
+            double tail = TailMs + (sustained && slowInput ? 2.6 : settling / 3.0);
+            end = now + (burstScore >= BurstThreshold && gap < 14 ? 16 : tail);
+        }
+        slowInput = sustained;
+        last = now;
+        from = Math.Max(from, now - StepMs);
+        Due = moving ? Math.Max(Due, from + StepMs) : from + StepMs;
+        Advance(now);
+    }
+
+    public void Advance(double now) {
+        if (!Pending || now < Due) return;
+        if (now >= end - .5) Move(targetX, targetY);
+        else {
+            double t = (now - from) / (end - from);
+            // Spend more of the known motion on the leading step. The
+            // remaining steps still finish exactly at the received target.
+            // Catch up a late absolute position promptly. Ease the following
+            // samples less so small updates survive Windows coordinate rounding.
+            if (burstScore >= BurstThreshold) t += t * (1 - t) * (catchUp && !relative ? 2 - t : 1);
+            else t += (catchUp ? 1 : .5) * t * (1 - t);
+            Move(x + (targetX - x) * t, y + (targetY - y) * t);
+        }
+        from = now;
+        Due = now + StepMs;
+        if (end - Due < 1.75) Due = end;
+    }
+}
+
+// A normal managed timeout can take an entire Windows scheduler tick. Wait
+// for input and a one-shot high-resolution deadline on the same command
+// thread, so a release or stop never waits for an interpolation callback.
+internal sealed class PointerDeadline : WaitHandle {
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeWaitHandle CreateWaitableTimerExW(
+        IntPtr attributes, IntPtr name, uint flags, uint access);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool SetWaitableTimer(Microsoft.Win32.SafeHandles.SafeWaitHandle timer,
+        ref long due, int period, IntPtr callback, IntPtr arg, bool resume);
+    private readonly WaitHandle[] events;
+
+    private PointerDeadline(Microsoft.Win32.SafeHandles.SafeWaitHandle timer, WaitHandle input) {
+        SafeWaitHandle = timer;
+        events = new WaitHandle[] { input, this };
+    }
+
+    public static PointerDeadline Open(WaitHandle input) {
+        const uint highResolution = 2, synchronizeAndModify = 0x100002;
+        var timer = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, highResolution, synchronizeAndModify);
+        if (!timer.IsInvalid) return new PointerDeadline(timer, input);
+        timer.Dispose();
+        return null;
+    }
+
+    public bool WaitForInput(double ms) {
+        if (ms <= 0) return true;
+        long due = -(long)Math.Ceiling(ms * 10000);
+        if (!SetWaitableTimer(SafeWaitHandle, ref due, 0, IntPtr.Zero, IntPtr.Zero, false)) return false;
+        return WaitAny(events, 20) != WaitTimeout;
+    }
+}
+
 internal static class RemoteInputHelper
 {
     private const uint INPUT_MOUSE = 0;
@@ -550,11 +689,7 @@ internal static class RemoteInputHelper
         };
     }
 
-    private static void TouchFrame(Dictionary<int, POINT> next, bool cancel) {
-        if (!TouchReady) {
-            if (!InitializeTouchInjection(10, 1)) throw new InputRejected(Marshal.GetLastWin32Error(), false);
-            TouchReady = true;
-        }
+    private static POINTER_TOUCH_INFO[] BuildContacts(Dictionary<int, POINT> next, bool cancel) {
         var frame = new List<POINTER_TOUCH_INFO>(10);
         foreach (var finger in Fingers) {
             POINT point;
@@ -566,13 +701,29 @@ internal static class RemoteInputHelper
         foreach (var finger in next) {
             if (!Fingers.ContainsKey(finger.Key)) frame.Add(Contact(finger.Key, finger.Value, TouchDown));
         }
-        if (frame.Count == 0 || frame.Count > 10) return;
-        var contacts = frame.ToArray();
+        return frame.ToArray();
+    }
+
+    private static void TouchFrame(Dictionary<int, POINT> next, bool cancel) {
+        var contacts = BuildContacts(next, cancel);
+        if (contacts.Length == 0 || contacts.Length > 10) return;
+        if (!TouchReady) {
+            if (!InitializeTouchInjection(10, 1)) throw new InputRejected(Marshal.GetLastWin32Error(), false);
+            TouchReady = true;
+        }
         for (int attempt = 0; ; attempt++) {
             if (InjectTouchInput((uint)contacts.Length, contacts)) break;
             int error = Marshal.GetLastWin32Error();
-            // Windows timestamps successive frames in 0.1 ms buckets.
-            if (error == 21 && attempt < 2) { Thread.Sleep(1); continue; } // ERROR_NOT_READY
+            // A final MOVE and UP can fall in the same 0.1 ms Windows time
+            // bucket. Retry the identical frame without sleeping for a full
+            // scheduler tick unless Windows still isn't ready.
+            if (error == 21 && attempt < 2) {
+                if (attempt == 0) {
+                    long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 8000 + 1;
+                    while (Stopwatch.GetTimestamp() < until) Thread.SpinWait(16);
+                } else Thread.Sleep(1);
+                continue;
+            }
             if (error == 87) Fingers.Clear(); // Windows cancelled the whole sequence.
             if (cancel && error == 87) return;
             throw new InputRejected(error, IsHigherIntegrityWindow(WindowFromPoint(contacts[0].pointerInfo.ptPixelLocation)));
@@ -585,7 +736,7 @@ internal static class RemoteInputHelper
         if (Fingers.Count != 0) TouchFrame(new Dictionary<int, POINT>(), true);
     }
 
-    private static void MaintainTouches() {
+    private static void MaintainTouches(bool touchFramePending) {
         if (Fingers.Count == 0) return;
         // Windows cancels all contacts on display change; never start a new
         // gesture from the middle of a drag on the resized screen.
@@ -595,7 +746,10 @@ internal static class RemoteInputHelper
         }
         long now = TouchClock.ElapsedMilliseconds;
         if (LocalMouseActive() || now - LastTouch >= TouchTimeoutMs) CancelTouches();
-        else if (now - LastFrame >= 40) TouchFrame(Fingers, false);
+        // A delayed MOVE already renews the contact. Repeating the stale
+        // position immediately before it creates an artificial stop and can
+        // force the real update into the same Windows timestamp bucket.
+        else if (!touchFramePending && now - LastFrame >= 40) TouchFrame(Fingers, false);
     }
 
     private static void Touch(Message message) {
@@ -741,17 +895,44 @@ internal static class RemoteInputHelper
         Console.Out.Flush();
     }
 
+    private static bool MotionBarrier(Message message) {
+        if (message.type == "pointer" || (message.type == "key" && message.repeatPress == 1)) return false;
+        if (message.type != "held") return true;
+        // A periodic snapshot must not restart a drag every 120 ms. Finish
+        // the last displacement first if it actually releases a button.
+        return ((message.buttons & 1) == 0 && PressedButtons.Contains("left")) ||
+               ((message.buttons & 2) == 0 && PressedButtons.Contains("right")) ||
+               ((message.buttons & 4) == 0 && PressedButtons.Contains("middle"));
+    }
+
     private static void ConsumeCommands(JavaScriptSerializer serializer, bool diagnostic, bool syncHeld) {
+        // This event lives with the stdin thread. On a stop command the
+        // reader can still be inside ReadLine when the command loop returns.
+        var input = syncHeld ? new AutoResetEvent(false) : null;
+        using (var timer = syncHeld ? PointerDeadline.Open(input) : null)
+            ConsumeCommands(serializer, diagnostic, syncHeld, input, timer);
+    }
+
+    private static void ConsumeCommands(JavaScriptSerializer serializer, bool diagnostic, bool syncHeld,
+        AutoResetEvent input, PointerDeadline timer) {
         MonitorMouseMode = syncHeld;
         var lines = new BlockingCollection<string>(4);
         var reader = new Thread(() => {
             try {
                 string line;
-                while ((line = Console.ReadLine()) != null) lines.Add(line);
+                while ((line = Console.ReadLine()) != null) {
+                    lines.Add(line);
+                    if (input != null) input.Set();
+                }
             } catch (System.IO.IOException) { }
-            finally { lines.CompleteAdding(); }
+            finally {
+                lines.CompleteAdding();
+                if (input != null) input.Set();
+            }
         }) { IsBackground = true };
         reader.Start();
+        var motion = timer == null ? null : new RemotePointerPlayout((delta, x, y) =>
+            Handle(new Message { type = "pointer", relative = delta ? 1 : 0, x = x, y = y }));
         var desktopClock = Stopwatch.StartNew();
         long nextCheck = 0;
         long lastHeld = 0;
@@ -759,7 +940,14 @@ internal static class RemoteInputHelper
         while (!lines.IsCompleted) {
             string line;
             var wait = (int)Math.Max(0, nextCheck - desktopClock.ElapsedMilliseconds);
+            bool timerFailed = false;
+            if (motion != null && motion.Pending) {
+                if (wait > 0 && lines.Count == 0)
+                    timerFailed = !timer.WaitForInput(Math.Min(nextCheck, motion.Due) - desktopClock.Elapsed.TotalMilliseconds);
+                wait = 0;
+            }
             var received = lines.TryTake(out line, wait);
+            if (!received && lines.IsCompleted) break;
             var message = received ? serializer.Deserialize<Message>(line) : null;
             if (received && (message == null || message.type == "stop" || message.seq <= 0)) break;
             bool suppress = paused;
@@ -780,16 +968,29 @@ internal static class RemoteInputHelper
                         if (InputDesktopIsActive()) throw;
                     }
                 }
-                if (MonitorMouseMode && active && !paused) CheckMouseMode();
+                if (MonitorMouseMode && active && !paused) {
+                    bool wasRelative = CursorMode.Relative;
+                    CheckMouseMode();
+                    if (motion != null && wasRelative != CursorMode.Relative) motion.Cancel();
+                }
             }
+            if (motion != null && (paused || LocalMouseActive())) motion.Cancel();
             if (!paused) {
                 try {
-                    if (Fingers.Count != 0) MaintainTouches();
-                    if (syncHeld && HasHeldInput() && desktopClock.ElapsedMilliseconds - lastHeld >= HeldTimeoutMs)
+                    if (Fingers.Count != 0) MaintainTouches(received && message.type == "touch");
+                    if (syncHeld && HasHeldInput() && desktopClock.ElapsedMilliseconds - lastHeld >= HeldTimeoutMs) {
+                        if (motion != null) motion.Cancel();
                         ReleaseMissing(null, 0);
+                    }
+                    if (motion != null) {
+                        if (timerFailed || (received && MotionBarrier(message))) motion.Finish();
+                        else if (!received || message.type != "pointer") motion.Advance(desktopClock.Elapsed.TotalMilliseconds);
+                        if (timerFailed) motion = null; // Keep immediate input on older systems.
+                    }
                 }
                 catch (InputRejected) {
                     if (InputDesktopIsActive()) throw;
+                    if (motion != null) motion.Cancel();
                     paused = true;
                     ReportDesktopPause(true);
                 }
@@ -803,11 +1004,15 @@ internal static class RemoteInputHelper
                     // and late typematic messages must not keep an old key down.
                     if (syncHeld && (!HasHeldInput() || message.type == "held"))
                         lastHeld = desktopClock.ElapsedMilliseconds;
-                    Handle(message);
+                    if (motion != null && message.type == "pointer" && !LocalMouseActive() &&
+                        CursorMode.Relative == (message.relative == 1))
+                        motion.Push(message.relative == 1, message.x, message.y, desktopClock.Elapsed.TotalMilliseconds);
+                    else Handle(message);
                 }
                 catch (InputRejected) {
                     // The desktop may switch between the poll and SendInput.
                     if (InputDesktopIsActive()) throw;
+                    if (motion != null) motion.Cancel();
                     paused = Suppressed = true;
                     ReportDesktopPause(true);
                 }
@@ -887,7 +1092,12 @@ internal static class RemoteInputHelper
         try {
             // Pay serializer/dispatcher JIT cost before declaring readiness.
             // The unknown type is a no-op: no pointer, button or key injection.
-            Handle(serializer.Deserialize<Message>("{\"type\":\"noop\",\"seq\":1}"));
+            var warmup = serializer.Deserialize<Message>(
+                "{\"type\":\"noop\",\"seq\":1,\"contacts\":[{\"id\":0,\"x\":0.5,\"y\":0.5}]}");
+            Handle(warmup);
+            // Prepare nested JSON conversion and contact packing before the
+            // first swipe. Keep the dry run outside the OS injection boundary.
+            BuildContacts(new Dictionary<int, POINT> { { warmup.contacts[0].id, new POINT() } }, false);
             Console.WriteLine("{\"ready\":true}");
             Console.Out.Flush();
             ConsumeCommands(serializer, diagnostic, Array.IndexOf(args, "--sync-held") >= 0);

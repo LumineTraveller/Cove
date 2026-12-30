@@ -12,6 +12,11 @@ public final class CoveScreenVideoSource {
 
     private CoveScreenVideoSource() {}
 
+    // Single MediaProjection capture thread, sampled by the screen encoder.
+    // Count input before network adaptation suppresses encode callbacks.
+    private static volatile long captureSequence;
+    static long captureSequence() { return captureSequence; }
+
     // SurfaceTextureHelper owns one texture at a time. For software AVC,
     // finish the readback on its GL thread before dispatching to WebRTC.
     // Releasing that texture allows the next capture to overlap encoding.
@@ -30,6 +35,7 @@ public final class CoveScreenVideoSource {
         @Override public void onFrameCaptured(VideoFrame frame) {
             VideoSink target = sink;
             if (target == null) return;
+            ++captureSequence;
             checkResume();
             VideoFrame.Buffer buffer = frame.getBuffer();
             if (!(buffer instanceof VideoFrame.TextureBuffer) || !CoveScreenAvcEncoder.wantsPlanarInput()) {

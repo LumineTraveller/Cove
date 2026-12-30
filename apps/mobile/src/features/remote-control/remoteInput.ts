@@ -6,9 +6,9 @@ export interface RemotePoint {
   y: number;
 }
 
-// Keep touch traffic below the shared server's 240 input/s budget. Keyboard
-// and button edges never enter this throttle and flush the final position.
+// Leave room in the 240 input/s budget for contact changes and keys.
 export const MOBILE_REMOTE_POINTER_INTERVAL_MS = 16;
+export const MOBILE_REMOTE_TOUCH_INTERVAL_MS = 8;
 const SAFE_KEY_CODE =
   /^(?:Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Enter|Escape|Backspace|Tab|Space|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Backquote)$/;
 export const isRemoteKeyCode = (code: string) => SAFE_KEY_CODE.test(code);

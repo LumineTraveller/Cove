@@ -1,7 +1,7 @@
 import wasmLoader from './rnnoiseWasmLoader.js?raw';
 import wasmUrl from './rnnoise-v2.wasm?url';
 import processorSource from './rnnoiseProcessor.js?raw';
-import { connectMicrophoneGain, type ProcessedMicrophone } from './microphoneProcessing';
+import { MICROPHONE_HEADROOM, type ProcessedMicrophone } from './microphoneProcessing';
 
 // The generated loader keeps the RNNoise 0.2 model's WASM separate from the
 // glue code. The binary is fetched by the renderer and transferred to the
@@ -32,12 +32,14 @@ export async function createRnnoiseMicrophone(
       // The timeout may have closed the context while addModule was pending.
       if (context!.state === 'closed') throw new Error('RNNoise 初始化已取消');
       const wasmBinary = await loadRnnoiseWasm();
+      const clamp = (value: number) => Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
       processor = new AudioWorkletNode(context!, 'cove-rnnoise', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [1],
         channelCount: 1,
         channelCountMode: 'explicit',
+        processorOptions: { volume: clamp(volume), headroom: MICROPHONE_HEADROOM },
       });
       const initialized = new Promise<void>((resolve, reject) => {
         processor!.port.onmessage = ({ data }) => {
@@ -52,7 +54,11 @@ export async function createRnnoiseMicrophone(
       destination.channelCount = 1;
       const source = context!.createMediaStreamSource(rawStream);
       source.connect(processor);
-      const gain = connectMicrophoneGain(context!, processor, destination, volume);
+      // Keep the same peak protection as the capture-clock worker. A second
+      // DynamicsCompressor here would introduce another look-ahead period.
+      processor.connect(destination);
+      const node = processor;
+      const gain = { setVolume(value: number) { node.port.postMessage({ type: 'gain', value: clamp(value) }); } };
       await Promise.all([initialized, context!.resume()]);
       const track = destination.stream.getAudioTracks()[0];
       if (context!.state !== 'running' || track?.readyState !== 'live')

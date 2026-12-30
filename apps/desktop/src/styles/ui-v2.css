@@ -8885,6 +8885,32 @@ html:has(.cove-v2-page) {
 .diagnostics-v2.compact {
   width: min(220px, calc(100% - 24px));
 }
+.voice-diagnostics {
+  position: static;
+  container-type: inline-size;
+  align-self: center;
+  flex: none;
+  margin-bottom: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-diagnostics header {
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-bottom: 5px;
+}
+.voice-diagnostics header .icon-btn {
+  width: auto;
+  padding: 0 5px;
+  margin-left: 0;
+  font-size: 12px;
+}
+.voice-diagnostics div {
+  font-size: 12px;
+}
+@container (max-width: 214px) {
+  .voice-diagnostics header { gap: 3px; }
+  .voice-diagnostics header > svg { display: none; }
+}
 :root[data-theme="dark"] .diagnostics-v2 {
   border-color: rgba(148, 180, 221, 0.22);
   background: rgba(7, 20, 43, 0.84);

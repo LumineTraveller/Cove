@@ -12,8 +12,10 @@ public final class CoveReceiverPlayout {
         // every subsequent zero timestamp as out of order.
         if (targetMs == 0 && audio != null) {
             if (video != null) nativeApply(video.getNativeRtpReceiver(), 0, 0);
-            // Keep four 10ms audio pulls in reserve for short scheduling gaps.
-            nativeApply(0, audio.getNativeRtpReceiver(), 40);
+            // The native sync group delays video to match NetEq. Leave room
+            // for one 10 ms pull, then let NetEq grow only on actual jitter.
+            // Never detach the audio clock or change video render timestamps.
+            nativeApply(0, audio.getNativeRtpReceiver(), 10);
         } else {
             nativeApply(video == null ? 0 : video.getNativeRtpReceiver(),
                 audio == null ? 0 : audio.getNativeRtpReceiver(), targetMs);

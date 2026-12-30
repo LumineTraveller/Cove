@@ -145,6 +145,19 @@ test('one audible microphone, immediate first block, no stale speech after reset
   assert.ok(play().every(s => s === -.25));
 });
 
+test('a partial render can borrow one matching period without reading stale output', () => {
+  const { play, push, processor } = voicePlayer();
+  for (let i = 0; i < 3; ++i) push(new Float32Array(480).fill(.25));
+  for (let i = 0; i < 11; ++i) play(128);
+  assert.equal(processor.write - processor.read, 32);
+  assert.ok(play(128).every(v => v === .25));
+  assert.ok(processor.repairedSamples >= 96 && processor.underruns === 0);
+  const recovered = processor.repairedSamples;
+  for (let i = 0; i < 16; ++i) play(128);
+  assert.equal(processor.repairedSamples, recovered);
+  assert.ok(play(128).every(v => v === 0));
+});
+
 test('20 ms pairs keep both frames and a stalled callback cannot accumulate seconds of speech', () => {
   const { play, push, processor } = voicePlayer();
   push(new Float32Array(960).fill(.25));
@@ -176,6 +189,28 @@ test('a shortage is concealed once, decays to silence and cannot feed its own hi
   }
 });
 
+test('only a verified voiced period can soften one more lost quantum without hiding a loss', () => {
+  for (const periodic of [true, false]) {
+    const { play, push, processor } = voicePlayer();
+    for (let i = 0; i < 3; i++) {
+      push(Float32Array.from({ length: 480 }, (_, k) => periodic ? .4 * Math.sin(k * Math.PI / 80) : .25));
+    }
+    // A late burst of three 10 ms packets, followed by a second gap.
+    for (let i = 0; i < 3; i++) play(480);
+    play(960);
+    const tail = play(480);
+    assert.equal(tail.some(s => Math.abs(s) > .02), periodic);
+    assert.ok(tail.every(s => Math.abs(s) <= .08));
+    assert.ok(play(128).every(s => s === 0));
+    assert.equal(processor.missingSamples, 1568);
+    assert.equal(processor.underruns, 1);
+    assert.equal(processor.repairedSamples, 0);
+    assert.equal(processor.silentSamples, periodic ? 128 : 608);
+    push(new Float32Array(480));
+    assert.ok(play(480).every(s => s === 0));
+  }
+});
+
 test('jitter reserve decays on a steady stream and waveform joins stay bounded across packet sizes', () => {
   const { play, push, processor } = voicePlayer();
   let written = 0, peak = 0, peakStep = 0, last = 0;
@@ -201,14 +236,54 @@ test('jitter reserve decays on a steady stream and waveform joins stay bounded a
   assert.ok(peakStep < .06, 'do not splice two unaligned waveform segments');
 });
 
+test('a repeating late packet train retains its margin without adding a startup buffer', () => {
+  const { push, play, processor } = voicePlayer();
+  const tone = Float32Array.from({ length: 480 }, (_, i) => .4 * Math.sin(i * Math.PI / 80));
+  const windows: { underruns: number; silentSamples: number; discardedSamples: number }[] = [];
+  processor.port.postMessage = (event: any) => windows.push(event.voicePlayback);
+  for (let i = 0; i < 1000; ++i) {
+    if (i % 5 < 2) push(tone);
+    if (i % 5 === 4) { push(tone); push(tone); push(tone); }
+    const output = play(480);
+    if (!i) assert.equal(output[110], tone[110]);
+    assert.ok(processor.write - processor.read <= 960);
+  }
+  assert.equal(windows.length, 10);
+  assert.ok(windows.reduce((n, v) => n + v.underruns, 0) <= 2);
+  assert.ok(windows.every(v => !v.silentSamples && !v.discardedSamples));
+  for (let i = 0; i < 800; ++i) { push(tone); play(480); }
+  assert.ok(processor.write - processor.read <= 192);
+  push('reset');
+  assert.equal(processor.protect, 0);
+  assert.equal(processor.spare, 0);
+});
+
+test('128-sample Web Audio callbacks retain a recovered pair of 10 ms packets', () => {
+  const { push, play, processor } = voicePlayer();
+  let packet = 0, misses = 0;
+  const tone = Float32Array.from({ length: 480 }, (_, i) => .2 * Math.sin(i * Math.PI / 80));
+  for (let at = 0; at < 48000 * 8; at += 128) {
+    // One packet in five arrives 12 ms late. Delivery is ordered and
+    // messages are picked up at the next 10 ms hardware callback.
+    while ((packet + (packet % 5 === 2 ? 2 : 0)) * 480 <= at) {
+      push(tone);
+      ++packet;
+    }
+    play();
+    if (at > 48000 && processor.starved) misses++;
+  }
+  assert.equal(misses, 0);
+});
+
 test('the voice decoder keeps mixed 10/20 ms Opus on one device, fragmentation and stalls stay bounded', () => {
   let transform: any;
   let decoder: any;
   let resets = 0, closed = 0;
   const control: string[] = [], sizes: number[] = [], original: number[] = [];
-  const worker: any = { postMessage: (v: string) => control.push(v) };
+  let tick = 100;
+  const worker: any = { postMessage: (v: string) => { if (typeof v === 'string') control.push(v); } };
   runInNewContext(script('voice/voiceDecoder.js'), {
-    self: worker, Float32Array, performance,
+    self: worker, Float32Array, performance: { now: () => tick },
     AudioDecoder: class {
       decodeQueueSize = 0;
       constructor(readonly hooks: any) { decoder = this; }
@@ -241,11 +316,17 @@ test('the voice decoder keeps mixed 10/20 ms Opus on one device, fragmentation a
   send(704);
   assert.equal(resets,1);
   assert.deepEqual(control,['device-ready'], 'a burst does not reopen a healthy sink');
-  send(98000);
-  assert.equal(resets,2);
+  tick += 1660;
+  send(74624);
+  emit(480);
+  assert.equal(resets, 2);
+  assert.deepEqual(control, ['device-ready'], 'a real transport gap does not reopen the speaker');
+  assert.deepEqual(sizes, [960,480,960,480]);
+  send(174624);
+  assert.equal(resets, 3);
   assert.deepEqual(control,['device-ready','device-stop']);
-  assert.deepEqual(original,[0xffffff00,224,704,98000]);
-  assert.equal(closed,9);
+  assert.deepEqual(original,[0xffffff00,224,704,74624,174624]);
+  assert.equal(closed,10);
 });
 
 test('Opus replacement requires the same live capture timestamp and a non-silent packet', async () => {
@@ -326,4 +407,41 @@ test('decoder failure never swallows the original RTP packets', () => {
   frames.forEach(frame => transform(frame, {enqueue(value: unknown) {forwarded.push(value);}}));
   assert.deepEqual(states, ['native']);
   assert.deepEqual(forwarded, frames);
+});
+
+test('variable capture quanta keep time, downmix once and never join two sides of a pause', async () => {
+  const self: any = { postMessage() {} };
+  const writes: { data: Float32Array; timestamp: number }[] = [];
+  const input = [{ n: 128, at: 1_000, c: 2 }, { n: 352, at: 3_667, c: 2 },
+    { n: 64, at: 11_000, c: 1 }, { n: 960, at: 81_000, c: 1 }];
+  let closed = 0;
+  await new Promise<void>((done, fail) => {
+    const reader = { async read() {
+      const next = input.shift();
+      if (!next) return { done: true };
+      return { done: false, value: {
+        numberOfChannels: next.c, sampleRate: 48000, numberOfFrames: next.n, timestamp: next.at,
+        copyTo(out: Float32Array, q: { planeIndex: number; frameOffset: number; frameCount: number }) {
+          for (let i = 0; i < q.frameCount; ++i) out[i] = next.n === 64 ? .99 :
+            next.c === 2 ? q.planeIndex === 1 ? .75 : .25 : (q.frameOffset + i) / 1000;
+        },
+        close() { ++closed; },
+      }};
+    }, async cancel() {} };
+    runInNewContext(script('microphone/microphoneWorker.js'), {
+      self, Float32Array, AudioData: class {
+        constructor(opts: {data: Float32Array}) { Object.assign(this, opts, { data: opts.data.slice() }); }
+        close() {}
+      },
+    });
+    self.onmessage({ data: { input: { getReader: () => reader }, output: { getWriter: () => ({
+      async write(x: typeof writes[number]) { writes.push(x); },
+      async close() { if (writes.length === 3) done(); else fail(Error('wrong output count')); },
+    }) }, headroom: 1, volume: 1 } });
+  });
+  assert.equal(closed, 4);
+  assert.deepEqual(writes.map(w => w.timestamp), [1000, 81000, 91000]);
+  assert.ok(writes[0].data.every(s => s === .5));
+  assert.equal(writes[1].data[0], 0);
+  assert.ok(Math.abs(writes[2].data[0] - .48) < 1e-6);
 });

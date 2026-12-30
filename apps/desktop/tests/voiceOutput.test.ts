@@ -56,6 +56,7 @@ function fixture() {
   function open(id: number, label = '', ok = true) {
     const port = Object.assign(new EventEmitter(), {
       closed: false, start() {}, close() { this.closed = true; },
+      metrics: [] as unknown[], postMessage(message: unknown) { this.metrics.push(message); },
       pcm(count = 480, age = 0) {
         this.emit('message', { data: { pcm: new Float32Array(count),
           at: performance.timeOrigin + performance.now() - age } });
@@ -121,6 +122,47 @@ test('member-specific device acknowledgement precedes playout and slots close in
   assert.ok(b.closed && child.killed);
 });
 
+test('native timing cannot activate an endpoint and reports expiry only to its active slot', t => {
+  const f = fixture(); t.after(f.close);
+  const a = f.open(5), b = f.open(8);
+  const child = f.children[0];
+  a.pcm(); b.pcm();
+  child.stdout.write('v 0 2 480 0 0\n');
+  assert.deepEqual(f.reports, []);
+  assert.deepEqual(a.metrics, []);
+  child.stdout.write('12.500 3\n');
+  f.send(5, 'enable', Date.now() + 80);
+  a.pcm(480, 45);
+  child.stdout.write('v 0 2 960 ');
+  child.stdout.write('120 480\nv 1 1 100 0 0\nv 0 0 0 0 0\n');
+  assert.deepEqual(a.metrics, [
+    { wasapi: { underruns: 2, missingSamples: 960, silentSamples: 120, discardedSamples: 480, expiredSamples: 480 } },
+    { wasapi: { underruns: 0, missingSamples: 0, silentSamples: 0, discardedSamples: 0, expiredSamples: 0 } },
+  ]);
+  assert.deepEqual(b.metrics, []);
+  assert.equal(f.reports.length, 2);
+  child.stdout.write('v 0 1 120 12 0 228\n');
+  assert.equal((a.metrics.at(-1) as any).wasapi.repairedSamples, 228);
+  child.stdout.write('v 0 1 100 120 0\n');
+  assert.ok(child.killed && a.closed && b.closed);
+});
+
+test('a batched mixer read keeps the active device and bounds unterminated lines', t => {
+  const f = fixture(); t.after(f.close);
+  const port = f.open(7);
+  const child = f.children[0];
+  port.pcm();
+  child.stdout.write('12.000 1\n');
+  f.send(7, 'enable', Date.now() + 80);
+  const timing = Array.from({ length: 16 }, (_, i) => `v ${i} 10 2100 90 1200 1680\n`).join('');
+  child.stdout.write((timing + '12.000 1\n').repeat(3) + 'v 0');
+  child.stdout.write(' 0 0 0 0 0\n');
+  assert.equal(port.metrics.length, 4);
+  assert.equal(port.closed, false);
+  child.stdout.write('1'.repeat(65));
+  assert.ok(port.closed && child.killed);
+});
+
 test('switching endpoints, helper failures and renderer exits always return to the browser', t => {
   const f = fixture(); t.after(f.close);
   const old = f.open(1);
@@ -158,6 +200,30 @@ test('a single missing heartbeat cannot trigger a handoff or retire healthy voic
   f.children[1].stdout.write('12.000 1\n12.000 0\n');
   f.send(13, 'enable', Date.now() + 90);
   assert.equal(stale.closed, true, 'an old confirmation cannot arm a new device');
+});
+
+test('a live endpoint survives a network gap without arming a silent slot or leaking an idle one', t => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture(); t.after(f.close);
+  const active = f.open(14);
+  const child = f.children[0];
+  active.pcm();
+  child.stdout.write('12.000 1\n');
+  f.send(14, 'enable', Date.now() + 70);
+  for (let i = 0; i < 24; ++i) {
+    now += 200;
+    child.stdout.write('12.000 0\n');
+    assert.equal(active.closed, false);
+    assert.deepEqual(f.reports.at(-1), [command, 14, 12]);
+  }
+  active.pcm();
+  child.stdout.write('11.000 1\n');
+  assert.equal(f.children.length, 1);
+  assert.deepEqual(f.reports.at(-1), [command, 14, 11]);
+  now += 5050;
+  child.stdout.write('12.000 0\n');
+  assert.ok(active.closed && child.killed);
 });
 
 function fakeDevice(t: test.TestContext, latency = .08) {
@@ -241,4 +307,33 @@ test('device recovery is bounded and respects format changes, muted tracks and s
   track.muted = true;
   session.ready();
   assert.equal(reports.length, 7);
+});
+
+test('a suspended main thread discards its stale PCM without detaching a healthy member', t => {
+  const f = fixture(); t.after(f.close);
+  const port = f.open(19);
+  const child = f.children[0];
+  port.pcm();
+  child.stdout.write('11.000 1\n');
+  f.send(19, 'enable', Date.now() + 90);
+  const n = child.packets.length;
+  port.pcm(480, 870);
+  assert.equal(child.packets.length, n);
+  assert.equal(port.closed, false);
+  port.pcm();
+  assert.equal(child.packets.length, n + 1);
+  child.stdout.write('v 0 0 0 0 0\n');
+  assert.equal((port.metrics[0] as any).wasapi.expiredSamples, 480);
+});
+
+test('isolated stalls retain the selected device but a sustained clock jump returns to the graph', t => {
+  const { reports, gains, session } = fakeDevice(t, .055);
+  reports[0](12);
+  reports[0](120); reports[0](140); reports[0](12);
+  assert.equal(gains.at(-1), 0);
+  reports[0](120); reports[0](135); reports[0](142);
+  assert.equal(gains.at(-1), 1);
+  t.mock.timers.tick(150);
+  assert.equal(reports.length, 2);
+  session.dispose();
 });

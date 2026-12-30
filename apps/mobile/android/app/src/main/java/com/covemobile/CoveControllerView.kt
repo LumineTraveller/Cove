@@ -13,8 +13,10 @@ import android.view.MotionEvent
 import android.view.View
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.LifecycleEventListener
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.common.LifecycleState
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.facebook.react.modules.websocket.WebSocketModule
 import com.facebook.react.uimanager.SimpleViewManager
 import com.facebook.react.uimanager.ThemedReactContext
 import com.facebook.react.uimanager.annotations.ReactProp
@@ -32,6 +34,11 @@ internal class CoveControllerManager : SimpleViewManager<CoveControllerView>() {
   fun hardware(view: CoveControllerView, value: Boolean) = view.setHardware(value)
   @ReactProp(name = "lease")
   fun lease(view: CoveControllerView, value: Int) = view.renew(value)
+  override fun receiveCommand(view: CoveControllerView, commandId: String, args: ReadableArray?) {
+    if (commandId != "armTouchMotion") return super.receiveCommand(view, commandId, args)
+    if (args == null || args.size() != 4) return
+    view.armMotion(args.getString(0) ?: return, args.getInt(1), args.getInt(2), args.getString(3) ?: return)
+  }
   override fun onDropViewInstance(view: CoveControllerView) {
     view.setChannel(null)
     super.onDropViewInstance(view)
@@ -48,7 +55,17 @@ internal class CoveControllerView(private val react: ThemedReactContext) :
   private val power = context.getSystemService(PowerManager::class.java)
   private val origin = IntArray(2)
   private val visibleArea = Rect()
-  private val input = ControllerInput { send(it) }
+  private val directMotion = SingleTouchMotion()
+  private var pendingPreview: ControllerPacket? = null
+  private var previewAt = 0L
+  private val motion = TouchMovePacer(
+    SystemClock::uptimeMillis,
+    { task, delay -> postDelayed(task, delay) },
+    { task -> removeCallbacks(task) },
+    { available().also { if (!it) release() } },
+    ::send,
+  )
+  private val input = ControllerInput(motion::send)
   private var channel: String? = null
   private var nativeTouch = false
   private var hardware = false
@@ -65,7 +82,7 @@ internal class CoveControllerView(private val react: ThemedReactContext) :
     override fun run() {
       if (!available()) { release(); return }
       if (input.touching) {
-        input.pulse()
+        if (motion.needsHeartbeat()) input.pulse()
         postDelayed(this, 150)
       }
     }
@@ -194,6 +211,7 @@ internal class CoveControllerView(private val react: ThemedReactContext) :
 
   private fun release() {
     removeCallbacks(pulse)
+    directMotion.clear()
     input.reset()
     insideVideo = false
     bound?.unroute(this)
@@ -207,10 +225,40 @@ internal class CoveControllerView(private val react: ThemedReactContext) :
     insideVideo = false
   }
 
+  fun armMotion(owner: String, index: Int, socketId: Int, sessionId: String) {
+    if (owner != channel || socketId < 0 || !nativeTouch || !input.touching ||
+        index != directMotion.offer || !available()) return
+    val module = try {
+      react.reactApplicationContext.getNativeModule(WebSocketModule::class.java)
+    } catch (_: RuntimeException) { null } ?: return
+    directMotion.arm(index, sessionId) { module.send(it, socketId.toDouble()) }
+  }
+
   private fun send(packet: ControllerPacket) {
+    if (channel == null || !react.hasActiveReactInstance()) return
+    val forwarded = directMotion.forward(packet)
+    if (forwarded) {
+      // Only the cursor preview and playback watchdog still need JS. Keep
+      // them up to date without queuing every 120 Hz position on that thread.
+      val at = SystemClock.uptimeMillis()
+      if (at - previewAt < 32) {
+        pendingPreview = packet
+        return
+      }
+      previewAt = at
+    } else {
+      pendingPreview?.let { notifyController(it, true) }
+      previewAt = 0L
+    }
+    pendingPreview = null
+    notifyController(packet, forwarded)
+  }
+
+  private fun notifyController(packet: ControllerPacket, forwarded: Boolean) {
     val owner = channel ?: return
-    if (!react.hasActiveReactInstance()) return
     val body = Arguments.makeNativeMap(packet)
+    if (forwarded) body.putBoolean("nativeMoveSent", true)
+    else directMotion.offer?.let { body.putInt("motionIndex", it) }
     body.putString("channel", owner)
     react.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
       .emit("CoveControllerInput", body)
@@ -258,11 +306,22 @@ internal class CoveControllerView(private val react: ThemedReactContext) :
     if (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
       return mouse(event, false)
     if (!nativeTouch || !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false
+    if (event.actionMasked == MotionEvent.ACTION_MOVE && input.touching) {
+      // Lock, focus and lease checks run at the point of delivery, including
+      // the deferred tail. Don't make a system call for each discarded sample.
+      input.touch(event, viewport)
+      return true
+    }
     if (event.actionMasked == MotionEvent.ACTION_DOWN) requestFocus()
     if (!available()) { release(); return false }
     val previous = input.touching
     input.touch(event, viewport)
-    parent?.requestDisallowInterceptTouchEvent(input.touching)
+    if (!previous && input.touching && event.actionMasked == MotionEvent.ACTION_DOWN) {
+      // This gesture drives a remote display. Don't wait for Android's
+      // local vsync to dispatch a batch of moves to the controller.
+      requestUnbufferedDispatch(event)
+    }
+    if (previous != input.touching) parent?.requestDisallowInterceptTouchEvent(input.touching)
     // Stationary MOVE samples must not continually postpone a hold heartbeat.
     if (!input.touching) removeCallbacks(pulse)
     else if (!previous) postDelayed(pulse, 150)

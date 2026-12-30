@@ -1,9 +1,13 @@
 // Appended to the locally bundled @jitsi/rnnoise-wasm loader. RNNoise owns the
 // DSP; this adapter only bridges Web Audio quanta to 480-sample PCM.
 class CoveRnnoiseProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor({ processorOptions } = {}) {
     super();
     if (sampleRate !== 48000) throw new Error('RNNoise requires 48 kHz');
+    this.target = this.level = processorOptions?.volume ?? 1;
+    this.headroom = processorOptions?.headroom ?? 1;
+    this.ramp = 0;
+    this.limiter = 1;
     this.module = null;
     this.state = 0;
     this.pcm = 0;
@@ -21,7 +25,10 @@ class CoveRnnoiseProcessor extends AudioWorkletProcessor {
     this.writeIndex = 480;
     this.port.onmessage = ({ data }) => {
       if (data?.type === 'dispose') this.dispose();
-      else if (data?.type === 'wasm' && this.wasmResolve) {
+      else if (data?.type === 'gain' && Number.isFinite(data.value)) {
+        this.target = Math.max(0, Math.min(2, data.value));
+        this.ramp = 960;
+      } else if (data?.type === 'wasm' && this.wasmResolve) {
         const resolve = this.wasmResolve;
         this.wasmResolve = null;
         this.wasmReject = null;
@@ -110,7 +117,14 @@ class CoveRnnoiseProcessor extends AudioWorkletProcessor {
         }
         this.inputCount = 0;
       }
-      output[i] = this.output[this.readIndex];
+      // A causal limiter acts on the denoised sample before it leaves this
+      // quantum. Preserve full gain below clipping and ramp user changes.
+      if (this.ramp > 0) this.level += (this.target - this.level) / this.ramp--;
+      const value = this.output[this.readIndex] * this.level;
+      const peak = Math.abs(value);
+      this.limiter += (1 - this.limiter) / 4800;
+      if (peak * this.limiter > 1) this.limiter = 1 / peak;
+      output[i] = value * this.limiter * this.headroom;
       this.readIndex = (this.readIndex + 1) % this.output.length;
     }
     for (let channel = 1; channel < outputs[0].length; channel++) outputs[0][channel].set(output);

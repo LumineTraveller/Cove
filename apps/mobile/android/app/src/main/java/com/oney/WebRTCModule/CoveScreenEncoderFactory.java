@@ -209,9 +209,20 @@ public final class CoveScreenEncoderFactory implements VideoEncoderFactory {
         private long lastFrame = Long.MIN_VALUE;
         private long lastKey = Long.MIN_VALUE;
 
+        private long sequence;
+
         VideoEncoder.EncodeInfo next(long time, VideoEncoder.EncodeInfo requested) {
+            return next(time, requested, CoveScreenVideoSource.captureSequence());
+        }
+
+        VideoEncoder.EncodeInfo next(long time, VideoEncoder.EncodeInfo requested, long captured) {
             boolean reset = lastFrame == Long.MIN_VALUE || time < lastFrame;
-            boolean wake = !reset && time - lastFrame >= GAP_NS;
+            // A long gap in encoder callbacks while the source kept moving
+            // is congestion, not an idle desktop. A large unsolicited IDR
+            // then consumes the entire recovery budget. Honor every real PLI.
+            boolean wake = !reset && time - lastFrame >= GAP_NS &&
+                captured >= sequence && captured - sequence <= 2;
+            sequence = captured;
             lastFrame = time;
             if (requested != null && requested.frameTypes != null) {
                 for (EncodedImage.FrameType type : requested.frameTypes) {

@@ -10,6 +10,7 @@
 #include <avrt.h>
 #include "render-period-clock.hpp"
 #include "voice-playout.hpp"
+#include "voice-clock-guard.hpp"
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -108,7 +109,7 @@ bool dueSoon(double now) {
   for (unsigned i = 0; i < maxVoices; ++i) {
     const auto& v = voices[i];
     if (v.activate && v.gain && v.read == v.write && streams[i].buffered() < int(period) &&
-        now - v.received < 18) return true;
+        now - v.received < 24) return true;
   }
   return false;
 }
@@ -121,7 +122,10 @@ void mix(float* stereo, double now, double first) {
     std::lock_guard<std::mutex> guard(lock);
     for (unsigned i = 0; i < maxVoices; ++i) {
       auto& v = voices[i];
-      if (v.flush) streams[i].reset();
+      if (v.flush) {
+        streams[i].reset();
+        streams[i].timing = {};
+      }
       if (!v.gain || !v.activate) { v.flush = false; v.read = v.write; continue; }
       // Keep the latest complete packet for handoff. A 20 ms sender may
       // have nothing new for the first 10 ms hardware callback.
@@ -131,7 +135,10 @@ void mix(float* stereo, double now, double first) {
       levels[i] = v.gain;
       while (v.read != v.write) {
         const auto& packet = v.queue[v.read++ % v.queue.size()];
-        if (packet.at > now + 5 || now - packet.at > 50) continue;
+        if (packet.at > now + 5 || now - packet.at > 50) {
+          streams[i].timing.discardedSamples += packet.count;
+          continue;
+        }
         streams[i].push(packet.samples.data(), packet.count, packet.at * 48.);
       }
     }
@@ -283,15 +290,30 @@ struct Sink {
     LARGE_INTEGER hz{}, tick{};
     QueryPerformanceFrequency(&hz);
     UINT64 written = 0;
+    const auto submit = [&](double now, double first, bool audible) {
+      BYTE* dst = nullptr;
+      check(render->GetBuffer(period, &dst));
+      if (audible) mix(reinterpret_cast<float*>(dst), now, first);
+      else std::memset(dst, 0, period * 8);
+      check(render->ReleaseBuffer(period, 0));
+      written += period;
+    };
     RenderPeriodClock timeline;
     RenderClockRecovery stalls;
+    VoiceClockGuard clockGuard;
     unsigned lastReset = 0, validPeriods = 0;
     double previous = 0;
-    unsigned late = 0, invalid = 0, nextReport = 36;
+    unsigned late = 0, nextReport = 12, nextTiming = 112;
+    unsigned timeouts = 0;
     bool confirmed = false, stalledOnOpen = false;
     double stableLead = -1, waitMs = 7.;
     for (unsigned i=0; !stopped.load(); ++i) {
-      if (WaitForSingleObject(wake, 100) != WAIT_OBJECT_0) throw E_FAIL;
+      const DWORD signal = WaitForSingleObject(wake, 60);
+      // One missed event is not device removal. Re-verify the endpoint and
+      // clock before the next render. Never write while no event is pending.
+      if (signal == WAIT_TIMEOUT && ++timeouts < 3) continue;
+      if (signal != WAIT_OBJECT_0) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+      timeouts = 0;
       const double start = wallMs();
       const double slip = previous ? std::max(0., start - previous - 10.) : 0.;
       previous = start;
@@ -307,21 +329,39 @@ struct Sink {
       const bool verified = browser.verify(warmup) && local.verify(warmup);
       const double deadline = start + waitMs - slip;
       LARGE_INTEGER wait{};
-      wait.QuadPart = -static_cast<LONGLONG>(std::max(.1, deadline - wallMs()) * 10000.);
-      if (!SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE) ||
-          WaitForSingleObject(timer, 25) != WAIT_OBJECT_0) throw E_FAIL;
+      const double remaining = deadline - wallMs();
+      if (remaining > .1) {
+        wait.QuadPart = -static_cast<LONGLONG>(remaining * 10000.);
+        if (!SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(timer, 25) == WAIT_FAILED) throw E_FAIL;
+      }
       ResetEvent(arrival);
-      const double left = deadline + .75 - wallMs();
-      if (left > 0.1 && dueSoon(wallMs())) {
+      // When an otherwise healthy speaker would run dry, spend only the
+      // slack left in this engine period. Waking on arrival does not change
+      // the hardware presentation deadline or add a permanent queue.
+      // Keep two milliseconds for the device call, a wake-up overshoot
+      // and mixing. Missing a render period costs more than the fraction
+      // of a packet we can still collect here.
+      const double budget = waitMs + (late == 0 && confirmed && stableLead > 3.0 ? .65 : .25);
+      const double lastPickup = start + std::min(8., budget) - slip;
+      const double left = lastPickup - wallMs();
+      if (left > .1 && dueSoon(wallMs())) {
         wait.QuadPart = -static_cast<LONGLONG>(left * 10000.);
         HANDLE events[] = {arrival, timer};
         if (!SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE) ||
-            WaitForMultipleObjects(2, events, FALSE, 20) > WAIT_OBJECT_0 + 1) throw E_FAIL;
+            WaitForMultipleObjects(2, events, FALSE, 20) == WAIT_FAILED) throw E_FAIL;
       }
       UINT32 padding;
       UINT64 position, reference;
       check(client->GetCurrentPadding(&padding));
-      if (padding) continue;
+      if (padding) {
+        // A pre-empted callback may have crossed a whole device period
+        // while the previous block is still queued. Back off on that
+        // path too, not only after successful writes.
+        waitMs = std::max(3., waitMs - 1.);
+        ++late;
+        continue;
+      }
       const HRESULT status = clock->GetPosition(&position, &reference);
       check(status);
       QueryPerformanceCounter(&tick);
@@ -337,22 +377,36 @@ struct Sink {
       // position leaves zero. Measure a fresh client once on the same warm
       // device, rather than reporting this startup debt as render latency.
       if (!position && written >= 3 * period) stalledOnOpen = true;
+      // Do not authorize a warm device from an unverified high-lead epoch.
+      if (canReopen && stalledOnOpen && !confirmed && i < 25 && measured > 35) nextReport = 25;
       if (canReopen && stalledOnOpen && !confirmed && verified && valid && i >= 25 && measured > 35)
         return true;
       // This client has no pending frames (padding was zero above). Reset
       // only our empty stream on the same device. Keep member queues, gain,
       // acknowledgements and the selected gate alive during the new epoch.
       const bool frozen = stalls.observe(start, position * 1000. / frequency, measured, valid, !padding);
-      const bool invalidClock = !valid && !warmup && invalid >= 3;
-      if (frozen || (invalidClock && (!lastReset || i - lastReset >= 500))) {
+      const double monotonic = tick.QuadPart * 1000. / hz.QuadPart;
+      const auto action = clockGuard.observe(monotonic, valid, warmup, confirmed);
+      if (action == VoiceClockGuard::retire) throw E_FAIL;
+      const bool extra = clockGuard.extraPeriod(monotonic, position * 1000. / frequency,
+                                                 measured, confirmed && verified && valid);
+      if (frozen || extra || action == VoiceClockGuard::restart) {
         check(client->Stop());
         check(client->Reset());
-        check(client->Start());
         written = 0;
+        // A restart with an empty buffer otherwise skips this entire period.
+        // Prime only the already selected, verified endpoint. Do not assume
+        // an advance from the failed clock for a member awaiting handoff.
+        if (confirmed && verified) {
+          const double at = wallMs();
+          submit(at, at, true);
+        }
+        check(client->Start());
         lastReset = i;
         timeline = {};
         stalls.restarted(start);
-        validPeriods = invalid = late = 0;
+        clockGuard.restarted(monotonic);
+        validPeriods = late = 0;
         previous = 0;
         if (confirmed) nextReport = std::min(nextReport, i + 10);
         continue;
@@ -360,19 +414,15 @@ struct Sink {
       if (valid && verified) {
         if (validPeriods < 4) ++validPeriods;
       } else validPeriods = 0;
-      if (valid) { stableLead = measured; invalid = 0; }
-      else if (!warmup && ++invalid > 3) throw E_FAIL;
+      if (valid) stableLead = measured;
       const double lead = std::max(0., stableLead);
-      if (now - start + slip > 9.75) {
+      if (now - start + slip > 8.8) {
         waitMs = std::max(3., waitMs - 1.5);
-        if (++late > 3) throw E_FAIL;
+        // A delayed thread can still have a healthy draining endpoint.
+        // Tighten the next deadline; only device/clock errors retire the sink.
+        ++late;
       }
-      BYTE* dst = nullptr;
-      check(render->GetBuffer(period, &dst));
-      if (verified && confirmed) mix(reinterpret_cast<float*>(dst), now, now + lead);
-      else std::memset(dst, 0, period * 8);
-      check(render->ReleaseBuffer(period, 0));
-      written += period;
+      submit(now, now + lead, verified && confirmed);
       if (validPeriods >= 4 && i >= nextReport) {
         confirmed = true;
         nextReport = i + 20;
@@ -383,6 +433,16 @@ struct Sink {
             if (now - voices[j].received < 100) flowing |= 1u << j;
         }
         std::printf("%.3f %u\n", lead, flowing);
+        if (i >= nextTiming) {
+          nextTiming = i + 100;
+          for (unsigned j = 0; j < streams.size(); ++j) {
+            auto& t = streams[j].timing;
+            if ((flowing & (1u << j)) || t.underruns || t.discardedSamples || t.repairedSamples)
+              std::printf("v %u %u %u %u %u %u\n", j, t.underruns, t.missingSamples,
+                t.silentSamples, t.discardedSamples, t.repairedSamples);
+            t = {};
+          }
+        }
         std::fflush(stdout);
       }
     }
@@ -415,6 +475,10 @@ int main(int argc, char** argv) {
       check(sink.client->Stop());
       warm.play(false);
     }
+  } catch (HRESULT error) {
+    std::fprintf(stderr, "wasapi:%08lx\n", static_cast<unsigned long>(error));
+    std::fflush(stderr);
+    result = 2;
   } catch (...) { result = 2; }
   CoUninitialize();
   if (!stopped.load()) {

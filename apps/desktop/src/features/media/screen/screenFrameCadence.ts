@@ -280,9 +280,14 @@ export class ScreenFrameCadence<T extends { close(): void }> {
  * a variable-rate source or a slower display. The decoder's timestamps are
  * unwrapped RTP media time in microseconds. Drain at most once per refresh. */
 export class ScreenTimedFrames<T extends { frame: { timestamp: number }; receivedAt?: number; close(): void }> {
-  private readonly queue: T[] = [];
+  private readonly queue: Array<{ value: T; deadline: number }> = [];
   private origin = 0;
   private previous?: number;
+  private samples = 0;
+  private interval = 0;
+  private anchor = 0;
+  private shownAt = -Infinity;
+  private shownMedia = -Infinity;
 
   constructor(private readonly timeOrigin: number) {}
 
@@ -297,10 +302,25 @@ export class ScreenTimedFrames<T extends { frame: { timestamp: number }; receive
     } else {
       // Late frames never move all future deadlines by the same amount.
       this.origin = Math.min(sample - media, this.origin + step * .001);
+      this.samples = Math.min(16, this.samples + 1);
+      this.interval += (step - this.interval) / this.samples;
     }
     this.previous = media;
-    if (this.queue.length >= 14) this.queue.shift()!.close();
-    this.queue.push(value);
+    // At 60 fps, decoder timestamps can bunch two pictures on one refresh,
+    // even on a fast display. Track the media clock, correcting 1/16 of
+    // the phase error per picture. Discontinuities and slow/fast streams
+    // retain their source timing. No extra prefill or frame copies.
+    const steady = this.samples >= 12 && this.interval > 14.5 && this.interval < 19 && step < 50;
+    let deadline = media;
+    if (steady) {
+      const expected = this.anchor + (3 * (1_000 / 60) + this.interval) / 4;
+      this.anchor = media + Math.max(-10, Math.min(14, (expected - media) * 15 / 16));
+      // Spend part of the existing display reserve, bounding the correction
+      // to one picture early or one 120 Hz refresh late.
+      deadline = this.anchor - 6;
+    } else this.anchor = media;
+    if (this.queue.length >= 14) this.queue.shift()!.value.close();
+    this.queue.push({ value, deadline });
   }
 
   take(tick: number, goal: number, period: number) {
@@ -308,16 +328,36 @@ export class ScreenTimedFrames<T extends { frame: { timestamp: number }; receive
     const reserve = Math.min(32, 6 + period * 1.75);
     const due = tick - Math.max(0, goal - reserve) - this.origin;
     let frame: T | undefined;
-    while (this.queue.length && this.queue[0].frame.timestamp / 1_000 <= due) {
+    // A very short goal leaves no slack to correct both sides of a burst.
+    const pace = goal - reserve >= 18;
+    while (this.queue.length) {
+      const head = this.queue[0];
+      if ((pace ? head.deadline : head.value.frame.timestamp / 1_000) > due) break;
       frame?.close();
-      frame = this.queue.shift();
+      frame = this.queue.shift()!.value;
+    }
+    // At one source frame per display refresh a small oscillation around
+    // the deadline otherwise causes an empty refresh, then a double drop.
+    // Accept an early picture only if both clocks agree.
+    if (!frame && this.queue.length && period >= 14 && period <= 19 &&
+        Math.abs(tick - this.shownAt - period) < period * .28) {
+      const next = this.queue[0].value.frame.timestamp / 1_000;
+      const slack = Math.min(5.5, period * .34);
+      if (next <= due + slack && Math.abs(next - this.shownMedia - period) <= slack)
+        frame = this.queue.shift()!.value;
+    }
+    if (frame) {
+      this.shownAt = tick;
+      this.shownMedia = frame.frame.timestamp / 1_000;
     }
     return frame;
   }
 
   reset() {
-    for (const value of this.queue) value.close();
+    for (const { value } of this.queue) value.close();
     this.queue.length = 0;
+    this.shownAt = this.shownMedia = -Infinity;
+    this.samples = this.interval = this.anchor = 0;
     this.previous = undefined;
   }
 }

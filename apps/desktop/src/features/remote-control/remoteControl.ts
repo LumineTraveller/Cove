@@ -117,18 +117,27 @@ export class RemotePointerSender {
       input = { ...input, x: input.x + this.pending.x, y: input.y + this.pending.y };
     }
     this.pending = input;
-    const remaining = REMOTE_POINTER_INTERVAL_MS - (this.now() - this.lastSent);
-    if (remaining <= 0) this.flush();
+    const now = this.now();
+    const deadline = this.lastSent + REMOTE_POINTER_INTERVAL_MS;
+    const remaining = deadline - now;
+    // A 125 Hz mouse often lands just before the nominal boundary. Waiting
+    // on a sub-millisecond JS timer can turn one sample into a 16 ms gap.
+    // Charge the early send to its slot so the allowance cannot accumulate.
+    if (remaining <= 0.8) this.transmit(Math.max(now, deadline));
     else if (this.timer === null) this.timer = setTimeout(() => this.flush(), remaining);
   }
 
   flush() {
+    this.transmit(this.now());
+  }
+
+  private transmit(at: number) {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     const input = this.pending;
     this.pending = null;
     if (!input) return;
-    this.lastSent = this.now();
+    this.lastSent = at;
     this.emit(input);
   }
 

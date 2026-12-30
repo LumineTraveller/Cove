@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Alert, AppState, DeviceEventEmitter, Linking, Platform, StyleSheet,
-  UIManager, requireNativeComponent, type ViewProps,
+  UIManager, findNodeHandle, requireNativeComponent, type ViewProps,
 } from 'react-native';
 import { phoneControlAvailable } from './usePhoneControl';
 import type { RemotePoint } from './remoteInput';
@@ -19,7 +19,7 @@ export interface ControllerBinding {
   nativeTouch: boolean;
   hardware: boolean;
   cursor: { current: RemotePoint };
-  fromSurface: (sessionId: string, input: unknown, repeat?: boolean) => boolean;
+  fromSurface: (sessionId: string, input: unknown, repeat?: boolean, armMotion?: (id: number) => void) => boolean;
   onLocalExit: () => void;
 }
 
@@ -35,6 +35,7 @@ export function AndroidControllerSurface({ target, aspect }: {
   aspect: number;
 }) {
   const [channel] = useState(() => String(++sequence));
+  const view = useRef<React.ComponentRef<NonNullable<typeof Surface>>>(null);
   const [lease, renew] = useState(1);
   const current = useRef(target);
   current.current = target;
@@ -43,7 +44,18 @@ export function AndroidControllerSurface({ target, aspect }: {
       if (packet?.channel !== channel) return;
       const owner = current.current;
       if (packet.type === 'localExit') { owner.onLocalExit(); return; }
-      if (!owner.fromSurface(owner.sessionId, packet, packet.repeat === true)) return;
+      const offer = packet.motionIndex;
+      const arm = Number.isInteger(offer) && owner.nativeTouch ? (id: number) => {
+        if (!view.current || current.current.sessionId !== owner.sessionId) return;
+        try {
+          const tag = findNodeHandle(view.current);
+          if (tag != null)
+            UIManager.dispatchViewManagerCommand(tag, 'armTouchMotion', [channel, offer, id, owner.sessionId]);
+        } catch {
+          // The surface may have detached during a fullscreen transition.
+        }
+      } : undefined;
+      if (!owner.fromSurface(owner.sessionId, packet, packet.repeat === true, arm)) return;
       const point = packet.type === 'touch' ? packet.contacts?.[0] : packet;
       if (typeof point?.x === 'number' && typeof point.y === 'number')
         owner.cursor.current = { x: point.x, y: point.y };
@@ -57,7 +69,7 @@ export function AndroidControllerSurface({ target, aspect }: {
     };
   }, [channel]);
   return Surface ? (
-    <Surface style={StyleSheet.absoluteFill} channel={channel} videoAspect={aspect}
+    <Surface ref={view} style={StyleSheet.absoluteFill} channel={channel} videoAspect={aspect}
       nativeTouch={target.nativeTouch} hardware={target.hardware} lease={lease} />
   ) : null;
 }

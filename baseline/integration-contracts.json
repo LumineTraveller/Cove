@@ -1231,6 +1231,50 @@
         }
       ]
     },
+    "desktopTouchTiming": {
+      "baseCommit": "7c30b8c21160de074393aaa6369480b39ecec358",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "d36278fc19f2466b41b3906b031658c58764bbacc83609377c4f8d9e04bb557e",
+          "sha256": "b5c8a79525913311f8af33f70de0d660bd8aed66ae6f536291626b850ea819d5",
+          "reason": "Prepare touch contact packing at startup, suppress stale hold updates before a real frame, and retry same-timestamp touch injection without adding a scheduler tick."
+        }
+      ]
+    },
+    "desktopPointerPlayout": {
+      "baseCommit": "7c30b8c21160de074393aaa6369480b39ecec358",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "b5c8a79525913311f8af33f70de0d660bd8aed66ae6f536291626b850ea819d5",
+          "sha256": "fa5f2a062ad2dff678c300eb7b11a16481057398cb0ae304e26b75f52d37043f",
+          "reason": "Pace received desktop positions and signed game movement with interruptible Windows deadlines. Cancel on local input, desktop changes and stop, and preserve immediate input edges."
+        }
+      ]
+    },
+    "desktopPointerBurstRecovery": {
+      "baseCommit": "7c30b8c21160de074393aaa6369480b39ecec358",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "fa5f2a062ad2dff678c300eb7b11a16481057398cb0ae304e26b75f52d37043f",
+          "sha256": "b713829de2168853df9bb3466df29c3b643574f42aeb85206d70272708e3182f",
+          "reason": "Adapt the spacing of confirmed pointer movements after recurring delivery gaps. Preserve cumulative game deltas, immediate input edges and local cancellation."
+        }
+      ]
+    },
+    "desktopVoiceWorkletGain": {
+      "baseCommit": "7c30b8c21160de074393aaa6369480b39ecec358",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/src/features/media/microphone/rnnoiseProcessor.js",
+          "baseSha256": "983a1625a8d1cee19127753c71764a374978632398740946ed1af28b59886075",
+          "sha256": "5bfdd701a2d8a340eaa303b2a1beab6eb74deb8c8329d5956841184185021542",
+          "reason": "Apply volume ramps and peak protection directly to denoised samples in the AudioWorklet. Preserve the RNNoise WASM model, 48 kHz rate and 480-sample processing blocks."
+        }
+      ]
+    },
     "mobileControlPlayback": {
       "baseCommit": "9383a7af53fc655c2192a8b3409c3d677ab52dc7",
       "modifiedOriginal": [
