@@ -379,6 +379,11 @@ test('accepted native capture, DSP and Android code survives relocation',()=>{
       baseSha256:'fa5f2a062ad2dff678c300eb7b11a16481057398cb0ae304e26b75f52d37043f',
       sha256:'b713829de2168853df9bb3466df29c3b643574f42aeb85206d70272708e3182f',
     }]]));
+  applyNativeOverrides(contracts.nativeExtensionEvidence.desktopKeyPlayout,overrides,
+    'e97ecde9b3dd1ae639291bd3e81c07d4fccb58ac',new Map([[remoteInputPath, {
+      baseSha256:'b713829de2168853df9bb3466df29c3b643574f42aeb85206d70272708e3182f',
+      sha256:'ff9c2bee3aeeae6c2ee1ddd4a3284e32efb968ea79c219bfc7436f6e53d2ccbc',
+    }]]));
   const voiceAdapter = 'apps/desktop/src/features/media/microphone/rnnoiseProcessor.js';
   assert.ok(!overrides.has(voiceAdapter));
   overrides.set(voiceAdapter,originalHashes.get(voiceAdapter));

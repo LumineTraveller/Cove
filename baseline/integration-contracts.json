@@ -1264,6 +1264,17 @@
         }
       ]
     },
+    "desktopKeyPlayout": {
+      "baseCommit": "e97ecde9b3dd1ae639291bd3e81c07d4fccb58ac",
+      "modifiedOriginal": [
+        {
+          "path": "apps/desktop/electron/remote-input-helper.cs",
+          "baseSha256": "b713829de2168853df9bb3466df29c3b643574f42aeb85206d70272708e3182f",
+          "sha256": "ff9c2bee3aeeae6c2ee1ddd4a3284e32efb968ea79c219bfc7436f6e53d2ccbc",
+          "reason": "Separate rapid desktop key transitions from typematic repeats. Reconcile held keys and cancel pending presses on desktop changes or session stop."
+        }
+      ]
+    },
     "desktopVoiceWorkletGain": {
       "baseCommit": "7c30b8c21160de074393aaa6369480b39ecec358",
       "modifiedOriginal": [

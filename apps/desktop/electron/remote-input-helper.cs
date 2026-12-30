@@ -170,6 +170,118 @@ internal sealed class RemotePointerPlayout {
     }
 }
 
+// A game may sample current key state once per frame. After a network burst
+// both halves of a tap can arrive in the same frame. Space only consecutive
+// changes of the SAME ordinary key; never wait on a mouse or another key.
+internal sealed class RemoteKeyPlayout {
+    private const double PhaseMs = 18; // one 60 Hz sample plus timer tolerance
+    private const int MaxEdges = 16;
+    private sealed class Lane {
+        public int Pending;
+        public double Next;
+        public IntPtr Window;
+    }
+    private readonly Dictionary<ushort, Lane> lanes = new Dictionary<ushort, Lane>();
+    private readonly HashSet<ushort> pressed;
+    private readonly Action<ushort, bool> send;
+    private readonly Func<double> clock;
+    private readonly Func<IntPtr> foreground;
+    public double Due { get; private set; }
+
+    public RemoteKeyPlayout(HashSet<ushort> pressed, Action<ushort, bool> send,
+        Func<double> clock, Func<IntPtr> foreground) {
+        this.pressed = pressed;
+        this.send = send;
+        this.clock = clock;
+        this.foreground = foreground;
+        Due = Double.PositiveInfinity;
+    }
+
+    private bool Target(ushort key, Lane lane) {
+        // Queued transitions alternate. Do not store a second list of held keys.
+        return pressed.Contains(key) ^ ((lane.Pending & 1) != 0);
+    }
+
+    private void Toggle(ushort key, Lane lane) {
+        send(key, !pressed.Contains(key));
+        --lane.Pending;
+        lane.Next = clock() + PhaseMs;
+    }
+
+    public void Push(ushort key, bool down, bool repeat, bool pace) {
+        Lane lane;
+        lanes.TryGetValue(key, out lane);
+        if (repeat) {
+            // Typematic input must neither restart a tap nor delay its release.
+            if (pressed.Contains(key) && (lane == null || lane.Pending == 0)) send(key, true);
+            return;
+        }
+        if (!pace) {
+            // Do not let an earlier delayed tap become part of a new shortcut.
+            Advance(true);
+            lanes.Remove(key);
+            send(key, down);
+            return;
+        }
+        if (lane == null) lanes[key] = lane = new Lane();
+        bool prior = Target(key, lane);
+        if (!down && !prior) return;
+        if (lane.Pending == 0) lane.Window = foreground();
+        // A negotiated desktop marks automatic repeats explicitly. A fresh
+        // down with a missing up needs a release before the next press.
+        lane.Pending += down && prior ? 2 : 1;
+        if (lane.Next <= clock()) Toggle(key, lane);
+        // Bound catch-up for an exceptionally long burst without dropping an
+        // up. Real-time presses normally go straight through the branch above.
+        while (lane.Pending > MaxEdges) Toggle(key, lane);
+        if (lane.Pending != 0) Due = Math.Min(Due, lane.Next);
+    }
+
+    public void Advance(bool finish = false) {
+        if (Double.IsPositiveInfinity(Due) || (!finish && clock() < Due)) return;
+        var window = foreground();
+        Due = Double.PositiveInfinity;
+        foreach (var entry in lanes) {
+            var lane = entry.Value;
+            if (lane.Pending == 0) continue;
+            if (lane.Window != window || clock() - lane.Next > 400) {
+                // Never replay a deferred press into a different application.
+                lane.Pending = 0;
+                if (pressed.Contains(entry.Key)) send(entry.Key, false);
+                lane.Next = 0;
+                continue;
+            }
+            if (finish || clock() >= lane.Next) {
+                do { Toggle(entry.Key, lane); } while (finish && lane.Pending > 0);
+            }
+            if (lane.Pending != 0) Due = Math.Min(Due, lane.Next);
+        }
+    }
+
+    public void Reconcile(HashSet<ushort> keep) {
+        if (keep == null) { Cancel(); return; }
+        foreach (var entry in lanes) {
+            var lane = entry.Value;
+            if (keep.Contains(entry.Key)) continue;
+            if (!Target(entry.Key, lane)) {
+                // A release is already queued. Let a complete tap finish,
+                // rather than cutting it short at a heartbeat boundary.
+                if (lane.Pending != 0) keep.Add(entry.Key);
+            } else {
+                // A missing up overrides even a queued press. ReleaseMissing
+                // handles an already injected down synchronously.
+                lane.Pending = 0;
+                lane.Next = clock() + PhaseMs;
+            }
+        }
+    }
+
+    public void Cancel() {
+        lanes.Clear();
+        Due = Double.PositiveInfinity;
+    }
+}
+
 // A normal managed timeout can take an entire Windows scheduler tick. Wait
 // for input and a one-shot high-resolution deadline on the same command
 // thread, so a release or stop never waits for an interpolation callback.
@@ -488,6 +600,7 @@ internal static class RemoteInputHelper
     }
 
     private static readonly HashSet<ushort> PressedKeys = new HashSet<ushort>();
+    private static RemoteKeyPlayout KeyPlayout;
     private static readonly HashSet<string> PressedButtons = new HashSet<string>();
     // KeyboardEvent.code names physical keys. Preserve that identity with
     // set 1 scan codes, including E0-prefixed navigation and numpad keys.
@@ -613,11 +726,22 @@ internal static class RemoteInputHelper
         return 0;
     }
 
-    private static void SendKey(string code, bool down) {
-        var key = KeyScanCode(code);
+    private static void SendKey(ushort key, bool down) {
         if (key == 0 || (!down && !PressedKeys.Contains(key))) return;
         InjectKey(key, down);
         if (down) PressedKeys.Add(key); else PressedKeys.Remove(key);
+    }
+
+    private static bool PaceKey(ushort key) {
+        // Modifier edges and system chords retain their exact ordering.
+        // A held Shift (sprint) can still accompany ordinary game taps.
+        switch (key) {
+            case 0x1D: case 0xE01D: case 0x38: case 0xE038:
+            case 0xE05B: case 0xE05C: case 0x2A: case 0x36: return false;
+        }
+        return !PressedKeys.Contains(0x1D) && !PressedKeys.Contains(0xE01D) &&
+            !PressedKeys.Contains(0x38) && !PressedKeys.Contains(0xE038) &&
+            !PressedKeys.Contains(0xE05B) && !PressedKeys.Contains(0xE05C);
     }
 
     private static void InjectKey(ushort scanCode, bool down) {
@@ -847,8 +971,10 @@ internal static class RemoteInputHelper
             if (Math.Abs(message.deltaY) >= 1) SendMouse(MOUSEEVENTF_WHEEL, unchecked((uint)(int)-message.deltaY), message.x, message.y);
             if (Math.Abs(message.deltaX) >= 1) SendMouse(MOUSEEVENTF_HWHEEL, unchecked((uint)(int)message.deltaX), message.x, message.y);
         } else if (message.type == "key") {
-            if (message.repeatPress == 1 && !PressedKeys.Contains(KeyScanCode(message.code))) return;
-            SendKey(message.code, message.down);
+            var key = KeyScanCode(message.code);
+            if (key == 0) return;
+            if (KeyPlayout != null) KeyPlayout.Push(key, message.down, message.repeatPress == 1, PaceKey(key));
+            else if (message.repeatPress != 1 || PressedKeys.Contains(key)) SendKey(key, message.down);
         }
     }
 
@@ -869,6 +995,7 @@ internal static class RemoteInputHelper
 
     // A state report may only release presses owned by this helper.
     private static void ReleaseMissing(HashSet<ushort> keep, int buttons) {
+        if (KeyPlayout != null) KeyPlayout.Reconcile(keep);
         if ((buttons & 1) == 0) PendingMinimize = IntPtr.Zero;
         Exception failure = null;
         foreach (var key in new List<ushort>(PressedKeys)) {
@@ -888,6 +1015,7 @@ internal static class RemoteInputHelper
 
     private static void ReportDesktopPause(bool paused) {
         if (paused) {
+            if (KeyPlayout != null) KeyPlayout.Cancel();
             PendingMinimize = IntPtr.Zero;
             if (MonitorMouseMode) ObserveMouseMode(IntPtr.Zero);
         }
@@ -934,6 +1062,8 @@ internal static class RemoteInputHelper
         var motion = timer == null ? null : new RemotePointerPlayout((delta, x, y) =>
             Handle(new Message { type = "pointer", relative = delta ? 1 : 0, x = x, y = y }));
         var desktopClock = Stopwatch.StartNew();
+        if (syncHeld) KeyPlayout = new RemoteKeyPlayout(PressedKeys, SendKey,
+            () => desktopClock.Elapsed.TotalMilliseconds, GetForegroundWindow);
         long nextCheck = 0;
         long lastHeld = 0;
         bool paused = false;
@@ -941,10 +1071,18 @@ internal static class RemoteInputHelper
             string line;
             var wait = (int)Math.Max(0, nextCheck - desktopClock.ElapsedMilliseconds);
             bool timerFailed = false;
-            if (motion != null && motion.Pending) {
+            var due = KeyPlayout == null ? Double.PositiveInfinity : KeyPlayout.Due;
+            if (motion != null && motion.Pending) due = Math.Min(due, motion.Due);
+            if (!Double.IsPositiveInfinity(due) && timer != null && motion != null) {
                 if (wait > 0 && lines.Count == 0)
-                    timerFailed = !timer.WaitForInput(Math.Min(nextCheck, motion.Due) - desktopClock.Elapsed.TotalMilliseconds);
-                wait = 0;
+                    timerFailed = !timer.WaitForInput(Math.Min(nextCheck, due) - desktopClock.Elapsed.TotalMilliseconds);
+                // A late keyboard wakeup must not disable mouse interpolation.
+                if (timerFailed && !motion.Pending) {
+                    timerFailed = false;
+                    wait = (int)Math.Max(0, Math.Ceiling(Math.Min(nextCheck, due) - desktopClock.Elapsed.TotalMilliseconds));
+                } else wait = 0;
+            } else if (due < nextCheck) {
+                wait = (int)Math.Max(0, Math.Ceiling(due - desktopClock.Elapsed.TotalMilliseconds));
             }
             var received = lines.TryTake(out line, wait);
             if (!received && lines.IsCompleted) break;
@@ -982,6 +1120,8 @@ internal static class RemoteInputHelper
                         if (motion != null) motion.Cancel();
                         ReleaseMissing(null, 0);
                     }
+                    // Reconcile a state report before playing a due re-press.
+                    if (KeyPlayout != null && (!received || message.type != "held")) KeyPlayout.Advance();
                     if (motion != null) {
                         if (timerFailed || (received && MotionBarrier(message))) motion.Finish();
                         else if (!received || message.type != "pointer") motion.Advance(desktopClock.Elapsed.TotalMilliseconds);

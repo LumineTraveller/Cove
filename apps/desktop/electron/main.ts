@@ -138,8 +138,13 @@ let desktopReady = false;
 const remoteKeyboardWindows = new WeakSet<BrowserWindow>();
 const remoteShortcuts = new RemoteShortcutCapture();
 
-function releaseRemoteKeyboard(win: BrowserWindow) {
-  if (remoteKeyboardWindows.delete(win)) remoteShortcuts.stop();
+function releaseRemoteKeyboard(win: BrowserWindow, blur = false) {
+  if (!remoteKeyboardWindows.delete(win)) return;
+  // A native menu can take focus without the video receiving its DOM blur.
+  // Only finish keys already observed by this window before retiring capture.
+  remoteShortcuts.stop(blur && !win.isDestroyed() && !win.webContents.isDestroyed()
+    ? code => win.webContents.send("cove:remote-control:keyboard-input", { code, down: false, repeat: false })
+    : undefined);
 }
 const nativeTimingEnabled = nativeCaptureEnabled && process.env.COVE_NATIVE_GPU_CAPTURE_TIMING === '1';
 let nativeTimingLogger: ReturnType<typeof createNativeScreenTimingLogger> | undefined;
@@ -318,7 +323,7 @@ function createWindow() {
   };
   win.on("enter-full-screen", () => notifyScreenFullscreen(true));
   win.on("leave-full-screen", () => notifyScreenFullscreen(false));
-  win.on("blur", () => releaseRemoteKeyboard(win));
+  win.on("blur", () => releaseRemoteKeyboard(win, true));
   win.webContents.on("did-start-navigation", () => releaseRemoteKeyboard(win));
   win.webContents.on("render-process-gone", () => releaseRemoteKeyboard(win));
 
@@ -348,7 +353,7 @@ function createWindow() {
           (input.code === 'MetaLeft' || input.code === 'MetaRight' ||
            (input.meta && input.type === 'keyDown' && !remoteShortcuts.forwardingWindows))) return;
       const remoteInput: RemoteKeyboardEvent = { code: input.code, down: input.type === "keyDown", repeat: input.isAutoRepeat };
-      remoteShortcuts.observe(remoteInput);
+      remoteShortcuts.observe(remoteInput, input.key);
       win.webContents.send("cove:remote-control:keyboard-input", remoteInput);
       return;
     }
@@ -721,7 +726,7 @@ app.whenReady().then(async () => {
       if (win.isDestroyed() || !win.isFocused() || !remoteKeyboardWindows.has(win)) return;
       win.webContents.send("cove:remote-control:system-shortcut", shortcut);
     }, code => {
-      if (win.isDestroyed() || !win.isFocused() || !remoteKeyboardWindows.has(win)) return;
+      if (win.isDestroyed() || win.webContents.isDestroyed() || !remoteKeyboardWindows.has(win)) return;
       win.webContents.send("cove:remote-control:keyboard-input", { code, down: false, repeat: false });
     });
   });

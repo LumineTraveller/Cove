@@ -24,7 +24,13 @@ const virtualKeys: Record<string, number> = {
   BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222,
 };
 
-function virtualKey(code: string) {
+function virtualKey(code: string, key?: string) {
+  // Poll the virtual key for the local layout, but always forward the physical
+  // code. The two may differ on QWERTZ/AZERTY or with Num Lock switched off.
+  if (key && /^Key[A-Z]$/.test(code) && /^[a-zA-Z]$/.test(key)) return key.toUpperCase().charCodeAt(0);
+  if (key && /^Numpad(?:[0-9]|Decimal)$/.test(code) &&
+      /^(?:Home|End|PageUp|PageDown|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Insert|Delete|Clear)$/.test(key))
+    return key === 'Clear' ? 12 : virtualKeys[key];
   if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
   if (/^Digit[0-9]$/.test(code)) return code.charCodeAt(5);
   if (/^F([1-9]|10|12)$/.test(code)) return 111 + Number(code.slice(1));
@@ -32,17 +38,18 @@ function virtualKey(code: string) {
   return Object.prototype.hasOwnProperty.call(virtualKeys, code) ? virtualKeys[code] : 0;
 }
 
-type HeldKey = { code: string; vk: number; confirmed: boolean; missed: number };
+type HeldKey = { code: string; vk: number; confirmed: boolean; missed: number; unfocused: number };
 
 export class RemoteKeyReleaseCheck {
   private readonly held = new Map<string, HeldKey>();
   private checking?: HeldKey[];
 
-  observe({ code, down, repeat }: RemoteKeyboardEvent) {
+  observe({ code, down, repeat }: RemoteKeyboardEvent, key?: string) {
     if (!down) this.held.delete(code);
-    else if (!repeat && !this.held.has(code)) {
-      const vk = virtualKey(code);
-      if (vk) this.held.set(code, { code, vk, confirmed: false, missed: 0 });
+    else if (!repeat) {
+      // A new press invalidates even an in-flight check for the same key.
+      const vk = virtualKey(code, key);
+      if (vk) this.held.set(code, { code, vk, confirmed: false, missed: 0, unfocused: 0 });
     }
   }
 
@@ -57,18 +64,34 @@ export class RemoteKeyReleaseCheck {
   complete(mask: number, release: (code: string) => void) {
     const checking = this.checking;
     this.checking = undefined;
-    if (!checking || mask < 0) return;
+    if (!checking) return;
     checking.forEach((item, i) => {
       // A response to a previous press must never lift a newer press.
       if (this.held.get(item.code) !== item) return;
-      if (mask & (1 << i)) {
+      if (mask < 0) {
+        // A menu or another foreground window can consume both the up and
+        // the browser blur event. Never query keys outside the owning window.
+        if (++item.unfocused < 2) return;
+      } else if (mask & (1 << i)) {
         item.confirmed = true;
+        item.unfocused = 0;
         item.missed = 0;
-      } else if (item.confirmed && ++item.missed >= 2) {
-        this.held.delete(item.code);
-        release(item.code);
+        return;
+      } else {
+        item.unfocused = 0;
+        // A tap shorter than one poll can miss both its up event and its
+        // first positive sample. Never renew that key indefinitely.
+        if (++item.missed < (item.confirmed ? 2 : 3)) return;
       }
+      this.held.delete(item.code);
+      release(item.code);
     });
+  }
+
+  releaseAll(release: (code: string) => void) {
+    const codes = [...this.held.keys()];
+    this.clear();
+    for (const code of codes) release(code);
   }
 
   clear() {

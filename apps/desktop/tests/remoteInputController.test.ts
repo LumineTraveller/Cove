@@ -6,6 +6,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { RemoteInputQueue } from '../electron/remote-input-queue';
+import * as remoteKeys from '../electron/remote-control-keys';
+import type { RemoteShortcutCapture } from '../electron/remote-shortcut-capture';
 import * as remoteInput from '@cove/client-core';
 import { HIGHER_INTEGRITY_NOTICE } from '../electron/remote-control-activation';
 import type { RemoteInputController } from '../electron/remote-control';
@@ -63,6 +65,59 @@ function harness(t: TestContext) {
 }
 
 const key = { type: 'key' as const, code: 'KeyA', down: true };
+
+test('a stalled, retired or blurred foreground checker cannot leave a press alive or release its successor', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const code = ts.transpileModule(fs.readFileSync(new URL('../electron/remote-shortcut-capture.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const writes: string[] = [];
+  const child = () => Object.assign(new EventEmitter(), {
+    stdin: Object.assign(new EventEmitter(), { writable: true, write(line: string) { writes.push(line); }, end() {} }),
+    stdout: Object.assign(new EventEmitter(), { setEncoding() {} }),
+    stderr: { resume() {} }, exitCode: null, kill() {},
+  });
+  let proc = child();
+  const module = { exports: {} as { RemoteShortcutCapture: typeof RemoteShortcutCapture } };
+  vm.runInNewContext(code, {
+    exports: module.exports, process: { platform: 'win32', pid: 123 },
+    require: (id: string) => {
+      if (id === 'electron') return { app: { isPackaged: false, getAppPath: () => '/app' } };
+      if (id === 'node:child_process') return { spawn: () => proc };
+      if (id === 'node:fs') return { existsSync: () => true };
+      if (id === 'node:path') return path;
+      if (id === './remote-control-keys') return remoteKeys;
+      throw Error(id);
+    }, setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  const capture = new module.exports.RemoteShortcutCapture();
+  const released: string[] = [];
+  const release = (id: string) => { released.push(id); };
+  const start = () => {
+    proc = child();
+    capture.start(Buffer.alloc(8, 1), true, () => {}, release);
+    proc.stdout.emit('data', 'ready\n');
+    capture.observe({ code: 'KeyE', down: true, repeat: false });
+    t.mock.timers.tick(60);
+  };
+  start();
+  const old = proc;
+  assert.deepEqual(writes, ['69\n']);
+  t.mock.timers.tick(801);
+  assert.deepEqual(released, ['KeyE']);
+  start();
+  old.stdout.emit('data', 'held 0\n');
+  old.emit('exit', 1);
+  proc.stdout.emit('data', 'held 1\n');
+  assert.deepEqual(released, ['KeyE']);
+  proc.emit('exit', 1);
+  assert.deepEqual(released, ['KeyE', 'KeyE']);
+  start();
+  capture.stop(release);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(released, ['KeyE', 'KeyE', 'KeyE']);
+  assert.equal(writes.length, 3);
+});
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
 
 test('only the current desktop helper can change the mouse mode', async t => {

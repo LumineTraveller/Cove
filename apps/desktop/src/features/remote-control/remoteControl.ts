@@ -18,6 +18,15 @@ export class RemoteKeyboardSender {
 
   constructor(private readonly send: (input: Extract<RemoteControlInput, { type: 'key' }>) => void) {}
 
+  // Electron already consumed this physical event before DOM dispatch. A new
+  // non-typematic down proves that the previous press ended, even if its up
+  // was lost between two foreground checks. Keep shortcut deduplication separate.
+  handleCaptured(input: RemoteKeyboardEvent) {
+    if (input.down && input.repeat === false && this.held.has(input.code))
+      this.handle({ code: input.code, down: false, repeat: false });
+    return this.handle(input);
+  }
+
   handle({ code, down, repeat }: RemoteKeyboardEvent): boolean {
     if (code === LOCAL_SCREEN_EXIT_KEY) return false;
     if (!isRemoteKeyCode(code)) return true;

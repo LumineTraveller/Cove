@@ -227,7 +227,9 @@ export function RemoteScreenVideo({
       if ((event.code || event.key) === LOCAL_SCREEN_EXIT_KEY && focused()) target?.blur();
     };
     const unsubscribe = bridge?.onKeyboardInput?.(input => {
-      if (!ime && (!input.down || focused())) keyboardSender.handle(input);
+      if (ime || (input.down && !focused())) return;
+      if (touchTarget) keyboardSender.handle(input);
+      else keyboardSender.handleCaptured(input);
     });
     const shortcutUnsubscribe = bridge?.onSystemShortcut?.(shortcut => {
       if (!ime && focused()) keyboardSender.sendSystemShortcut(shortcut);

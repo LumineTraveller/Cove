@@ -40,7 +40,7 @@ test('phone drag coalescing compares with the last transmitted point and never d
   assert.deepEqual(wire, [down, move, lift, back, { ...back, down: false }]);
 });
 
-test('only a confirmed held key can be lifted by the foreground check, stale checks cannot lift a re-press', () => {
+test('a foreground check tolerates a transient miss and cannot lift a later press', () => {
   const check = new RemoteKeyReleaseCheck();
   const sender = new RemoteKeyboardSender(edge => edges.push(edge));
   const edges: RemoteControlInput[] = [];
@@ -77,6 +77,87 @@ test('only a confirmed held key can be lifted by the foreground check, stale che
   for (const code of ['NumpadEnter', 'NumpadAdd', 'Slash', 'Quote'])
     check.observe({ code, down: true, repeat: false });
   assert.equal(check.request(), '13 107 191 222');
+});
+
+test('a missed short tap release before the first poll stops renewing the desktop hold', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent: RemoteControlInput[] = [];
+  const wire = new DesktopInputSender(input => sent.push(input));
+  const keyboard = new RemoteKeyboardSender(input => wire.send(input));
+  const check = new RemoteKeyReleaseCheck();
+  const down = { code: 'KeyE', down: true, repeat: false };
+  const lift = (code: string) => keyboard.handleCaptured({ code, down: false, repeat: false });
+  check.observe(down);
+  keyboard.handleCaptured(down);
+  for (const mask of [0, -1, 0]) {
+    assert.equal(check.request(), '69');
+    check.complete(mask, lift);
+    assert.equal(check.active, true);
+  }
+  t.mock.timers.tick(HELD_SYNC_INTERVAL_MS);
+  check.request(); check.complete(0, lift);
+  assert.equal(check.active, false);
+  keyboard.handleCaptured({ ...down, repeat: true });
+  lift(down.code);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(sent, [
+    { type: 'key', code: 'KeyE', down: true },
+    { type: 'held', keys: ['KeyE'], buttons: 0 },
+    { type: 'key', code: 'KeyE', down: false },
+    { type: 'held', keys: [], buttons: 0 },
+  ]);
+  wire.close();
+});
+
+test('new captured downs repair lost ups, while a real repeat leaves one continuous press', () => {
+  const sent: RemoteControlInput[] = [];
+  const wire = new DesktopInputSender(input => sent.push(input));
+  const keyboard = new RemoteKeyboardSender(input => wire.send(input));
+  const check = new RemoteKeyReleaseCheck();
+  const edge = (down: boolean, repeat = false) => {
+    const event = { code: 'KeyE', down, repeat };
+    check.observe(event);
+    keyboard.handleCaptured(event);
+  };
+  for (let i = 0; i < 6; ++i) {
+    edge(true);
+    // A late low sample belongs to the previous press, not this one.
+    if (i) check.complete(0, () => assert.fail('stale release'));
+    assert.equal(check.request(), '69');
+  }
+  check.complete(1, () => assert.fail('still held'));
+  edge(true, true); edge(true, true); edge(false);
+  edge(true, true); // An old typematic message cannot start a seventh tap.
+  assert.deepEqual(sent.map(k => k.type === 'key' && (k.repeatPress ? 'repeat' : k.down)), [
+    true, false, true, false, true, false, true, false, true, false, true, 'repeat', 'repeat', false,
+  ]);
+  wire.close();
+});
+
+test('foreground samples follow the local keyboard layout and repeated loss of focus releases the physical code', () => {
+  const check = new RemoteKeyReleaseCheck();
+  const released: string[] = [];
+  const lift = (code: string) => released.push(code);
+  check.observe({ code: 'KeyW', down: true, repeat: false }, 'z');
+  check.observe({ code: 'Numpad1', down: true, repeat: false }, 'End');
+  assert.equal(check.request(), '90 35');
+  check.complete(3, lift);
+  check.request(); check.complete(-1, lift);
+  assert.deepEqual(released, []);
+  check.request(); check.complete(-1, lift);
+  assert.deepEqual(released, ['KeyW', 'Numpad1']);
+});
+
+test('losing the helper releases only pending physical keys and retires outstanding checks', () => {
+  const check = new RemoteKeyReleaseCheck();
+  const released: string[] = [];
+  for (const code of ['KeyW', 'KeyE', 'ShiftLeft', 'F11']) check.observe({ code, down: true, repeat: false });
+  check.request();
+  check.observe({ code: 'KeyE', down: false, repeat: false });
+  check.releaseAll(code => released.push(code));
+  check.complete(0, () => assert.fail('late reply after helper exit'));
+  assert.deepEqual(released, ['KeyW', 'ShiftLeft']);
+  assert.equal(check.active, false);
 });
 
 test('a slightly early 125 Hz report is sent immediately but pays for its slot', t => {

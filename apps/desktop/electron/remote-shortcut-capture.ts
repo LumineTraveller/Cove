@@ -11,14 +11,21 @@ export class RemoteShortcutCapture {
   private winKeys = 0;
   private readonly keys = new RemoteKeyReleaseCheck();
   private poll?: ReturnType<typeof setInterval>;
+  private pendingCheck?: ReturnType<typeof setTimeout>;
+  private retire?: () => void;
 
-  observe(input: RemoteKeyboardEvent) {
+  observe(input: RemoteKeyboardEvent, key?: string) {
     if (!this.helper) return;
-    this.keys.observe(input);
+    this.keys.observe(input, key);
     if (!this.keys.active) return this.stopPolling();
     this.poll ??= setInterval(() => {
       const query = this.keys.request();
-      if (query && this.helper?.stdin.writable) this.helper.stdin.write(query + '\n');
+      if (!query) return;
+      if (!this.helper?.stdin.writable) return this.retire?.();
+      // There is only one unnumbered reply in flight. Retire an unresponsive
+      // helper instead of ever applying its late reply to a different press.
+      this.pendingCheck = setTimeout(() => this.retire?.(), 800);
+      this.helper.stdin.write(query + '\n');
     }, 60);
   }
 
@@ -48,11 +55,12 @@ export class RemoteShortcutCapture {
     const retire = () => {
       if (this.helper !== helper) return;
       const win = this.winKeys;
-      this.stop();
+      this.stop(release);
       if (ready) deliver('AltTabReleased');
       if (win & 1) deliver('WinLeftUp');
       if (win & 2) deliver('WinRightUp');
     };
+    this.retire = retire;
     helper.stdin.on('error', retire);
     helper.once('error', retire);
     helper.once('exit', retire);
@@ -69,6 +77,8 @@ export class RemoteShortcutCapture {
         const message = line.trim();
         if (!ready && message === 'ready') ready = true;
         else if (ready && /^held (-1|\d{1,8})$/.test(message)) {
+          clearTimeout(this.pendingCheck);
+          this.pendingCheck = undefined;
           this.keys.complete(Number(message.slice(5)), release);
           if (!this.keys.active) this.stopPolling();
         }
@@ -84,10 +94,14 @@ export class RemoteShortcutCapture {
     });
   }
 
-  stop() {
+  stop(release?: (code: string) => void) {
     this.winKeys = 0;
+    this.retire = undefined;
+    clearTimeout(this.pendingCheck);
+    this.pendingCheck = undefined;
     this.stopPolling();
-    this.keys.clear();
+    if (release) this.keys.releaseAll(release);
+    else this.keys.clear();
     const helper = this.helper;
     this.helper = null;
     if (!helper || helper.exitCode !== null) return;

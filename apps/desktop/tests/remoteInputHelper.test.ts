@@ -140,6 +140,100 @@ internal class MouseModes {
   assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
 });
 
+test('desktop keys keep taps observable between game polls without delaying other keys or renewing a release', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cove-key-timing-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
+  const fixture = path.join(temp, 'keys.cs');
+  const executable = path.join(temp, 'keys.exe');
+  fs.writeFileSync(fixture, `
+using System;
+using System.Collections.Generic;
+internal class KeyTimingTest {
+    public static int Main() {
+        const ushort E = 0x12, W = 0x11, Ctrl = 0x1D;
+        double now = 0;
+        var window = new IntPtr(1);
+        var pressed = new HashSet<ushort>();
+        var edges = new List<double>();
+        var keys = new RemoteKeyPlayout(pressed, (key, down) => {
+            if (key == E) edges.Add(now);
+            if (down) pressed.Add(key); else pressed.Remove(key);
+        }, () => now, () => window);
+        keys.Push(W, true, false, true);
+        for (int i = 0; i < 8; ++i) {
+            keys.Push(E, true, false, true);
+            keys.Push(E, false, false, true);
+        }
+        if (edges.Count != 1 || !pressed.Contains(E)) return 1;
+        for (now = 1; now <= 400; ++now) {
+            if (now == 120 || now == 240) {
+                var keep = new HashSet<ushort>();
+                keys.Reconcile(keep);
+                pressed.IntersectWith(keep);
+            }
+            if (now == 48) {
+                keys.Push(W, false, false, true);
+                if (pressed.Contains(W)) return 2;
+            }
+            keys.Advance();
+        }
+        if (edges.Count != 16 || pressed.Count != 0 || !Double.IsPositiveInfinity(keys.Due)) return 3;
+        for (int phase = 0; phase < 100; ++phase) {
+            int i = 0, hits = 0;
+            bool last = false;
+            for (double time = phase / 6.0; time <= 400; time += 1000.0 / 60) {
+                while (i < edges.Count && edges[i] <= time) ++i;
+                bool down = (i & 1) != 0;
+                if (down && !last) ++hits;
+                last = down;
+            }
+            if (hits != 8) return 4;
+        }
+        keys.Push(E, true, false, true);
+        now += 300;
+        keys.Push(E, true, true, true);
+        keys.Push(E, false, false, true);
+        keys.Push(E, true, true, true);
+        if (pressed.Contains(E) || edges.Count != 19) return 5;
+        keys.Push(E, true, false, true);
+        keys.Reconcile(new HashSet<ushort>());
+        now += 50; keys.Advance();
+        if (pressed.Contains(E) || edges.Count != 19) return 6;
+        keys.Push(E, true, false, true);
+        now += 30;
+        keys.Push(E, true, false, true); // fresh down after a missing up
+        if (pressed.Contains(E)) return 7;
+        window = new IntPtr(2);
+        now += 30; keys.Advance();
+        if (pressed.Contains(E)) return 8;
+        keys.Push(E, true, false, true);
+        keys.Push(E, false, false, true);
+        keys.Push(Ctrl, true, false, false);
+        if (!pressed.SetEquals(new ushort[]{Ctrl})) return 9;
+        keys.Push(Ctrl, false, false, false);
+        now += 50;
+        keys.Push(E, true, false, true);
+        now += 50;
+        keys.Push(E, false, false, true);
+        keys.Push(E, true, false, true);
+        keys.Cancel();
+        now += 50; keys.Advance();
+        if (pressed.Count != 0 || !Double.IsPositiveInfinity(keys.Due)) return 10;
+        return 0;
+    }
+}`);
+  const compiler = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+  const source = fileURLToPath(new URL('../electron/remote-input-helper.cs', import.meta.url));
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 10000 } as const;
+  const built = spawnSync(compiler, ['/nologo', '/target:exe', '/platform:x64', '/main:KeyTimingTest',
+    '/reference:System.Web.Extensions.dll', '/reference:System.Windows.Forms.dll', `/out:${executable}`, source, fixture], options);
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const run = spawnSync(executable, [], options);
+  assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr);
+});
+
 test('desktop pointer pacing preserves turns, barriers and the last target across burst delivery', {
   skip: process.platform !== 'win32',
 }, t => {
