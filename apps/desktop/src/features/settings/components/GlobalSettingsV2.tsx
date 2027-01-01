@@ -137,7 +137,7 @@ export function GlobalSettingsV2({
     ['update', <DownloadSimple size={19} />, '检查更新'],
     ['about', <Info size={19} />, '关于应用'],
   ];
-  if (window.coveRemoteControl?.supported) {
+  if (typeof window !== 'undefined' && window.coveRemoteControl?.supported) {
     nav.splice(2, 0, ['remote-uac', <ShieldCheck size={19} />, '远程协助与 UAC']);
   }
   return (
