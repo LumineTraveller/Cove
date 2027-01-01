@@ -1,5 +1,5 @@
 import { Server, type Socket } from 'socket.io';
-import type { RemoteInputOffer, RemoteInputSwitch } from '@cove/client-core';
+import type { RemoteDesktopState, RemoteInputOffer, RemoteInputSwitch } from '@cove/client-core';
 import type { RemoteQuicHub } from './remoteQuicHub';
 import { isSecureSocket } from '../security/serverSecurity';
 
@@ -44,6 +44,7 @@ export interface RegisterRemoteControlSocketHandlersDependencies {
 // The controller's socket owns pending motion. The sharer opens the outbound
 // transport through a different socket, but both reference the same grant.
 const flushBeforeSwitch = new WeakMap<RemoteControlSession, (force: boolean) => void>();
+const discardBeforePause = new WeakMap<RemoteControlSession, () => void>();
 
 export function registerRemoteControlSocketHandlers(
   deps: RegisterRemoteControlSocketHandlersDependencies,
@@ -77,7 +78,10 @@ export function registerRemoteControlSocketHandlers(
     deps.io.to(session.sharerSocketId).emit('remote-control:input', { sessionId: session.sessionId, input });
   };
   const clearMove = () => {
-    if (pendingMove) flushBeforeSwitch.delete(pendingMove.session);
+    if (pendingMove) {
+      flushBeforeSwitch.delete(pendingMove.session);
+      discardBeforePause.delete(pendingMove.session);
+    }
     pendingMove?.transport.off('ready', onRelayReady);
     pendingMove?.connection.off('drain', onRelayReady).off('upgrade', onRelayReady).off('close', clearMove);
     pendingMove = null;
@@ -114,7 +118,9 @@ export function registerRemoteControlSocketHandlers(
   deps.socket.on(
     'remote-control:request',
     (
-      { roomId, sharerSocketId, desktopInput }: { roomId?: string; sharerSocketId?: string; desktopInput?: 1 },
+      data: {
+        roomId?: string; sharerSocketId?: string; desktopInput?: 1; desktopSync?: 1;
+      } | null,
       cb?: (result: {
         ok: boolean;
         requestId?: string;
@@ -122,6 +128,7 @@ export function registerRemoteControlSocketHandlers(
         error?: string;
       }) => void,
     ) => {
+      const { roomId, sharerSocketId, desktopInput, desktopSync } = data ?? {};
       const members = roomId ? deps.roomMembers.get(roomId) : undefined;
       if (
         !roomId ||
@@ -155,8 +162,9 @@ export function registerRemoteControlSocketHandlers(
       const request = created.value;
       if (desktopInput === 1 && deps.userPlatforms?.get(deps.socket.id) === 'desktop')
         request.desktopInput = 1;
+      if (request.desktopInput && desktopSync === 1) request.desktopSync = 1;
       const receiver = phone(sharerSocketId, roomId);
-      deps.io.to(sharerSocketId).emit('remote-control:requested', {
+      const offer = {
         ...(receiver && { producerId: receiver.producerId }),
         requestId: request.requestId,
         roomId,
@@ -164,7 +172,8 @@ export function registerRemoteControlSocketHandlers(
         controllerName: deps.userNames.get(deps.socket.id) ?? '成员',
         controllerUserId: deps.publicUserId(deps.socket.id),
         expiresAt: request.expiresAt,
-      });
+      };
+      deps.io.to(sharerSocketId).emit('remote-control:requested', offer);
       scheduleRemoteRequestExpiration(deps.remoteControls, request,
         expired => deps.emitRemoteRequestCancelled(expired, '远程控制请求已超时'));
       cb?.({ ok: true, requestId: request.requestId, expiresAt: request.expiresAt });
@@ -195,8 +204,9 @@ export function registerRemoteControlSocketHandlers(
   deps.socket.on(
     'remote-control:respond',
     (
-      { requestId, accepted, nativeTouch, textInput, desktopInput }: {
-        requestId?: string; accepted?: boolean; nativeTouch?: 1; textInput?: 1; desktopInput?: 1;
+      { requestId, accepted, nativeTouch, textInput, desktopInput, desktopSync, uacControl }: {
+        requestId?: string; accepted?: boolean; nativeTouch?: 1; textInput?: 1; desktopInput?: 1; desktopSync?: 1;
+        uacControl?: 1;
       },
       cb?: (result: { ok: boolean; error?: string }) => void,
     ) => {
@@ -257,6 +267,8 @@ export function registerRemoteControlSocketHandlers(
           deps.userPlatforms?.get(session.controllerSocketId) === 'desktop' &&
           deps.userPlatforms?.get(session.sharerSocketId) === 'desktop' &&
           deps.remoteControlCapabilities.has(session.sharerSocketId)) session.desktopInput = 1;
+      if (session.desktopInput && request.desktopSync === 1 && desktopSync === 1) session.desktopSync = 1;
+      if (session.desktopInput && uacControl === 1 && !receiver) session.uacControl = 1;
       if (textInput === 1 && receiver &&
           deps.userPlatforms?.get(session.controllerSocketId) === 'desktop') session.textInput = 1;
       if (nativeTouch === 1 && !receiver && deps.remoteControlCapabilities.has(session.sharerSocketId) &&
@@ -266,6 +278,8 @@ export function registerRemoteControlSocketHandlers(
         deps.remoteQuic?.enabled;
       deps.io.to(session.controllerSocketId).emit('remote-control:started', {
         ...(session.desktopInput && { desktopInput: 1 }),
+        ...(session.desktopSync && { desktopSync: 1 }),
+        ...(session.uacControl && { uacControl: 1 }),
         ...(session.textInput && { textInput: 1 }),
         ...(session.nativeTouch && { nativeTouch: 1 }),
         ...(quic ? { quic: 1 } : {}),
@@ -279,6 +293,8 @@ export function registerRemoteControlSocketHandlers(
       });
       deps.io.to(session.sharerSocketId).emit('remote-control:started', {
         ...(session.desktopInput && { desktopInput: 1 }),
+        ...(session.desktopSync && { desktopSync: 1 }),
+        ...(session.uacControl && { uacControl: 1 }),
         ...(session.textInput && { textInput: 1 }),
         ...(session.nativeTouch && { nativeTouch: 1 }),
         ...(quic ? { quic: 1 } : {}),
@@ -328,6 +344,7 @@ export function registerRemoteControlSocketHandlers(
         } else {
           pendingMove = { session, input: safeInput, connection, transport: connection.transport };
           flushBeforeSwitch.set(session, flushMove);
+          discardBeforePause.set(session, clearMove);
           connection.transport.on('ready', onRelayReady);
           connection.on('drain', onRelayReady).on('upgrade', onRelayReady).once('close', clearMove);
         }
@@ -355,6 +372,25 @@ export function registerRemoteControlSocketHandlers(
   const canReport = (s: RemoteControlSession) => s.desktopInput === 1 &&
     s.sharerSocketId === deps.socket.id && deps.remoteControls.getSession(s.sessionId) === s &&
     hasLiveParticipants(s) && deps.isRemoteControlAllowed(s.roomId, s.sharerSocketId);
+  deps.socket.on('remote-control:desktop-state', (data?: RemoteDesktopState) => {
+    if (typeof data?.sessionId !== 'string') return;
+    const s = deps.remoteControls.getSession(data.sessionId);
+    if (!s || !canReport(s) || !deps.remoteControls.reportDesktop(s, data)) return;
+    if (data.phase === 'paused') discardBeforePause.get(s)?.();
+    deps.io.to(s.controllerSocketId).emit('remote-control:desktop-state', {
+      sessionId: s.sessionId, cycle: data.cycle, phase: data.phase,
+    });
+  });
+  deps.socket.on('remote-control:secure-desktop', (data?: { sessionId?: string; active?: boolean; kind?: string }) => {
+    if (typeof data?.sessionId !== 'string' || typeof data.active !== 'boolean') return;
+    const s = deps.remoteControls.getSession(data.sessionId);
+    if (!s || !canReport(s) || s.uacControl !== 1) return;
+    deps.io.to(s.controllerSocketId).emit('remote-control:secure-desktop', {
+      sessionId: s.sessionId,
+      active: data.active,
+      ...(data.active && data.kind === 'uac' ? { kind: 'uac' } : {}),
+    });
+  });
   const reportMode = (s: RemoteControlSession, relative: boolean) => {
     if (relative) lastLock = performance.now();
     locked = relative ? s : undefined;

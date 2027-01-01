@@ -93,7 +93,14 @@ interface Session {
   ready?: Ready;
   interactionRefreshAt?: number;
   lastSerial: number;
+  lastHelperSerial: number;
+  serialOffset: number;
+  slotHelperSerial: [number, number, number];
+  secureFrameInFlight: boolean;
+  secureFrameTimer?: ReturnType<typeof setTimeout>;
+  resetCpuPatchReference?: () => void;
   lastTimestamp: number;
+  lastHelperTimestamp: number;
   pending: Buffer;
   leases: Map<number, Lease>;
   cachedTextures?: Map<number, CachedTexture>;
@@ -139,6 +146,7 @@ function copyCpuFrameRows(frame: ArrayBuffer, patch: ArrayBuffer, width: number,
 /** Owns only children it creates. Renderer IPC never provides a texture handle. */
 export class NativeScreenCaptureController {
   private readonly sessions = new Set<Session>();
+  private nextRemoteFrame?: { target: WebContents; ready: () => void };
   private readonly recentRequestIds = new Set<string>();
   private readonly retainedLeases = new Set<Lease>();
   private selection?: NativeScreenSourceSelection;
@@ -160,7 +168,7 @@ export class NativeScreenCaptureController {
   private readonly cpuOwnershipCounters: NativeCpuPipelineCounters = { sourceCopied: 0, sourceDiscarded: 0,
     sourceReleased: 0, mainSent: 0, finalAck: 0, pendingSuperseded: 0, pendingExpired: 0 };
 
-  constructor(private readonly config: { enabled: boolean; helperPath: string; handles?: NativeScreenHandleBridge; timing?: boolean; onHelperTiming?: (sample: Readonly<NativeScreenHelperTiming>, captureNumber: number) => void; pixelFormat?: 'bgra' | 'nv12'; storage?: 'gpu' | 'cpu'; completion?: 'query' | 'fence'; cpuDeliveryScheduling?: NativeCpuDeliveryScheduling; cpuOwnership?: NativeCpuOwnership; keepRendererActive?: boolean; reuseGpuTextures?: boolean; preferPackedScreenCapture?: () => boolean; cpuPatches?: boolean; allowGpuNv12?: boolean; allowCpuNv12?: boolean }) {
+  constructor(private readonly config: { enabled: boolean; helperPath: string; handles?: NativeScreenHandleBridge; timing?: boolean; onHelperTiming?: (sample: Readonly<NativeScreenHelperTiming>, captureNumber: number) => void; pixelFormat?: 'bgra' | 'nv12'; storage?: 'gpu' | 'cpu'; completion?: 'query' | 'fence'; cpuDeliveryScheduling?: NativeCpuDeliveryScheduling; cpuOwnership?: NativeCpuOwnership; keepRendererActive?: boolean; reuseGpuTextures?: boolean; preferPackedScreenCapture?: () => boolean; cpuPatches?: boolean; allowGpuNv12?: boolean; allowCpuNv12?: boolean; onSessionFormatChange?: (target: WebContents, format: { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: NativeScreenColorSpace } | null) => void }) {
     this.handles = config.handles;
   }
 
@@ -284,7 +292,9 @@ export class NativeScreenCaptureController {
     const stopPromise = new Promise<void>(resolve => { resolveStop = resolve; });
     const session: Session = { target, frame, child, requestId, sessionId: randomUUID(), options: { ...options }, selection, authorization,
       storage, pixelFormat, cpuOwnership, packedScreenCapture,
-      active: true, closed: false, notified: false, childHandlesClosed: false, lastSerial: 0, lastTimestamp: 0, pending: Buffer.alloc(0),
+      active: true, closed: false, notified: false, childHandlesClosed: false,
+      lastSerial: 0, lastHelperSerial: 0, serialOffset: 0, slotHelperSerial: [0, 0, 0], secureFrameInFlight: false,
+      lastTimestamp: 0, lastHelperTimestamp: 0, pending: Buffer.alloc(0),
       leases: new Map(), resolveStart, stopPromise, resolveStop, detach: () => {} };
     if (!options.conservativeDelivery && this.config.reuseGpuTextures && process.versions.electron === '44.0.0' && storage !== 'cpu' &&
         typeof sharedTexture.subtle?.importSharedTexture === 'function')
@@ -365,6 +375,16 @@ export class NativeScreenCaptureController {
     return true;
   }
 
+  waitForRemoteFrame(target: WebContents, ready: () => void): (() => void) | undefined {
+    // DXGI can recover later than the input desktop. A static desktop also
+    // emits refresh frames, so no mouse movement is needed to resume.
+    if (![...this.sessions].some(s => s.active && s.target === target && s.frame === target.mainFrame))
+      return undefined;
+    const wait = this.nextRemoteFrame = { target, ready };
+    this.noteRemoteInput(target);
+    return () => { if (this.nextRemoteFrame === wait) this.nextRemoteFrame = undefined; };
+  }
+
   noteRemoteInput(target: WebContents): void {
     const now = performance.now();
     for (const session of this.sessions) {
@@ -377,6 +397,93 @@ export class NativeScreenCaptureController {
       session.interactionRefreshAt = now;
       try { pipe.write('interaction\n'); } catch { /* Best effort. */ }
     }
+  }
+
+  activeCaptureFormat(target: WebContents): { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: NativeScreenColorSpace } | null {
+    const session = [...this.sessions].find(value => value.active && value.ready && value.target === target &&
+      value.frame === target.mainFrame);
+    if (!session?.ready) return null;
+    return {
+      width: session.ready.width,
+      height: session.ready.height,
+      pixelFormat: session.ready.pixelFormat,
+      ...(session.ready.colorSpace ? { colorSpace: session.ready.colorSpace } : {}),
+    };
+  }
+
+  injectSecureDesktopFrame(
+    target: WebContents,
+    frame: { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: 'srgb' | NativeScreenColorSpace; timestamp: number; data: Buffer },
+  ): boolean {
+    const session = [...this.sessions].find(value => value.active && value.ready && value.target === target &&
+      value.frame === target.mainFrame);
+    if (!session?.ready) return false;
+    if (frame.width !== session.ready.width || frame.height !== session.ready.height ||
+        frame.pixelFormat !== session.ready.pixelFormat) return false;
+    const expectedBytes = frame.pixelFormat === 'nv12'
+      ? frame.width * frame.height * 3 / 2
+      : frame.width * frame.height * 4;
+    if (frame.data.byteLength !== expectedBytes) return false;
+    // Keep the paused normal-desktop capture session healthy while Winlogon is active.
+    this.watchHealth(session);
+    session.cpuDelivery?.refreshAcknowledgmentDeadlines();
+    for (const lease of session.leases.values()) {
+      lease.transferTimer?.refresh();
+      lease.referenceTimer?.refresh();
+    }
+    if (session.secureFrameInFlight) return true;
+    session.secureFrameInFlight = true;
+    clearTimeout(session.secureFrameTimer);
+    session.secureFrameTimer = setTimeout(() => {
+      session.secureFrameInFlight = false;
+      session.secureFrameTimer = undefined;
+    }, 1000);
+    session.secureFrameTimer.unref?.();
+    session.resetCpuPatchReference?.();
+    session.serialOffset++;
+    const serial = Math.max(session.lastSerial + 1, session.lastHelperSerial + session.serialOffset);
+    const timestamp = Math.max(session.lastTimestamp + 1, frame.timestamp);
+    session.lastSerial = serial;
+    session.lastTimestamp = timestamp;
+    if (this.nextRemoteFrame?.target === session.target && session.frame === session.target.mainFrame) {
+      const { ready } = this.nextRemoteFrame;
+      this.nextRemoteFrame = undefined;
+      ready();
+    }
+    const metadata: NativeScreenFrame = {
+      requestId: session.requestId,
+      sessionId: session.sessionId,
+      slot: 0,
+      serial,
+      width: session.ready.width,
+      height: session.ready.height,
+      timestamp,
+      refresh: false,
+      ...(session.ready.pixelFormat === 'nv12' ? { pixelFormat: 'nv12' as const } : {}),
+      ...(session.ready.storage === 'cpu' ? { storage: 'cpu' as const, colorSpace: session.ready.colorSpace! } : {}),
+    };
+    const copy = new ArrayBuffer(frame.data.byteLength);
+    new Uint8Array(copy).set(frame.data);
+    try {
+      session.frame.send('cove:native-screen:secure-frame', metadata, copy);
+      this.frames++;
+      return true;
+    } catch {
+      session.secureFrameInFlight = false;
+      clearTimeout(session.secureFrameTimer);
+      session.secureFrameTimer = undefined;
+      return false;
+    }
+  }
+
+  acknowledgeSecureFrame(target: WebContents, metadata: unknown): void {
+    if (!record(metadata)) return;
+    const session = [...this.sessions].find(value => value.active && value.target === target &&
+      value.requestId === metadata.requestId && value.sessionId === metadata.sessionId);
+    if (!session) return;
+    session.secureFrameInFlight = false;
+    clearTimeout(session.secureFrameTimer);
+    session.secureFrameTimer = undefined;
   }
 
   acknowledgeCpuFrame(target: WebContents, metadata: unknown): boolean {
@@ -398,7 +505,7 @@ export class NativeScreenCaptureController {
     this.recordTiming('reference', lease.createdAt);
     this.transferredFrames++;
     this.releasedFrames++;
-    if (!session.active || this.command(session, `released ${metadata.slot} ${metadata.serial}\n`))
+    if (!session.active || this.command(session, `released ${metadata.slot} ${session.slotHelperSerial[metadata.slot]}\n`))
       session.leases.delete(metadata.slot);
     if (!session.active && session.leases.size === 0) {
       this.releaseCachedTextures(session);
@@ -414,6 +521,7 @@ export class NativeScreenCaptureController {
   }
 
   reset(): void {
+    this.nextRemoteFrame = undefined;
     this.selection = undefined;
     this.displayGrant = undefined;
     for (const session of this.sessions) this.retire(session, 'stopped', false);
@@ -566,6 +674,10 @@ export class NativeScreenCaptureController {
       const fullBytes = width * height * 3 / 2;
       let previousPatchSerial: number | undefined;
       let patchBuffer: ArrayBuffer | undefined;
+      session.resetCpuPatchReference = () => {
+        previousPatchSerial = undefined;
+        patchBuffer = undefined;
+      };
       session.cpuPipeline = createNativeCpuBufferPipeline({ requestId: session.requestId, sessionId: session.sessionId,
         width, height, colorSpace: session.ready.colorSpace!, fps: session.options.fps,
         reuseSerializedBuffer: useCpuPatches,
@@ -582,8 +694,10 @@ export class NativeScreenCaptureController {
         },
         // One write preserves command order without waiting to submit a second write.
         // Pipe delivery is still a byte stream; errors retire the session as before.
-        releaseSource: metadata => this.command(session,
-          `imported ${metadata.slot} ${metadata.serial}\nreleased ${metadata.slot} ${metadata.serial}\n`),
+        releaseSource: metadata => {
+          const helperSerial = session.slotHelperSerial[metadata.slot] || metadata.serial;
+          return this.command(session, `imported ${metadata.slot} ${helperSerial}\nreleased ${metadata.slot} ${helperSerial}\n`);
+        },
         send: (metadata, data) => {
           if (!session.active) throw new Error('inactive_session');
           const region = useCpuPatches ? metadata.update : undefined;
@@ -636,7 +750,8 @@ export class NativeScreenCaptureController {
           this.cpuOwnershipCounters.sourceCopied++; return data;
         },
         onImported: metadata => {
-          if (!this.command(session, `imported ${metadata.slot} ${metadata.serial}\n`)) return false;
+          const helperSerial = session.slotHelperSerial[metadata.slot] || metadata.serial;
+          if (!this.command(session, `imported ${metadata.slot} ${helperSerial}\n`)) return false;
           this.frames++; if (metadata.refresh) this.refreshFrames++; return true;
         },
         send: (metadata, data) => {
@@ -645,7 +760,8 @@ export class NativeScreenCaptureController {
           this.cpuOwnershipCounters.mainSent++;
         },
         onReleased: metadata => {
-          if (!this.command(session, `released ${metadata.slot} ${metadata.serial}\n`)) return false;
+          const helperSerial = session.slotHelperSerial[metadata.slot] || metadata.serial;
+          if (!this.command(session, `released ${metadata.slot} ${helperSerial}\n`)) return false;
           this.cpuOwnershipCounters.sourceReleased++; this.cpuOwnershipCounters.finalAck++;
           this.transferredFrames++; this.releasedFrames++; return true;
         },
@@ -655,6 +771,10 @@ export class NativeScreenCaptureController {
     }
     clearTimeout(session.startTimer); session.startTimer = undefined;
     this.watchHealth(session);
+    this.config.onSessionFormatChange?.(session.target, {
+      width, height, pixelFormat,
+      ...(cpu ? { colorSpace: session.ready.colorSpace! } : {}),
+    });
     session.resolveStart({ ok: true, sessionId: session.sessionId, width, height, ...(nv12 ? { pixelFormat: 'nv12' as const } : {}),
       ...(session.packedScreenCapture ? { preferredContentHint: 'detail' as const } : {}),
       ...(cpu ? { storage: 'cpu' as const, colorSpace: session.ready.colorSpace! } : {}) });
@@ -662,8 +782,8 @@ export class NativeScreenCaptureController {
 
   private frame(session: Session, message: Record<string, unknown>): void {
     if (!session.ready || !integer(message.slot, 0, NATIVE_SCREEN_POOL_SIZE - 1) || session.leases.has(message.slot) ||
-      !integer(message.serial, 1, Number.MAX_SAFE_INTEGER) || message.serial <= session.lastSerial ||
-      !integer(message.timestamp, 1, Number.MAX_SAFE_INTEGER) || message.timestamp <= session.lastTimestamp ||
+      !integer(message.serial, 1, Number.MAX_SAFE_INTEGER) || message.serial <= session.lastHelperSerial ||
+      !integer(message.timestamp, 1, Number.MAX_SAFE_INTEGER) || message.timestamp <= session.lastHelperTimestamp ||
       message.width !== session.ready.width || message.height !== session.ready.height || typeof message.refresh !== 'boolean' ||
       (session.ready.pixelFormat === 'nv12' ? message.pixelFormat !== 'nv12' :
         (message.pixelFormat !== undefined && message.pixelFormat !== 'bgra')) ||
@@ -673,11 +793,23 @@ export class NativeScreenCaptureController {
       BigInt(message.handle) === 0n || BigInt(message.handle) === 0xffffffffffffffffn) {
       this.retire(session, 'invalid_protocol', true); return;
     }
+    session.lastHelperSerial = message.serial;
+    session.lastHelperTimestamp = message.timestamp;
+    session.slotHelperSerial[message.slot] = message.serial;
+    const outboundSerial = session.serialOffset === 0
+      ? message.serial
+      : Math.max(session.lastSerial + 1, message.serial + session.serialOffset);
+    const outboundTimestamp = Math.max(session.lastTimestamp + 1, message.timestamp);
+    if (this.nextRemoteFrame?.target === session.target && session.frame === session.target.mainFrame) {
+      const { ready } = this.nextRemoteFrame;
+      this.nextRemoteFrame = undefined;
+      ready();
+    }
     const update = this.config.cpuPatches && session.packedScreenCapture && !message.refresh
       ? cpuFrameRegion(message.update, session.ready.width, session.ready.height) : undefined;
     const metadata: NativeScreenFrame = { requestId: session.requestId, sessionId: session.sessionId, slot: message.slot,
-      serial: message.serial, width: session.ready.width, height: session.ready.height,
-      timestamp: message.timestamp, refresh: message.refresh,
+      serial: outboundSerial, width: session.ready.width, height: session.ready.height,
+      timestamp: outboundTimestamp, refresh: message.refresh,
       ...(session.ready.pixelFormat === 'nv12' ? { pixelFormat: 'nv12' as const } : {}),
       ...(session.ready.storage === 'cpu' ? { storage: 'cpu' as const, colorSpace: session.ready.colorSpace! } : {}),
       ...(update ? { update } : {}) };
@@ -736,7 +868,7 @@ export class NativeScreenCaptureController {
       lease.referenceTimer = setTimeout(() => this.retire(session, 'capture_stalled', true), CAPTURE_STALL_TIMEOUT_MS);
       lease.referenceTimer.unref();
     }
-    if (!this.command(session, `imported ${metadata.slot} ${metadata.serial}\n`)) {
+    if (!this.command(session, `imported ${metadata.slot} ${session.slotHelperSerial[metadata.slot]}\n`)) {
       lease.transferSettled = true; this.releaseMain(session, lease); return;
     }
     lease.importAcknowledged = true;
@@ -805,7 +937,7 @@ export class NativeScreenCaptureController {
         if (Buffer.isBuffer(owned?.handle)) owned.handle.fill(0);
       }
     }
-    if (!this.command(session, `imported ${metadata.slot} ${metadata.serial}\n`)) return;
+    if (!this.command(session, `imported ${metadata.slot} ${session.slotHelperSerial[metadata.slot]}\n`)) return;
     this.frames++;
     if (metadata.refresh) this.refreshFrames++;
     lease.referenceTimer = setTimeout(() => this.retire(session, 'capture_stalled', true), CAPTURE_STALL_TIMEOUT_MS);
@@ -856,7 +988,7 @@ export class NativeScreenCaptureController {
     if (!session.active || session.closed || session.leases.get(lease.metadata.slot) !== lease || lease.credited ||
       !lease.importAcknowledged || !lease.transferComplete || !lease.mainReleased || !lease.permitSent || !lease.referencesReleased) return;
     lease.credited = true;
-    if (this.command(session, `released ${lease.metadata.slot} ${lease.metadata.serial}\n`)) session.leases.delete(lease.metadata.slot);
+    if (this.command(session, `released ${lease.metadata.slot} ${session.slotHelperSerial[lease.metadata.slot]}\n`)) session.leases.delete(lease.metadata.slot);
   }
 
   private command(session: Session, line: string): boolean {
@@ -871,6 +1003,9 @@ export class NativeScreenCaptureController {
   private retire(session: Session, reason: FailureCode, failed: boolean): void {
     if (!session.active) return;
     session.active = false;
+    session.secureFrameInFlight = false;
+    clearTimeout(session.secureFrameTimer); session.secureFrameTimer = undefined;
+    this.config.onSessionFormatChange?.(session.target, this.activeCaptureFormat(session.target));
     const releaseRendererActivity = session.releaseRendererActivity;
     session.releaseRendererActivity = undefined;
     releaseRendererActivity?.();

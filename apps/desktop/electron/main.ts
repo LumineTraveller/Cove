@@ -5,6 +5,7 @@ import {
   clipboard,
   dialog,
   Menu,
+  powerMonitor,
   session,
   desktopCapturer,
   globalShortcut,
@@ -49,6 +50,7 @@ import {
 import { LOCAL_SCREEN_EXIT_KEY, type RemoteKeyboardEvent } from "./remote-control-keys";
 import { RemoteShortcutCapture } from "./remote-shortcut-capture";
 import { isCoveDocument, previousCoveExited, RemoteAdministration, runLocalCoveAction } from './remote-administrator';
+import { UacPipeSessionBackend, UacServiceManager, type UacCaptureFormat } from './uac-service-client';
 import {
   ApplicationAudioCaptureController,
   listApplicationAudioSources,
@@ -116,11 +118,14 @@ const nativeExperimentalFrameSink = nativeAv1TextureInput &&
     ? nativeFrameSinkPreference : undefined;
 const isAnnotationFixBuild = buildFlavor === 'annotation-fix';
 const isMediaFixBuild = buildFlavor === 'media-fix';
-const isNetworkLabBuild = buildFlavor === 'network-lab' || isAnnotationFixBuild || isMediaFixBuild || isNativeCaptureLabBuild;
+const isNetworkLabBuild = buildFlavor === 'network-lab' || isAnnotationFixBuild || isMediaFixBuild ||
+  isNativeCaptureLabBuild;
 if (isNetworkLabBuild) {
+  const labName = isNativeCaptureLabBuild ? 'Cove Native Capture Lab'
+    : isMediaFixBuild ? 'Cove Media Fix' : isAnnotationFixBuild ? 'Cove Annotation Fix' : 'Cove Network Lab';
   const labUserDataPath = process.env.COVE_DESKTOP_DATA_DIR
     ? path.resolve(process.env.COVE_DESKTOP_DATA_DIR)
-    : path.join(app.getPath("appData"), isNativeCaptureLabBuild ? 'Cove Native Capture Lab' : isMediaFixBuild ? 'Cove Media Fix' : isAnnotationFixBuild ? 'Cove Annotation Fix' : "Cove Network Lab");
+    : path.join(app.getPath('appData'), labName);
   const labSessionDataPath = path.join(labUserDataPath, "session");
   mkdirSync(labSessionDataPath, { recursive: true });
   app.setPath("userData", labUserDataPath);
@@ -172,6 +177,16 @@ const nativeScreenCapture = new NativeScreenCaptureController({
   completion: nativeCompletionPreference === 'query' || nativeCompletionPreference === 'fence'
     ? nativeCompletionPreference : undefined,
   helperPath: nativeScreenHelper,
+  onSessionFormatChange: (target, format) => {
+    if (target === mainWindow?.webContents && format) {
+      remoteInputController.updateCaptureFormat({
+        width: format.width,
+        height: format.height,
+        pixelFormat: format.pixelFormat,
+        colorSpace: format.colorSpace ?? 'srgb',
+      });
+    }
+  },
 });
 app.on('child-process-gone', (_event, details) => {
   if (details.type === 'GPU') nativeScreenCapture.gpuProcessGone();
@@ -200,6 +215,28 @@ const screenAudioCapture = new ApplicationAudioCaptureController(
 const systemAudioCapture = new ApplicationAudioCaptureController(
   "cove:system-audio:chunk",
 );
+const uacServiceExecutable = () => app.isPackaged
+  ? path.join(process.resourcesPath, 'cove-uac-service.exe')
+  : path.join(app.getAppPath(), 'build', 'cove-uac-service.exe');
+
+function fallbackUacCaptureFormat(): UacCaptureFormat {
+  try {
+    const display = screen.getPrimaryDisplay();
+    const rawW = Math.round(display.size.width * display.scaleFactor);
+    const rawH = Math.round(display.size.height * display.scaleFactor);
+    const scale = Math.min(1, 1920 / Math.max(1, rawW), 1080 / Math.max(1, rawH));
+    const width = Math.max(2, Math.floor((rawW * scale) / 2) * 2);
+    const height = Math.max(2, Math.floor((rawH * scale) / 2) * 2);
+    return { width, height, pixelFormat: 'bgra', colorSpace: 'srgb' };
+  } catch {
+    return { width: 1280, height: 720, pixelFormat: 'bgra', colorSpace: 'srgb' };
+  }
+}
+
+let fallbackSecureFrameInFlight = false;
+let fallbackSecureFrameTimer: ReturnType<typeof setTimeout> | undefined;
+
+const uacBackend = new UacPipeSessionBackend();
 const remoteInputController = new RemoteInputController((reason) => {
   setRemoteStopShortcut(false);
   mainWindow?.webContents.send("cove:remote-control:emergency-stop", reason);
@@ -207,9 +244,108 @@ const remoteInputController = new RemoteInputController((reason) => {
   const owner = mainWindow;
   if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
     owner.webContents.send('cove:remote-control:mouse-mode', sessionId, relative);
+}, state => {
+  const owner = mainWindow;
+  if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
+    owner.webContents.send('cove:remote-control:desktop-state', state);
+}, ready => {
+  const owner = mainWindow;
+  if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
+    return nativeScreenCapture.waitForRemoteFrame(owner.webContents, ready);
+  return undefined;
+}, {
+  backend: uacBackend,
+  getCaptureFormat: () => {
+    const owner = mainWindow;
+    const active = owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()
+      ? nativeScreenCapture.activeCaptureFormat(owner.webContents) : null;
+    if (active) {
+      return {
+        width: active.width,
+        height: active.height,
+        pixelFormat: active.pixelFormat,
+        colorSpace: active.colorSpace ?? 'srgb',
+      };
+    }
+    return fallbackUacCaptureFormat();
+  },
+  onSecureDesktop: state => {
+    const owner = mainWindow;
+    if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()) {
+      owner.webContents.send('cove:remote-control:secure-desktop-state', state);
+    }
+  },
+  onSecureFrame: frame => {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
+    if (nativeScreenCapture.injectSecureDesktopFrame(owner.webContents, frame)) return;
+    // Fallback when screen share is using getDisplayMedia instead of native capture.
+    if (fallbackSecureFrameInFlight) return;
+    fallbackSecureFrameInFlight = true;
+    clearTimeout(fallbackSecureFrameTimer);
+    fallbackSecureFrameTimer = setTimeout(() => {
+      fallbackSecureFrameInFlight = false;
+      fallbackSecureFrameTimer = undefined;
+    }, 1000);
+    fallbackSecureFrameTimer.unref?.();
+    const copy = new ArrayBuffer(frame.data.byteLength);
+    new Uint8Array(copy).set(frame.data);
+    try {
+      owner.webContents.send('cove:remote-control:secure-frame', {
+        width: frame.width,
+        height: frame.height,
+        pixelFormat: frame.pixelFormat,
+        colorSpace: frame.colorSpace ?? 'srgb',
+        timestamp: frame.timestamp,
+      }, copy);
+    } catch {
+      fallbackSecureFrameInFlight = false;
+      clearTimeout(fallbackSecureFrameTimer);
+      fallbackSecureFrameTimer = undefined;
+    }
+  },
 });
 let remoteActivationGeneration = 0;
 const remoteStopShortcut = "Control+Alt+Shift+X";
+const uacServiceManager = new UacServiceManager({
+  supported: process.platform === 'win32' && process.arch === 'x64',
+  executablePath: uacServiceExecutable,
+  coveExecutablePath: () => process.execPath,
+  controlled: () => remoteInputController.active,
+  waitForStop: () => remoteInputController.waitForStop(),
+  updating: () => !!integrityController?.isBusy() || isUpdateBusy(updaterController?.getState().status ?? 'idle'),
+  confirmInstall: async update => {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed() || !owner.isFocused()) return false;
+    const choice = await dialog.showMessageBox(owner, {
+      type: 'info',
+      title: 'Cove UAC 安全桌面远控服务',
+      message: update ? '更新并重新授权 Cove UAC 安全桌面服务？' : '启用 Cove 原生 UAC 安全桌面远控服务？',
+      detail: '该服务完全由 Cove 内置，不依赖任何第三方远控工具。\n\n• 不会关闭 Windows UAC 或安全桌面。\n• 仅在你于远控审批弹窗中明确勾选允许时，对本次会话的指定控制者生效。\n• 控制者需亲自选择每次提示的「是」或「否」，绝不自动批准。\n• 在普通桌面与 UAC 安全桌面中均可按 Ctrl + Alt + Shift + X 立即终止，并可随时在设置中停用卸载。',
+      buttons: ['取消', update ? '更新服务' : '启用服务'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    return choice.response === 1 && mainWindow === owner && !owner.isDestroyed();
+  },
+  confirmUninstall: async () => {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed() || !owner.isFocused()) return false;
+    const choice = await dialog.showMessageBox(owner, {
+      type: 'warning',
+      title: '停用 Cove UAC 安全桌面服务',
+      message: '停用并卸载 Cove UAC 安全桌面服务？',
+      detail: '卸载后，远控将无法显示或操作 Windows UAC 提示（遇到 UAC 时会自动暂停远控）。你可以随时重新启用。',
+      buttons: ['取消', '停用并卸载'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    return choice.response === 1 && mainWindow === owner && !owner.isDestroyed();
+  },
+  suspendInstall: () => updaterController?.suppressInstallOnQuit() ?? (() => undefined),
+});
 const remoteAdministration = new RemoteAdministration({
   supported: app.isPackaged && process.platform === 'win32' &&
     path.basename(process.execPath).toLowerCase() === 'cove.exe' &&
@@ -237,8 +373,12 @@ function setRemoteStopShortcut(enabled: boolean): boolean {
   globalShortcut.unregister(remoteStopShortcut);
   if (!enabled) return true;
   return globalShortcut.register(remoteStopShortcut, () => {
+    ++remoteActivationGeneration;
     remoteInputController.stop();
-    mainWindow?.webContents.send("cove:remote-control:emergency-stop");
+    setRemoteStopShortcut(false);
+    const owner = mainWindow;
+    if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
+      owner.webContents.send("cove:remote-control:emergency-stop");
   });
 }
 
@@ -546,6 +686,19 @@ app.whenReady().then(async () => {
         event.senderFrame === mainWindow?.webContents.mainFrame)
       nativeScreenCapture.acknowledgeGpuFrame(event.sender, event.senderFrame, metadata);
   });
+  ipcMain.on('cove:native-screen:secure-frame-done', (event, metadata) => {
+    if (event.sender === mainWindow?.webContents && !event.sender.isDestroyed() &&
+        event.senderFrame === mainWindow?.webContents.mainFrame)
+      nativeScreenCapture.acknowledgeSecureFrame(event.sender, metadata);
+  });
+  ipcMain.on('cove:remote-control:secure-frame-done', (event) => {
+    if (event.sender === mainWindow?.webContents && !event.sender.isDestroyed() &&
+        event.senderFrame === mainWindow?.webContents.mainFrame) {
+      fallbackSecureFrameInFlight = false;
+      clearTimeout(fallbackSecureFrameTimer);
+      fallbackSecureFrameTimer = undefined;
+    }
+  });
   const unavailableIntegrityState: InstallationIntegrityState = {
     status: 'disabled', version: app.getVersion(), platform: process.platform, arch: process.arch,
     message: '安装完整性服务尚未就绪。',
@@ -704,12 +857,40 @@ app.whenReady().then(async () => {
   const trustedRemoteFrame = (event: Electron.IpcMainInvokeEvent) =>
     !!mainWindow && !mainWindow.isDestroyed() && !event.sender.isDestroyed() && integritySender(event) &&
     (isDev || isCoveDocument(event.senderFrame?.url ?? '', path.join(__dirname, '../dist/index.html')));
+  const stopOnPowerEvent = () => {
+    if (remoteInputController.usesUacControl) {
+      ++remoteActivationGeneration;
+      remoteInputController.stop();
+      setRemoteStopShortcut(false);
+      const owner = mainWindow;
+      if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed())
+        owner.webContents.send('cove:remote-control:emergency-stop', '系统已锁定或挂起，UAC 远程控制已自动结束。');
+    }
+  };
+  powerMonitor.on('lock-screen', stopOnPowerEvent);
+  powerMonitor.on('suspend', stopOnPowerEvent);
   // An ordered IPC round trip after the video gains focus.
   // Chromium's permission request otherwise races the keyboard-capture IPC.
   ipcMain.handle('cove:remote-control:game-mouse-ready', event =>
     trustedRemoteFrame(event) && !!mainWindow && mainWindow.isFocused() && remoteKeyboardWindows.has(mainWindow));
   ipcMain.handle('cove:remote-control:windows-access', (event, ...args: unknown[]) =>
     trustedRemoteFrame(event) && !args.length ? remoteAdministration.access() : 'unsupported');
+  ipcMain.handle('cove:remote-control:uac-service-status', (event, ...args: unknown[]) =>
+    trustedRemoteFrame(event) && !args.length
+      ? uacServiceManager.status()
+      : { supported: false, binaryAvailable: false, installed: false, running: false, pipeReady: false, needsUpdate: false, exeAuthorized: false, ready: false });
+  ipcMain.handle('cove:remote-control:uac-service-install', (event, ...args: unknown[]) => {
+    const owner = mainWindow;
+    if (args.length || !owner || !trustedRemoteFrame(event) || !owner.isFocused())
+      return { ok: false, reason: '请在本机的 Cove 窗口中操作。' };
+    return uacServiceManager.install(() => owner === mainWindow && trustedRemoteFrame(event));
+  });
+  ipcMain.handle('cove:remote-control:uac-service-uninstall', (event, ...args: unknown[]) => {
+    const owner = mainWindow;
+    if (args.length || !owner || !trustedRemoteFrame(event) || !owner.isFocused())
+      return { ok: false, reason: '请在本机的 Cove 窗口中操作。' };
+    return uacServiceManager.uninstall(() => owner === mainWindow && trustedRemoteFrame(event));
+  });
   ipcMain.handle('cove:remote-control:reopen-as-administrator', (event, ...args: unknown[]) => {
     const owner = mainWindow;
     if (args.length || !owner || !trustedRemoteFrame(event) || !owner.isFocused())
@@ -732,15 +913,17 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle(
     "cove:remote-control:set-active",
-    async (event, sessionId: unknown, desktopInput?: unknown): Promise<RemoteControlActivation> => {
+    async (event, sessionId: unknown, desktopInput?: unknown, desktopSync?: unknown, uacControl?: unknown): Promise<RemoteControlActivation> => {
       if (
         !trustedRemoteFrame(event) ||
         (desktopInput !== undefined && desktopInput !== 1) ||
+        (desktopSync !== undefined && (desktopSync !== 1 || desktopInput !== 1)) ||
+        (uacControl !== undefined && (uacControl !== 1 || desktopInput !== 1)) ||
         (sessionId !== null && typeof sessionId !== "string")
       )
         return { ok: false, reason: "远程控制请求无效。" };
-      if (sessionId !== null && remoteAdministration.busy)
-        return { ok: false, reason: '正在切换管理员权限，请稍后重新申请远控。' };
+      if (sessionId !== null && (remoteAdministration.busy || uacServiceManager.busy))
+        return { ok: false, reason: '正在切换 Windows 权限服务，请稍后重新申请远控。' };
       const generation = ++remoteActivationGeneration;
       if (!setRemoteStopShortcut(sessionId !== null)) {
         remoteInputController.stop();
@@ -752,12 +935,14 @@ app.whenReady().then(async () => {
         console.error(`[remote-control] ${reason}`);
         return { ok: false, reason };
       }
-      const enabled = await remoteInputController.setActive(sessionId, desktopInput);
+      const enabled = await remoteInputController.setActive(sessionId, desktopInput, desktopSync, uacControl);
       if (generation !== remoteActivationGeneration)
         return { ok: false, reason: "远程控制状态已被新的请求取代。" };
       if (!enabled) {
         setRemoteStopShortcut(false);
-        const reason = "本机远程输入组件不可用，控制已终止。";
+        const reason = uacControl === 1
+          ? "Cove UAC 安全桌面服务不可用，请确认服务已启用并运行。"
+          : "本机远程输入组件不可用，控制已终止。";
         console.error(`[remote-control] ${reason}`);
         return { ok: false, reason };
       }

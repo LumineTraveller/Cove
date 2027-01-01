@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { REMOTE_BUTTON_MASK, type RemoteMousePosition } from '@cove/client-core';
-import { MonitorPlay } from '@phosphor-icons/react';
+import { CircleNotch, MonitorPlay, PauseCircle } from '@phosphor-icons/react';
+import type { RemoteDesktopWait } from '../../remote-control/remoteControlSession';
+import { observeRestoredDesktop } from './screenVideoReadiness';
 import { bindScreenVideo, type ScreenVideoSizeListener, type ScreenVideoStatus } from './screenVideoPlayback';
 import { bindFramePresentation } from '../diagnostics/framePresentation';
 import type { ScreenPresentation } from './useScreenPresentation';
@@ -81,6 +83,8 @@ export function RemoteScreenVideo({
   stream,
   displayed,
   controlling,
+  desktopWait,
+  onStopRemote,
   relativeMouse = false,
   touchTarget = false,
   textInput = false,
@@ -91,6 +95,8 @@ export function RemoteScreenVideo({
   stream: MediaStream;
   displayed?: ScreenPresentation;
   controlling: boolean;
+  desktopWait?: RemoteDesktopWait | null;
+  onStopRemote?: () => void;
   relativeMouse?: boolean;
   touchTarget?: boolean;
   textInput?: boolean;
@@ -133,7 +139,12 @@ export function RemoteScreenVideo({
     return bindFramePresentation(layerRef.current, stream, layer);
   }, [stream, layer, showingLayer, diagnosticsEnabled]);
   const ready = showingLayer || nativeReady;
-  const canControl = controlling && ready;
+  const canControl = controlling && ready && !desktopWait;
+  useLayoutEffect(() => {
+    if (!controlling || !ready || desktopWait?.phase !== 'restoring') return;
+    const video = showingLayer ? layerRef.current : videoRef.current;
+    if (video) return observeRestoredDesktop(video, showingLayer ? layer : stream, desktopWait.onPresented);
+  }, [controlling, ready, desktopWait, showingLayer, layer, stream, videoRef]);
   const inputSender = useMemo(() =>
     new RemotePointerSender(touchTarget ? phoneInputSink(onInput) : onInput), [onInput, touchTarget]);
   const keyboardSender = useMemo(() => new RemoteKeyboardSender(input => inputSender.send(input)), [inputSender]);
@@ -274,10 +285,17 @@ export function RemoteScreenVideo({
     surface.addEventListener('wheel', onWheel, { passive: false });
     return () => surface.removeEventListener('wheel', onWheel);
   }, [canControl, inputSender, point]);
+  const wasWaiting = useRef(false);
   useEffect(() => {
-    if (canControl && document.hasFocus())
+    if (desktopWait) { wasWaiting.current = true; return; }
+    if (!canControl) return;
+    const resuming = wasWaiting.current;
+    wasWaiting.current = false;
+    // Keep the user's chat box, settings, or another window focused if they
+    // moved there during the pause. Existing video focus is already captured.
+    if (document.hasFocus() && (!resuming || document.activeElement === document.body))
       (ime ? editorRef.current : surfaceRef.current)?.focus({ preventScroll: true });
-  }, [canControl, ime]);
+  }, [canControl, ime, desktopWait]);
   return (
     <div
       ref={surfaceRef}
@@ -366,8 +384,24 @@ export function RemoteScreenVideo({
       {ime && <textarea ref={editorRef} className="phone-remote-editor"
         aria-label="向受控手机输入文字" autoComplete="off" autoCorrect="off"
         spellCheck={false} rows={1} wrap="off" />}
-      {hint && <div role="status" className="remote-mouse-notice">按 F11 释放鼠标</div>}
-      {!ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
+      {hint && !desktopWait && <div role="status" className="remote-mouse-notice">按 F11 释放鼠标</div>}
+      {desktopWait ? (
+        <div className="remote-desktop-wait">
+          <div role="status" aria-atomic="true">
+            {desktopWait.phase === 'paused' ? <>
+              <PauseCircle size={36} aria-hidden="true" />
+              <strong>远控已暂停</strong>
+              <span>等待对方在本机处理 Windows 提示或解锁电脑</span>
+            </> : <>
+              <CircleNotch size={36} aria-hidden="true" className="remote-desktop-spinner" />
+              <strong>正在恢复画面</strong>
+              <span>{failed ? '共享画面暂时无法播放' : '画面更新后将自动继续远控'}</span>
+            </>}
+          </div>
+          {failed && desktopWait.phase === 'restoring' && <button type="button" onClick={retry}>重试播放</button>}
+          {onStopRemote && <button type="button" onClick={onStopRemote}>停止远控</button>}
+        </div>
+      ) : !ready && <ScreenVideoLoading failed={failed} onRetry={retry} />}
     </div>
   );
 }

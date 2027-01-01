@@ -58,13 +58,109 @@ function harness(t: TestContext) {
     setTimeout, clearTimeout,
   });
   const modes: [string, boolean][] = [];
+  const states: remoteInput.RemoteDesktopState[] = [];
+  const captures = new Set<() => void>();
   const controller = new module.exports.RemoteInputController(reason => failures.push(reason),
-    (id, relative) => modes.push([id, relative]));
+    (id, relative) => modes.push([id, relative]), state => states.push(state), ready => {
+      captures.add(ready);
+      return () => captures.delete(ready);
+    });
   t.after(() => { controller.stop(); children.forEach(proc => proc.close()); });
-  return { controller, children, failures, modes };
+  return { controller, children, failures, modes, states, captures, capture() {
+    const callbacks = [...captures]; captures.clear(); callbacks.forEach(fn => fn());
+  } };
 }
 
 const key = { type: 'key' as const, code: 'KeyA', down: true };
+
+test('stop during a desktop transition cannot be undone by a late frame, resume or old helper', async t => {
+  const h = harness(t);
+  const id = 'session-one';
+  const ready = h.controller.setActive(id, 1, 1);
+  const proc = h.children[0];
+  proc.ready();
+  assert.ok(await ready);
+  proc.stdout.emit('data', Buffer.from('{"desktopPaused":true}\n{"desktopPaused":false}\n'));
+  const [lateFrame] = [...h.captures];
+  assert.ok(lateFrame);
+  h.controller.stop();
+  h.controller.stop();
+  assert.equal(h.controller.active, false);
+  assert.equal(h.captures.size, 0);
+  lateFrame();
+  proc.ack(1);
+  assert.equal(h.controller.send(id, { type: 'held', keys: [], buttons: 0, desktopResume: 1 }), false);
+  assert.equal(h.controller.send(id, key), false);
+  assert.deepEqual(proc.writes, [{ type: 'stop' }]);
+  assert.deepEqual(h.states.map(state => state.phase), ['paused']);
+  const fresh = h.controller.setActive('session-two', 1, 1);
+  h.children[1].ready();
+  proc.close();
+  assert.ok(await fresh);
+  lateFrame();
+  proc.stdout.emit('data', Buffer.from('{"error":true}\n'));
+  assert.equal(h.controller.send(id, key), false);
+  assert.equal(h.controller.send('session-two', key), true);
+  assert.deepEqual(h.children[1].writes, [{ ...key, seq: 1 }]);
+  assert.deepEqual(h.failures, []);
+});
+
+test('synchronized recovery waits for local capture and the matching presented cycle, without a relative jump', async t => {
+  const h = harness(t);
+  const id = 'session-one';
+  const ready = h.controller.setActive(id, 1, 1);
+  const proc = h.children[0];
+  const change = (desktopPaused: boolean) => proc.stdout.emit('data', Buffer.from(JSON.stringify({ desktopPaused }) + '\n'));
+  const send = (value: remoteInput.RemoteControlInput) => assert.equal(h.controller.send(id, value), true);
+  const resume = (desktopResume: number) => send({ type: 'held', keys: [], buttons: 0, desktopResume });
+  const move = { type: 'pointer', relative: 1, x: 1200, y: -100 } as const;
+  proc.ready();
+  assert.ok(await ready);
+  send(move);
+  proc.ack(1);
+  send(key);
+  send({ ...key, code: 'KeyB' });
+  change(true);
+  proc.ack(2);
+  change(true);
+  resume(1);
+  send(move);
+  t.mock.timers.tick(30_000);
+  change(false);
+  send(key);
+  assert.equal(h.captures.size, 1);
+  change(true);
+  assert.equal(h.captures.size, 0);
+  h.capture();
+  change(false);
+  resume(1);
+  send(key);
+  h.capture();
+  send(key);
+  change(true);
+  change(false);
+  h.capture();
+  resume(1);
+  send(move);
+  assert.equal(proc.writes.length, 2);
+  resume(2);
+  send({ ...move, x: 5, y: 2 });
+  proc.ack(3);
+  send(key);
+  proc.ack(4);
+  assert.deepEqual(proc.writes, [{ ...move, seq: 1 }, { ...key, seq: 2 }, { ...move, x: 5, y: 2, seq: 3 }, { ...key, seq: 4 }]);
+  assert.deepEqual(h.states.map(s => [s.sessionId, s.cycle, s.phase]), [
+    [id, 1, 'paused'], [id, 1, 'restoring'], [id, 2, 'paused'], [id, 2, 'restoring'],
+  ]);
+  change(true);
+  change(false);
+  h.controller.stop();
+  assert.equal(h.captures.size, 0);
+  h.capture();
+  assert.equal(h.states.length, 5);
+  assert.equal(h.controller.send(id, key), false);
+  assert.deepEqual(h.failures, []);
+});
 
 test('a stalled, retired or blurred foreground checker cannot leave a press alive or release its successor', t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });

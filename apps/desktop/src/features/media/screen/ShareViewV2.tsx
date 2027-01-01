@@ -6,6 +6,7 @@ import { useScreenPictureInPicture } from './useScreenPictureInPicture';
 import { useScreenPresentation } from './useScreenPresentation';
 import { diagnosticPacketLoss } from '../diagnostics/mediaDiagnostics';
 import { type RemoteControlInput } from '../../remote-control/remoteControl';
+import type { RemoteDesktopWait } from '../../remote-control/remoteControlSession';
 import { RemoteScreenVideo, LocalScreenVideo } from './ScreenVideo';
 import type { ScreenVideoSizeListener } from './screenVideoPlayback';
 import { DiagnosticsOverlayV2 } from '../diagnostics/DiagnosticsOverlayV2';
@@ -35,12 +36,15 @@ export function ShareViewV2({
   debug: boolean;
   onToggleDebug: () => void;
   remoteControl: {
+    desktopWait?: RemoteDesktopWait | null;
     inputTransport?: 'QUIC' | 'Socket.IO';
     phone?: boolean;
     relativeMouse?: boolean;
     textInput?: boolean;
     state: 'available' | 'pending' | 'active' | 'unsupported';
     sharerActive?: boolean;
+    uacActive?: boolean;
+    secureDesktop?: boolean;
     controllerName?: string;
     cooldownSeconds?: number;
   };
@@ -59,10 +63,11 @@ export function ShareViewV2({
   const pictureInPicture = useScreenPictureInPicture(videoHostRef, remote?.stream ?? null);
   const floating = pictureInPicture.active || pictureInPicture.pending;
   const publication = remote ? rtc.availableScreens.find(screen => screen.socketId === remote.socketId) : undefined;
+  const coveInput = remoteControl.state === 'active';
   const displayed = useScreenPresentation(remote, {
     floating,
-    smooth: publication?.smoothPlayback === true && !publication.remoteControlActive && remoteControl.state !== 'active',
-    controlling: publication?.remoteControlActive === true || remoteControl.state === 'active',
+    smooth: publication?.smoothPlayback === true && !publication.remoteControlActive && !coveInput,
+    controlling: publication?.remoteControlActive === true || coveInput,
     expectsAudio: Boolean(publication?.audioProducerId),
   });
   const displayedSelf = local && !remote;
@@ -116,7 +121,9 @@ export function ShareViewV2({
               stream={remote.stream}
               displayed={displayed}
               diagnosticsEnabled={rtc.statsEnabled}
-              controlling={remoteControl.state === 'active' && !annotations.localActive && !floating}
+              controlling={coveInput && (!annotations.localActive || annotations.tool === 'cursor') && !floating}
+              desktopWait={remoteControl.desktopWait?.sharerSocketId === remote.socketId ? remoteControl.desktopWait : null}
+              onStopRemote={onStopRemote}
               touchTarget={remoteControl.phone}
               relativeMouse={remoteControl.relativeMouse}
               textInput={remoteControl.textInput}
@@ -133,7 +140,7 @@ export function ShareViewV2({
           )}
           {displayedSelf && window.coveAnnotationOverlay?.setInputActive
             ? annotations.localActive && <p className="annotation-owner-status" role="status">
-                已进入共享屏幕绘画；窗口共享时请切到被共享窗口。Esc 退出。
+                已开启共享屏幕绘画。共享窗口时请切回该窗口。按 Ctrl+Alt+Shift+A 退出。
                 <button onClick={annotations.exit}>退出绘画</button>
               </p>
             : !floating && <ScreenAnnotationLayer annotations={annotations} self={displayedSelf} videoHostRef={videoHostRef}
@@ -189,11 +196,19 @@ export function ShareViewV2({
             </div>
           </div>
         )}
+        {coveInput && remoteControl.secureDesktop && (
+          <div className="remote-secure-desktop-pill" role="status">
+            正在显示 Windows UAC 安全桌面 · 请亲手选择「是」或「否」
+          </div>
+        )}
         {remoteControl.sharerActive && (
           <div className="remote-control-banner">
             <b>
               <MousePointer2 size={14} />
-              {remoteControl.controllerName ?? '成员'} 正在控制你的屏幕
+              {remoteControl.controllerName ?? '成员'}{' '}
+              {remoteControl.uacActive
+                ? '正在控制你的屏幕（已授权本次 UAC 提示操作）'
+                : '正在控制你的屏幕'}
             </b>
             <button onClick={onStopRemote}>停止控制</button>
           </div>

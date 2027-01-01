@@ -22,6 +22,7 @@ import type { ApplicationAudioSource } from '../media/application-audio/applicat
 import {
   RemoteControlLifecycle,
   type RemoteControlSession,
+  type RemoteDesktopWait,
 } from '../remote-control/remoteControlSession';
 import type { AppTheme } from '../settings/theme';
 import {
@@ -159,6 +160,8 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
   const [pendingRemoteRequestId, setPendingRemoteRequestId] = useState<string | null>(null);
   const [remoteRequestCooldownSeconds, setRemoteRequestCooldownSeconds] = useState(0);
   const [remoteSession, setRemoteSession] = useState<RemoteControlSession | null>(null);
+  const [remoteDesktopWait, setRemoteDesktopWait] = useState<RemoteDesktopWait | null>(null);
+  const [remoteSecureDesktop, setRemoteSecureDesktop] = useState(false);
   const [remoteInputTransport, setRemoteInputTransport] = useState<'QUIC' | 'Socket.IO'>('Socket.IO');
   const [remoteRelativeMouse, setRemoteRelativeMouse] = useState(false);
   const [remoteNotice, setRemoteNotice] = useState('');
@@ -248,6 +251,10 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
   useEffect(() => {
     roomSyncedRef.current = roomSynced;
   }, [roomSynced]);
+  useEffect(() => {
+    if (remoteSession?.role === 'controller' && remoteSession.sharerSocketId &&
+        remoteSession.sharerSocketId !== rtc.watchingScreenPeerId) remoteLifecycleRef.current?.stop();
+  }, [remoteSession, rtc.watchingScreenPeerId]);
   useEffect(() => {
     // Remote-control messages are meaningful only while a share is visible.
     // Clear the transient state as soon as both local and remote media leave
@@ -641,6 +648,8 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       serverURL: socketServerURL,
       onInputTransport: setRemoteInputTransport,
       onMouseMode: setRemoteRelativeMouse,
+      onDesktopWait: setRemoteDesktopWait,
+      onSecureDesktop: setRemoteSecureDesktop,
       onPlaybackPeer: rtc.setScreenRemoteControl,
       onSession: (session) => {
         setRemoteSession(session);
@@ -652,7 +661,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
     });
     remoteLifecycleRef.current = lifecycle;
     const onRequested = (request: RemoteControlRequest) => {
-      if (request.roomId !== roomId) return;
+      if (request?.roomId !== roomId) return;
       setPendingRemote(request);
       // 审批界面必须立刻可见：窗口在后台/被遮挡时也要拉到最前。
       void window.coveWindow?.focus();
@@ -666,12 +675,12 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       accepted: boolean;
       error?: string;
     }) => {
+      if (!accepted) lifecycle.cancelExpectedStart();
       setPendingRemoteRequest(false);
       setPendingRemoteRequestId((current) =>
         !requestId || current === requestId ? null : current,
       );
       if (!accepted) {
-        lifecycle.cancelExpectedStart();
         setRemoteNotice(error ?? '远程控制请求未获批准');
       }
     };
@@ -831,6 +840,10 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
         },
       );
   };
+  const openUacSettings = () => {
+    setGlobalSettingsPage('remote-uac');
+    setGlobalSettings(true);
+  };
   const requestRemote = () => {
     const target = rtc.remoteScreen?.socketId;
     if (!target || !roomId || pendingRemoteRequest) return;
@@ -839,7 +852,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       return;
     }
     const lifecycle = remoteLifecycleRef.current;
-    if (!lifecycle?.expectStart('controller', target)) return;
+    if (!lifecycle || !lifecycle.expectStart('controller', target)) return;
     setRemoteNotice('');
     setPendingRemoteRequest(true);
     setRemoteRequestCooldownSeconds(REMOTE_CONTROL_REQUEST_COOLDOWN_SECONDS);
@@ -847,7 +860,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
       .timeout(5000)
       .emit(
         'remote-control:request',
-        { roomId, sharerSocketId: target, desktopInput: 1 },
+        { roomId, sharerSocketId: target, desktopInput: 1, desktopSync: 1 },
         (error: Error | null, response?: { ok?: boolean; requestId?: string; error?: string }) => {
           if (remoteLifecycleRef.current !== lifecycle) return;
           if (error || !response?.ok) {
@@ -859,10 +872,14 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
         },
       );
   };
-  const respondRemote = (accepted: boolean) => {
+  const respondRemote = (accepted: boolean, allowUac = false) => {
     if (!pendingRemote) return;
     if (accepted) {
-      if (!remoteLifecycleRef.current?.expectStart('sharer', pendingRemote)) {
+      const uacControl = allowUac ? (1 as const) : undefined;
+      if (!remoteLifecycleRef.current?.expectStart('sharer', {
+        ...pendingRemote,
+        ...(uacControl ? { uacControl } : {}),
+      })) {
         setPendingRemote(null);
         setRemoteNotice('连接已断开，远程控制未启动');
         return;
@@ -872,6 +889,8 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
         accepted: true,
         nativeTouch: 1,
         desktopInput: 1,
+        desktopSync: window.coveRemoteControl?.onDesktopState ? 1 : undefined,
+        ...(uacControl ? { uacControl } : {}),
       });
       setPendingRemote(null);
       return;
@@ -1004,6 +1023,8 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
     retryJoin,
     rtc,
     remoteSession,
+    remoteDesktopWait,
+    remoteSecureDesktop,
     remoteInputTransport,
     remoteRelativeMouse,
     pendingRemoteRequest,
@@ -1039,6 +1060,7 @@ export function useRoomController({ profile, accountId, serverURL, sessionReady,
     remoteRequestCooldownSeconds,
     sendRemoteInput,
     requestRemote,
+    openUacSettings,
     stopRemote,
     diagnosticsCompact,
     setDiagnosticsCompact,

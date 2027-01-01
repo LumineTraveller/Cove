@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postcss from 'postcss';
-import { observeScreenVideoFrame } from '../src/features/media/screen/screenVideoReadiness';
+import { observeRestoredDesktop, observeScreenVideoFrame } from '../src/features/media/screen/screenVideoReadiness';
 import { bindScreenVideo } from '../src/features/media/screen/screenVideoPlayback';
 import { LocalScreenVideo, RemoteScreenVideo } from '../src/features/media/screen/ScreenVideo';
 import { initialShareLayout, shareLayoutReducer } from '../src/features/rooms/useShareLayout';
@@ -59,6 +59,72 @@ function installDocument(t: any) {
   });
   return { clicks, click: () => target.dispatchEvent(new Event('click')) };
 }
+
+test('only a fresh visible frame from the selected desktop can restore remote control', t => {
+  installDocument(t);
+  t.mock.method(performance, 'now', () => 100);
+  const track = { readyState: 'live', muted: false };
+  const stream = { getVideoTracks: () => [track] } as unknown as MediaStream;
+  const video = Object.assign(new FakeVideo(), { isConnected: true, srcObject: stream, paused: false });
+  video.frame();
+  let restored = 0;
+  const frame = (time = 101, receiveTime?: number) => {
+    const callback = [...video.callbacks.values()][0];
+    video.callbacks.clear();
+    (callback as any)(time, { presentationTime: time, receiveTime });
+  };
+  const cancel = observeRestoredDesktop(video.element(), stream, () => { restored++; });
+  frame(99);
+  frame(110, 80);
+  track.muted = true;
+  frame();
+  track.muted = false;
+  video.srcObject = {} as MediaStream;
+  frame();
+  video.srcObject = stream;
+  (document as any).hidden = true;
+  frame();
+  (document as any).hidden = false;
+  assert.equal(restored, 0);
+  frame();
+  assert.equal(restored, 1);
+  assert.equal(video.callbacks.size, 0);
+  cancel();
+  const stop = observeRestoredDesktop(video.element(), stream, () => { restored++; });
+  const stale = [...video.callbacks.values()][0];
+  stop();
+  stale();
+  assert.equal(restored, 1);
+  assert.equal(video.callbacks.size, 0);
+});
+
+test('fallback requires an additional non-dropped frame and the wait UI retains an exit', t => {
+  installDocument(t);
+  let total = 50, dropped = 2, resumed = false;
+  const stream = { id: 'stream', getVideoTracks: () => [{ readyState: 'live' }] } as unknown as MediaStream;
+  const video = new FakeVideo();
+  Object.assign(video, { isConnected: true, srcObject: stream, paused: false, requestVideoFrameCallback: undefined,
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: dropped }) });
+  video.frame();
+  const cancel = observeRestoredDesktop(video.element(), stream, () => { resumed = true; });
+  total++; dropped++;
+  video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(resumed, false);
+  total++;
+  video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(resumed, true);
+  cancel();
+  for (const phase of ['paused', 'restoring'] as const) {
+    const desktopWait = { cycle: 1, phase, sessionId: 'one', sharerSocketId: 'sharer', onPresented() {} };
+    const html = renderToString(React.createElement(RemoteScreenVideo, {
+      stream, controlling: true, desktopWait, onInput() {}, onStopRemote() {},
+    }));
+    assert.match(html, phase === 'paused' ? /远控已暂停/ : /正在恢复画面/);
+    assert.match(html, /停止远控/);
+    assert.match(html, /<video/);
+    assert.doesNotMatch(html, /正在准备共享画面|remote-video-surface controlling/);
+  }
+});
 
 test('share mode starts at full layout with chat closed and no transition', () => {
   const normal = initialShareLayout(false);

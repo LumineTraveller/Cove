@@ -9,6 +9,7 @@ import {
   Info,
   CircleNotch as LoaderCircle,
   Radio,
+  ShieldCheck,
   Moon,
   Sun,
   Trash,
@@ -27,8 +28,9 @@ import { pickAboutQuote, type AboutQuote } from '../aboutQuotes';
 import { getServerDownloadUrl, SERVER_DOWNLOAD_LINKS_ENABLED } from '../../updates/serverUpdateUrl';
 import { VolumeControl } from '../../media/components/VolumeControl';
 import { openExternalLink } from '../../chat/ChatPanelV2';
+import { UacServiceSettingsCard } from '../../remote-control/WindowsAccess';
 
-export type GlobalSettingsPage = 'audio' | 'account' | 'update' | 'about';
+export type GlobalSettingsPage = 'audio' | 'account' | 'remote-uac' | 'update' | 'about';
 
 export function GlobalSettingsV2({
   profile,
@@ -135,6 +137,9 @@ export function GlobalSettingsV2({
     ['update', <DownloadSimple size={19} />, '检查更新'],
     ['about', <Info size={19} />, '关于应用'],
   ];
+  if (window.coveRemoteControl?.supported) {
+    nav.splice(2, 0, ['remote-uac', <ShieldCheck size={19} />, '远程协助与 UAC']);
+  }
   return (
     <div
       className="modal-scrim"
@@ -300,6 +305,11 @@ export function GlobalSettingsV2({
                   onChange={(event) => rtc.setScreenCompatibilityMode(event.target.checked)}
                 />
               </label>
+            </div>
+          )}
+          {page === 'remote-uac' && (
+            <div className="settings-page uac-remote-settings-page">
+              <UacServiceSettingsCard />
             </div>
           )}
           {page === 'account' && (

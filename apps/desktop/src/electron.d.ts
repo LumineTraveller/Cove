@@ -1,7 +1,15 @@
-import type { CoveReopenResult, CoveWindowsAccess, RemoteControlActivation } from '../electron/remote-control-activation';
+import type {
+  CoveReopenResult,
+  CoveUacServiceActionResult,
+  CoveUacServiceStatus,
+  CoveWindowsAccess,
+  RemoteControlActivation,
+  RemoteSecureDesktopState,
+} from '../electron/remote-control-activation';
 import type { RemoteKeyboardEvent, RemoteShortcutEvent } from '../electron/remote-control-keys';
 import type { ApplicationAudioSource } from './features/media/application-audio/applicationAudio';
 import type { RemoteControlInput } from './features/remote-control/remoteControl';
+import type { RemoteDesktopState } from '@cove/client-core';
 import type { UpdateState } from './features/updates/update';
 import type { UpdateSettings, UpdateSettingsResult } from '../electron/update-settings-types';
 import type { AnnotationOverlayFrame } from '../electron/annotation-overlay-state';
@@ -76,7 +84,13 @@ interface CoveRemoteControlApi {
   supported: boolean;
   getWindowsAccess?(): Promise<CoveWindowsAccess>;
   reopenAsAdministrator?(): Promise<CoveReopenResult>;
-  setActive(sessionId: string | null, desktopInput?: 1): Promise<RemoteControlActivation>;
+  getUacServiceStatus?(): Promise<CoveUacServiceStatus>;
+  installUacService?(): Promise<CoveUacServiceActionResult>;
+  uninstallUacService?(): Promise<CoveUacServiceActionResult>;
+  setActive(sessionId: string | null, desktopInput?: 1, desktopSync?: 1, uacControl?: 1): Promise<RemoteControlActivation>;
+  onDesktopState?(listener: (state: RemoteDesktopState) => void): () => void;
+  onSecureDesktopState?(listener: (state: RemoteSecureDesktopState) => void): () => void;
+  onSecureDesktopFrame?(listener: (frame: VideoFrame, metadata: { width: number; height: number; timestamp: number }) => Promise<void>): () => void;
   sendInput(sessionId: string, input: RemoteControlInput): Promise<boolean>;
   onEmergencyStop(listener: (reason?: string) => void): () => void;
   setKeyboardCapture?(active: boolean, desktop?: boolean): void;

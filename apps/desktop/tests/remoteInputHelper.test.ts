@@ -581,7 +581,14 @@ test('native warmup injects nothing; a stubbed OS boundary preserves drag, wheel
       const guard = setTimeout(() => lease.kill(), 5500);
       const ended = once(lease,'exit');
       const reader = createInterface({input:lease.stdout})[Symbol.asyncIterator]();
-      const next = async () => JSON.parse((await reader.next()).value!);
+      const next = async () => {
+        for (;;) {
+          const message = JSON.parse((await reader.next()).value!);
+          // The desktop helper reports real cursor-mode changes independently
+          // of key acknowledgements, even with an entirely stubbed SendInput.
+          if (typeof message.relativeMouse !== 'boolean' || Object.keys(message).length !== 1) return message;
+        }
+      };
       try {
         assert.deepEqual(await next(),{ready:true});
         lease.stdin.write(JSON.stringify({type:'key',code:'KeyW',down:true,seq:1})+'\n');

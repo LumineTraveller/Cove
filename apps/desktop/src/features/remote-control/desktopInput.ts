@@ -5,8 +5,8 @@ import {
 
 export const HELD_SYNC_INTERVAL_MS = 120;
 
-/** One instance per accepted desktop grant. Totals survive changes of video
- * layer, pointer lock and transport. Only a new grant starts at zero. */
+/** Totals survive changes of video layer, pointer lock and transport.
+ * Only a new grant or a synchronized desktop boundary starts at zero. */
 export class DesktopInputSender {
   private x = 0;
   private y = 0;
@@ -58,10 +58,16 @@ export class DesktopInputSender {
     this.emit(input);
   }
 
-  close() {
-    this.closed = true;
+  resetDesktop() {
     clearTimeout(this.timer);
+    this.timer = undefined;
     this.keys.clear();
     this.buttons = 0;
+    this.x = this.y = 0;
+  }
+
+  close() {
+    this.closed = true;
+    this.resetDesktop();
   }
 }

@@ -8,7 +8,7 @@ const globalShortcut={register:(key,callback)=>{if(shortcuts.has(key))return fal
 class Window extends EventEmitter {
   constructor(){super();this.webContents=Object.assign(new EventEmitter(),{send:()=>{},setWindowOpenHandler:()=>{}});this.destroyed=false;}
   isDestroyed(){return this.destroyed;}setContentProtection(value){this.protected=value;}
-  setIgnoreMouseEvents(value){this.transparent=value;}setAlwaysOnTop(){}setFocusable(value){this.focusable=value;}
+  setIgnoreMouseEvents(value,options){this.transparent=value;this.forward=options?.forward;}setAlwaysOnTop(){}setFocusable(value){this.focusable=value;}
   setBounds(value){this.bounds=value;}show(){this.visible=true;}showInactive(){this.visible=true;}hide(){this.visible=false;}
   isFocused(){return Boolean(this.focused);}focus(){this.focused=true;}
   loadFile(){queueMicrotask(()=>this.webContents.emit('did-finish-load'));return Promise.resolve();}
@@ -32,6 +32,32 @@ test('selected secondary display uses DIP bounds and stale input cannot affect r
   assert.equal(c.handleInput(c.win.webContents,token,{type:'clear'}),true);assert.equal(received.length,1);
   const old=c.win;const next=c.bind('q').token;assert.equal(old.destroyed,true);assert.equal(shortcuts.size,0);
   assert.equal(c.setInputActive(token,true),false);c.close(token);assert.equal(c.update(next,frame),true);c.close();
+});
+test('cursor keeps the local toolbar and session while passing clicks through the drawing',async()=>{
+  const received=[];
+  const [c,token]=bound(undefined,(_token,input)=>received.push(input));
+  c.update(token,frame);await flush();
+  const win=c.win;
+  const select=mode=>c.handleInput(win.webContents,token,{type:'pointer-mode',mode});
+  assert.equal(select('cursor'),false);
+  c.setInputActive(token,true);
+  assert.equal(select('cursor'),true);
+  assert.equal(win.transparent,true);assert.equal(win.forward,true);assert.equal(win.focusable,false);
+  assert.equal(shortcuts.has('Escape'),false);assert.equal(shortcuts.has('Control+Alt+Shift+A'),true);
+  win.focused=false;win.emit('blur');
+  assert.equal(c.update(token,frame),true);
+  assert.equal(c.inputActive,true);assert.equal(win.focused,false);assert.equal(c.frame,frame);
+  assert.equal(c.handleInput(win.webContents,token,{type:'stroke-point',point:{x:.5,y:.5}}),false);
+  assert.equal(c.handleInput(win.webContents,'stale',{type:'pointer-mode',mode:'draw'}),false);
+  assert.equal(select('toolbar'),true);assert.equal(win.transparent,false);assert.equal(win.focusable,false);
+  assert.equal(select('cursor'),true);assert.equal(win.transparent,true);
+  assert.equal(select('draw'),true);assert.equal(win.transparent,false);assert.equal(win.focusable,true);
+  assert.equal(shortcuts.has('Escape'),true);assert.deepEqual(received,[]);
+  select('cursor');shortcuts.get('Control+Alt+Shift+A')();
+  assert.deepEqual(received,[{type:'exit'}]);assert.equal(shortcuts.size,0);
+  assert.equal(win.transparent,true);assert.equal(win.forward,undefined);
+  c.setInputActive(token,true);assert.equal(win.transparent,false);assert.equal(win.focusable,true);
+  c.close();
 });
 test('emergency callback, blur, renderer crash and display loss restore pass-through',async()=>{
   const failures=[];const inputs=[];const [c,token]=bound((_token,reason)=>failures.push(reason),(_token,input)=>inputs.push(input));

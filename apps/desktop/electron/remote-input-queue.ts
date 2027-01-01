@@ -119,6 +119,15 @@ export class RemoteInputQueue {
     }
   }
 
+  // Both peers start a new motion origin only after the matching ordered
+  // empty snapshot. Legacy sessions retain their held-key suppression above.
+  resumeAfterFrame() {
+    if (!this.desktopPaused || this.closed) return;
+    this.ignoredInputs.clear();
+    this.relativeX = this.relativeY = 0;
+    this.setDesktopPaused(false);
+  }
+
   acknowledge(sequence: number) {
     if (this.closed || this.inFlight !== sequence) return;
     this.inFlight = null;

@@ -1402,10 +1402,16 @@ for (const transport of ['cached-gpu', 'cpu-final-ack', 'cpu-copy-complete'] as 
     child.emitMessage(gpu ? frame() : cpuFrame());
     if (copyComplete) h.runImmediate();
     const first = h.sent[0];
+      let recovered = 0;
+      const cancel = h.controller.waitForRemoteFrame(target, () => { recovered += 10; });
+      assert.ok(cancel);
+      cancel();
+      assert.ok(h.controller.waitForRemoteFrame(target, () => { recovered++; }));
     for (let second = 0; second < 12; second++) {
       child.emitMessage({ type: 'desktop-unavailable' });
       h.advance(1_000);
     }
+      assert.equal(recovered, 0);
     assert.equal(h.controller.snapshot().disabled, false);
     assert.equal(h.controller.snapshot().activeSessions, 1);
     assert.equal(h.sent.length, 1);
@@ -1413,6 +1419,7 @@ for (const transport of ['cached-gpu', 'cpu-final-ack', 'cpu-copy-complete'] as 
 
     child.emitMessage(gpu ? frame(2) : cpuFrame(2));
     if (copyComplete) h.runImmediate();
+      assert.equal(recovered, 1);
     assert.equal(h.sent[1].data.sessionId, started.sessionId);
     assert.equal(h.sent[1].data.serial, 2);
     acknowledge(h.sent[1].data);
@@ -1539,6 +1546,59 @@ test('more than 4096 retired requests leave room for the next native capture', a
     assert.equal((await result).ok, true);
     h.controller.reset(); h.children[index].close();
   }
+  assert.equal(h.controller.snapshot().sessions, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test('secure desktop frames inject monotonically across desktop-unavailable while preserving helper slot serials', async () => {
+  const h = harness();
+  const started = h.start('secure_gpu');
+  h.children[0].emitMessage(ready);
+  assert.equal((await started).ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.controller.activeCaptureFormat(h.target as any))), {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra',
+  });
+
+  // Frame 1 from normal desktop helper.
+  h.children[0].emitMessage(frame(1, 0));
+  h.transfers[0].resolve(); await flush();
+  h.imports[0].config.allReferencesReleased();
+  assert.deepEqual(h.children[0].writes, ['imported 0 1\n', 'released 0 1\n']);
+
+  // Helper hits UAC secure desktop.
+  h.children[0].emitMessage({ type: 'desktop-unavailable' });
+  const bgra = Buffer.alloc(ready.width * ready.height * 4, 0x55);
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb', timestamp: 2000, data: bgra,
+  }), true);
+  // Second frame dropped cleanly while first is still in flight.
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb', timestamp: 2001, data: bgra,
+  }), true);
+  const secureFrames = h.sent.filter(entry => entry.channel === 'cove:native-screen:secure-frame');
+  assert.equal(secureFrames.length, 1);
+  assert.equal(secureFrames[0].data.serial, 2);
+  h.controller.acknowledgeSecureFrame(h.target as any, secureFrames[0].data);
+
+  // Another secure frame succeeds after ACK.
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb', timestamp: 2500, data: bgra,
+  }), true);
+  const secureFramesAfter = h.sent.filter(entry => entry.channel === 'cove:native-screen:secure-frame');
+  assert.equal(secureFramesAfter.length, 2);
+  assert.equal(secureFramesAfter[1].data.serial, 3);
+  h.controller.acknowledgeSecureFrame(h.target as any, secureFramesAfter[1].data);
+
+  // Normal desktop returns: helper emits its own serial 2 -> outbound serial becomes 4,
+  // while helper still receives imported/released with its own serial 2!
+  h.children[0].emitMessage(frame(2, 0));
+  assert.equal(h.transfers[1].metadata.serial, 4);
+  assert.ok(h.transfers[1].metadata.timestamp > 2500);
+  h.transfers[1].resolve(); await flush();
+  h.imports[1].config.allReferencesReleased();
+  assert.deepEqual(h.children[0].writes.slice(-2), ['imported 0 2\n', 'released 0 2\n']);
+
+  h.controller.reset(); h.children[0].close();
   assert.equal(h.controller.snapshot().sessions, 0);
   assert.equal(h.timers.size, 0);
 });

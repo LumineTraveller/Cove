@@ -137,6 +137,93 @@ function fixture() {
   };
 }
 
+function desktopPair(request: number | undefined, accept: number | undefined, phone = false) {
+  const f = fixture();
+  f.register(f.mobile, phone ? 'mobile' : 'desktop', !phone, true);
+  f.register(f.desktop, 'desktop', true, false);
+  assert.ok(f.call(f.mobile, 'remote-control:request', {
+    roomId: 'room', sharerSocketId: 'desktop', desktopInput: 1, desktopSync: request,
+  }).ok);
+  assert.ok(f.call(f.desktop, 'remote-control:respond', {
+    requestId: 'request', accepted: true, desktopInput: 1, desktopSync: accept,
+  }).ok);
+  return f;
+}
+
+test('desktop pause is private, negotiated, scoped to the approved grant and drops queued motion', async () => {
+  const event = 'remote-control:desktop-state';
+  const paused = { sessionId: 'session', cycle: 1, phase: 'paused' };
+  const restoring = { ...paused, phase: 'restoring' };
+  const fence = { type: 'held', keys: [], buttons: 0, desktopResume: 1 };
+  for (const f of [desktopPair(1, undefined), desktopPair(undefined, 1), desktopPair(1, 1, true)]) {
+    assert.ok(f.messages.filter(m => m.event === 'remote-control:started').every(m => !m.payload.desktopSync));
+    f.call(f.desktop, event, paused);
+    f.call(f.mobile, 'remote-control:input', { sessionId: 'session', input: fence });
+    assert.ok(!f.messages.some(m => m.event === event || m.event === 'remote-control:input'));
+  }
+  const f = desktopPair(1, 1);
+  assert.deepEqual(f.messages.filter(m => m.event === 'remote-control:started').map(m => m.payload.desktopSync), [1, 1]);
+  const conn = Object.assign(new EventEmitter(), { transport: Object.assign(new EventEmitter(), { writable: false }) });
+  Object.assign(f.desktop, { conn });
+  const report = (state: unknown) => f.call(f.desktop, event, state);
+  const input = (input: unknown) => f.call(f.mobile, 'remote-control:input', { sessionId: 'session', input });
+  const key = { type: 'key', code: 'KeyE', down: true };
+  f.call(f.stranger, event, paused);
+  f.call(f.mobile, event, paused);
+  report(null);
+  report(restoring);
+  report({ ...paused, cycle: 2 });
+  report({ ...paused, sessionId: 'old' });
+  f.allowed.value = false;
+  report(paused);
+  f.allowed.value = true;
+  assert.equal(f.messages.filter(m => m.event === event).length, 0);
+  input(key);
+  input({ type: 'pointer', x: .1, y: .2 });
+  report({ ...paused, extra: 'discard' });
+  report(paused);
+  assert.equal(conn.listenerCount('drain'), 0);
+  conn.transport.writable = true;
+  conn.emit('drain');
+  await Promise.resolve();
+  input(key);
+  input(fence);
+  report(restoring);
+  input({ ...fence, desktopResume: 2 });
+  input({ ...fence, keys: ['KeyE'] });
+  input(key);
+  report({ ...paused, cycle: 2 });
+  input(fence);
+  report({ ...restoring, cycle: 2 });
+  input(fence);
+  input({ ...key, down: false });
+  const resume = { ...fence, desktopResume: 2 };
+  input(resume);
+  input(resume);
+  input({ ...key, repeatPress: 1 });
+  input(key);
+  f.registry.stop('session', 'desktop');
+  report({ ...paused, cycle: 3 });
+  assert.deepEqual(f.messages.filter(m => m.event === event), [
+    paused, restoring, { ...paused, cycle: 2 }, { ...restoring, cycle: 2 },
+  ].map(payload => ({ to: f.mobile.id, event, payload })));
+  assert.deepEqual(f.messages.filter(m => m.event === 'remote-control:input').map(m => m.payload.input), [key, resume, key]);
+});
+
+test('the one recovery snapshot cannot be starved by the pre-pause input rate limit', () => {
+  const f = desktopPair(1, 1);
+  const accept = (input: any) => f.registry.authorizeInput('session', f.mobile.id, 5000, input);
+  const motion = { type: 'pointer', x: 0, y: .1 };
+  for (let i = 0; i < 240; ++i) assert.ok(accept(motion));
+  assert.equal(accept(motion), null);
+  for (const phase of ['paused', 'restoring']) f.call(f.desktop, 'remote-control:desktop-state',
+    { sessionId: 'session', cycle: 1, phase });
+  const fence = { type: 'held', keys: [], buttons: 0, desktopResume: 1 };
+  assert.ok(accept(fence));
+  assert.equal(accept(fence), null);
+  assert.equal(accept(motion), null);
+});
+
 test('only the approved PC sharer can report mouse mode to the controller, with no extra fields', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.mock.method(performance, 'now', () => 10);
@@ -552,4 +639,83 @@ test('a replacement screen does not inherit a phone grant or a pending gesture',
   f.mobile.handlers.get('disconnect')!();
   assert.equal(mobileReceiver(f.mobile as any, 'room'), undefined);
   assert.equal(f.ask().ok, false);
+});
+
+test('server grants uacControl only on explicit sharer desktop approval and isolates secure-desktop reports to that session', () => {
+  const f = fixture();
+  f.userPlatforms.set('desktop', 'desktop');
+  f.userPlatforms.set('stranger', 'desktop');
+  f.receiverCapabilities.add('stranger');
+
+  const req = f.call(f.stranger, 'remote-control:request', {
+    roomId: 'room',
+    sharerSocketId: 'desktop',
+    desktopInput: 1,
+    desktopSync: 1,
+  });
+  assert.equal(req.ok, true);
+
+  // Ordinary approval without uacControl never grants uacControl.
+  const ordinary = f.call(f.desktop, 'remote-control:respond', {
+    requestId: 'request',
+    accepted: true,
+    desktopInput: 1,
+    desktopSync: 1,
+  });
+  assert.equal(ordinary.ok, true);
+  const ordinaryStart = f.messages.find(m => m.to === 'stranger' && m.event === 'remote-control:started');
+  assert.equal(ordinaryStart?.payload.uacControl, undefined);
+  f.desktop.handlers.get('remote-control:secure-desktop')!({ sessionId: 'session', active: true, kind: 'uac' });
+  assert.equal(f.messages.some(m => m.event === 'remote-control:secure-desktop'), false);
+
+  // Explicit UAC approval binds uacControl: 1 strictly to that session.
+  const f2 = fixture();
+  f2.userPlatforms.set('desktop', 'desktop');
+  f2.userPlatforms.set('stranger', 'desktop');
+  f2.receiverCapabilities.add('stranger');
+  assert.equal(
+    f2.call(f2.stranger, 'remote-control:request', {
+      roomId: 'room',
+      sharerSocketId: 'desktop',
+      desktopInput: 1,
+      desktopSync: 1,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    f2.call(f2.desktop, 'remote-control:respond', {
+      requestId: 'request',
+      accepted: true,
+      desktopInput: 1,
+      desktopSync: 1,
+      uacControl: 1,
+    }).ok,
+    true,
+  );
+  assert.equal(f2.messages.find(m => m.to === 'stranger' && m.event === 'remote-control:started')?.payload.uacControl, 1);
+  assert.equal(f2.messages.find(m => m.to === 'desktop' && m.event === 'remote-control:started')?.payload.uacControl, 1);
+
+  // Other room members cannot report secure desktop or inject input.
+  f2.mobile.handlers.get('remote-control:secure-desktop')!({ sessionId: 'session', active: true, kind: 'uac' });
+  assert.equal(f2.messages.some(m => m.event === 'remote-control:secure-desktop'), false);
+  f2.mobile.handlers.get('remote-control:input')!({
+    sessionId: 'session',
+    input: { type: 'button', button: 'left', down: true, x: 0.4, y: 0.6 },
+  });
+  assert.equal(f2.messages.some(m => m.event === 'remote-control:input'), false);
+
+  // Approved sharer relays secure-desktop state to the approved controller.
+  f2.desktop.handlers.get('remote-control:secure-desktop')!({ sessionId: 'session', active: true, kind: 'uac' });
+  assert.deepEqual(
+    f2.messages.find(m => m.to === 'stranger' && m.event === 'remote-control:secure-desktop')?.payload,
+    { sessionId: 'session', active: true, kind: 'uac' },
+  );
+
+  // Stop immediately revokes further input.
+  f2.call(f2.desktop, 'remote-control:stop', { sessionId: 'session' });
+  f2.stranger.handlers.get('remote-control:input')!({
+    sessionId: 'session',
+    input: { type: 'button', button: 'left', down: true, x: 0.4, y: 0.6 },
+  });
+  assert.equal(f2.messages.some(m => m.event === 'remote-control:input'), false);
 });

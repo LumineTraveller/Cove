@@ -16,7 +16,15 @@ export interface RemoteMousePosition {
 
 export const MAX_HELD_KEYS = 24;
 export const REMOTE_BUTTON_MASK = { left: 1, right: 2, middle: 4 } as const;
-export type RemoteHeldInput = { type: 'held'; keys: string[]; buttons: number };
+export interface RemoteDesktopState {
+  sessionId: string;
+  cycle: number;
+  phase: 'paused' | 'restoring';
+}
+
+// An empty snapshot with a cycle number is the ordered input boundary after
+// a desktop switch. It must travel with the input edges, including QUIC replay.
+export type RemoteHeldInput = { type: 'held'; keys: string[]; buttons: number; desktopResume?: number };
 
 export type RemoteControlInput =
   | RemoteTouchFrame
@@ -69,10 +77,14 @@ export function sanitizeRemoteControlInput(value: unknown): RemoteControlInput |
     return { type: 'touch', phase, contacts: clean };
   }
   if (input.type === 'held') {
-    const { keys, buttons } = input;
+    const { keys, buttons, desktopResume } = input;
     if (!int32(buttons) || buttons < 0 || buttons > 7 || !Array.isArray(keys) ||
         keys.length > MAX_HELD_KEYS || new Set(keys).size !== keys.length) return null;
     for (const code of keys) if (typeof code !== 'string' || !SAFE_KEY_CODE.test(code)) return null;
+    if (desktopResume !== undefined) {
+      if (!int32(desktopResume) || desktopResume <= 0 || buttons !== 0 || keys.length) return null;
+      return { type: 'held', keys: [], buttons: 0, desktopResume };
+    }
     return { type: 'held', keys: [...keys], buttons };
   }
   if (input.type === 'key') {

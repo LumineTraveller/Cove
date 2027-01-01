@@ -98,7 +98,7 @@ async function main() {
   const payloadRoot = path.dirname(path.join(extracted, ...executable[0].relative.split('/')));
   const embedded = path.join(payloadRoot, 'resources', 'cove-integrity.json');
   assert.deepEqual(fs.readFileSync(embedded), fs.readFileSync(manifestFile));
-  for (const relative of ['Cove.exe', 'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node']) {
+  for (const relative of ['Cove.exe', 'resources/cove-uac-service.exe', 'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node']) {
     const descriptor = fs.openSync(path.join(payloadRoot, ...relative.split('/')), 'r');
     const pe = Buffer.alloc(65536);
     let headerBytes;
@@ -124,8 +124,8 @@ async function main() {
   const manifestBytes = fs.readFileSync(manifestFile);
   const manifest = JSON.parse(manifestBytes);
   for (const required of ['Cove.exe', 'resources/app.asar', 'resources/elevate.exe',
-    'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe', 'resources/application-audio-helper.exe',
-    'resources/remote-shortcut-helper.exe',
+    'resources/annotation-window-helper.exe', 'resources/remote-input-helper.exe', 'resources/cove-uac-service.exe',
+    'resources/application-audio-helper.exe', 'resources/remote-shortcut-helper.exe',
     'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node']) {
     assert(manifest.files.some(file => file.path === required), required);
   }

@@ -42,6 +42,22 @@ test('relative coordinates survive datagram loss and state reports stay ordered 
   assert.deepEqual(received,[drag,final,held]);
 });
 
+test('the desktop resume boundary survives QUIC reordering and rejects pre-switch motion', t => {
+  const { tx, rx, data, received } = fixture(t);
+  const resume = { type: 'held', keys: [], buttons: 0, desktopResume: 2 } as const;
+  const prior = { type: 'pointer', relative: 1, x: 1200, y: -100 } as const;
+  const next = { ...prior, x: 3, y: -1 };
+  tx.send(prior);
+  tx.send({ ...resume, keys: [] });
+  tx.send(next);
+  assert.deepEqual(data.map(item => item[1]), [true, false, false, true]);
+  rx.receive(...data[3]);
+  rx.receive(...data[2]);
+  rx.receive(...data[0]);
+  rx.receive(...data[2]);
+  assert.deepEqual(received, [resume, next]);
+});
+
 test('a late pointer cannot undo a click and a future drag cannot overtake a button', t => {
   const { tx, rx, data, received } = fixture(t);
   [move(0.1), press(true), move(0.4), move(0.8), press(false)].forEach(i => tx.send(i));

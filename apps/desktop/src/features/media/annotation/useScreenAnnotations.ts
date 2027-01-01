@@ -89,6 +89,7 @@ export function useScreenAnnotations({
   const [state, setState] = useState<AnnotationState | null>(null);
   const [ready, setReady] = useState(false);
   const [localActive, setLocalActiveState] = useState(false);
+  const [tool, setTool] = useState<AnnotationTool | 'laser' | 'cursor'>('pen');
   const [optimisticStrokes, setOptimisticStrokes] = useState<AnnotationStroke[]>([]);
   const [laserPoints, setLaserPoints] = useState<Record<string, AnnotationPoint>>({});
   const [error, setError] = useState<string | null>(null);
@@ -127,6 +128,7 @@ export function useScreenAnnotations({
   const updateLocalActive = useCallback((value: boolean) => {
     localActiveRef.current = value;
     setLocalActiveState(value);
+    if (!value) setTool(previous => previous === 'cursor' ? 'pen' : previous);
   }, []);
 
   const refreshOptimisticStrokes = useCallback(() => {
@@ -185,6 +187,7 @@ export function useScreenAnnotations({
     setState(null);
     setReady(false);
     setLocalActiveState(false);
+    setTool('pen');
     setOptimisticStrokes([]);
     setLaserPoints({});
     setError(null);
@@ -875,6 +878,8 @@ export function useScreenAnnotations({
     state: currentState,
     ready,
     localActive,
+    tool,
+    setTool,
     start,
     exit,
     permission,

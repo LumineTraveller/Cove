@@ -135,6 +135,22 @@ app.whenReady().then(async()=>{
     const own=await js("window.shareChatQa.getAnnotationState().strokes.find(s=>s.authorSocketId==='qa-self')");
     check(Math.abs(own.points[0].x-.2)<.01&&Math.abs(own.points.at(-1).x-.4)<.01,
       'native source coordinates synchronize a continuous stroke through the production annotation hook');
+    const beforeCursor=await js("JSON.stringify(window.shareChatQa.getAnnotationState())");
+    const drawWindow=overlay();
+    await drawWindow.webContents.executeJavaScript("document.querySelector('[data-tool=cursor]').click()");
+    await nativeMouse('mouseMove',.3,.65);
+    await wait(()=>controller.pointerMode==='cursor'&&!drawWindow.isFocusable(),'cursor pass-through');
+    const cursorFlags=JSON.parse(spawnSync('powershell.exe',['-NoProfile','-File',path.join(__dirname,'annotation-window-policy.ps1'),'-Hwnd',nativeHandle(drawWindow)],{encoding:'utf8',windowsHide:true}).stdout.trim());
+    check(cursorFlags.mouseTransparent&&cursorFlags.noActivate&&controller.inputActive&&overlay()===drawWindow,
+      'cursor releases native mouse and keyboard while keeping the overlay');
+    check(await js("JSON.stringify(window.shareChatQa.getAnnotationState())")===beforeCursor&&(await pixel(.3,.65))[3]>100,
+      'cursor preserves shared state and displayed ink');
+    const pen=await drawWindow.webContents.executeJavaScript("(()=>{const b=document.querySelector('[data-tool=pen]').getBoundingClientRect();return [(b.x+b.width/2)/innerWidth,(b.y+b.height/2)/innerHeight]})()");
+    await nativeMouse('mouseMove',...pen);
+    await wait(()=>controller.pointerMode==='toolbar','toolbar receives hover above click-through canvas');
+    await nativeMouse('mouseDown',...pen);await nativeMouse('mouseUp',...pen);
+    await wait(()=>controller.pointerMode==='draw'&&drawWindow.isFocusable(),'return to drawing');
+    check(controller.inputActive&&overlay()===drawWindow,'pen reuses the original annotation window');
     check(!controller.handleInput(owner.webContents,controller.token,{type:'clear'})&&
       !controller.handleInput(overlay().webContents,'stale-token',{type:'clear'})&&
       !controller.handleInput(overlay().webContents,controller.token,{type:'stroke-point',point:{x:1.1,y:.5}}),

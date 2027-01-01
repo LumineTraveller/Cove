@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { release } from 'node:os';
 import path from 'node:path';
 import { validOverlayFrame, type AnnotationOverlayFrame } from './annotation-overlay-state';
-import { validOverlayInput, type AnnotationOverlayInput } from './annotation-overlay-input';
+import { validOverlayInput, type AnnotationOverlayInput, type OverlayPointerMode } from './annotation-overlay-input';
 
 const EMERGENCY_EXIT = 'Control+Alt+Shift+A';
 
@@ -22,6 +22,7 @@ export class AnnotationOverlayController {
   private bounds: Rectangle | null = null;
   private targetVisible = true;
   private inputActive = false;
+  private pointerMode: OverlayPointerMode = 'draw';
   private escapeRegistered = false;
   private emergencyRegistered = false;
 
@@ -81,9 +82,25 @@ export class AnnotationOverlayController {
 
   handleInput(sender: WebContents, token: unknown, event: unknown): boolean {
     if (!this.inputActive || !this.token || token !== this.token || sender !== this.win?.webContents || !validOverlayInput(event)) return false;
-    if (event.type === 'exit') this.exitInput();
-    else this.input(this.token, event);
+    if (event.type === 'pointer-mode') this.setPointerMode(event.mode);
+    else if (event.type === 'exit') this.exitInput();
+    else if (this.pointerMode === 'draw' || event.type === 'clear') this.input(this.token, event);
+    else return false;
     return true;
+  }
+
+  private setPointerMode(mode: OverlayPointerMode) {
+    if (this.pointerMode === mode) return;
+    const wasDrawing = this.pointerMode === 'draw';
+    this.pointerMode = mode;
+    if (wasDrawing && this.escapeRegistered) {
+      globalShortcut.unregister('Escape');
+      this.escapeRegistered = false;
+    } else if (mode === 'draw') {
+      this.escapeRegistered = globalShortcut.register('Escape', this.exitInput);
+    }
+    this.applyInputFlags();
+    if (mode === 'draw') this.paint();
   }
 
   private exitInput = () => {
@@ -97,6 +114,7 @@ export class AnnotationOverlayController {
 
   private releaseInput() {
     this.inputActive = false;
+    this.pointerMode = 'draw';
     if (this.escapeRegistered) globalShortcut.unregister('Escape');
     if (this.emergencyRegistered) globalShortcut.unregister(EMERGENCY_EXIT);
     this.escapeRegistered = false; this.emergencyRegistered = false;
@@ -105,8 +123,10 @@ export class AnnotationOverlayController {
 
   private applyInputFlags() {
     if (!this.win || this.win.isDestroyed()) return;
-    this.win.setIgnoreMouseEvents(!this.inputActive);
-    this.win.setFocusable(this.inputActive);
+    // Forward hover only so the toolbar stays reachable over a click-through canvas.
+    if (this.inputActive && this.pointerMode === 'cursor') this.win.setIgnoreMouseEvents(true, { forward: true });
+    else this.win.setIgnoreMouseEvents(!this.inputActive);
+    this.win.setFocusable(this.inputActive && this.pointerMode === 'draw');
   }
 
   close(token?: unknown) {
@@ -146,7 +166,7 @@ export class AnnotationOverlayController {
     win.setIgnoreMouseEvents(true);
     win.setAlwaysOnTop(true, 'screen-saver');
     this.applyInputFlags();
-    win.on('blur', this.exitInput);
+    win.on('blur', () => { if (this.pointerMode === 'draw') this.exitInput(); });
     win.on('closed', () => { if (this.win === win) this.close(); });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', event => event.preventDefault());
@@ -221,7 +241,7 @@ export class AnnotationOverlayController {
       sourceKind: this.source?.id.startsWith('screen:') ? 'screen' : 'window' });
     win.webContents.send('cove:annotation-overlay:frame', this.frame);
     if (this.bounds && this.targetVisible) {
-      if (this.inputActive) { win.show(); if (!win.isFocused()) win.focus(); }
+      if (this.inputActive && this.pointerMode === 'draw') { win.show(); if (!win.isFocused()) win.focus(); }
       else win.showInactive();
     }
     else win.hide();

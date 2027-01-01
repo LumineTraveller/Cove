@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { PaintBrush, Circle, Eraser, Trash, SlidersHorizontal, X, Check } from '@phosphor-icons/react';
+import { Cursor, PaintBrush, Circle, Eraser, Trash, SlidersHorizontal, X, Check } from '@phosphor-icons/react';
 import type { AnnotationPoint } from '@cove/contracts';
 import type { useScreenAnnotations } from './useScreenAnnotations';
 import { getContainedVideoRect, mapClientPointToAnnotationPoint } from './annotationGeometry';
@@ -7,12 +7,14 @@ import { composeAnnotationStrokes, renderAnnotationStrokes } from './annotationM
 import { annotationStrokeWidth, eraserCursor } from './annotationCursor';
 import './annotationUI.css';
 
-type Tool = 'pen' | 'laser' | 'eraser';
+const tools = ['cursor', 'pen', 'laser', 'eraser'] as const;
+type Tool = typeof tools[number];
 type Position = { x: number; y: number };
 type Bounds = { left: number; top: number; width: number; height: number };
-const icons = { pen: PaintBrush, laser: Circle, eraser: Eraser };
+const icons = { cursor: Cursor, pen: PaintBrush, laser: Circle, eraser: Eraser };
+const labels = { cursor: '光标', pen: '画笔', laser: '激光笔', eraser: '橡皮' };
 const colors = ['#ef4444', '#3b82f6', '#facc15', '#22c55e', '#a855f7', '#ffffff'];
-const TOOL_WIDTH = 52, BALL_SIZE = 44;
+const TOOL_WIDTH = 52, BALL_SIZE = 44, TOOL_STEP = 44;
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(Math.max(low, high), value));
 const positionIn = (position: Position, width: number, height: number, bounds: Bounds): Position => ({
   x: clamp(position.x, 0, bounds.width - width), y: clamp(position.y, 0, bounds.height - height),
@@ -27,12 +29,13 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
 }) {
   const [bounds, setBounds] = useState<Bounds>({ left: 0, top: 0, width: 0, height: 0 });
   const [contentBounds, setContentBounds] = useState<Bounds>(bounds);
-  const [tool, setTool] = useState<Tool>('pen');
+  const { tool, setTool } = annotations;
+  const selectedIndex = tools.indexOf(tool);
   const [color, setColor] = useState(colors[0]);
   const [penWidth, setPenWidth] = useState(4);
   const [eraserWidth, setEraserWidth] = useState(24);
   const [collapsed, setCollapsed] = useState(false);
-  const [position, setPosition] = useState<Position>({ x: 12, y: 12 });
+  const [anchor, setPosition] = useState<Position>({ x: 12, y: 12 });
   const [panel, setPanel] = useState<'pen' | 'eraser' | 'manage' | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -49,8 +52,12 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
   const drawing = useRef<{ id: string; tool: 'pen' | 'eraser'; color: string; width: number; last: AnnotationPoint } | null>(null);
   const dragging = useRef<{ clientX: number; clientY: number; origin: Position; moved: boolean } | null>(null);
   const minDimension = Math.min(contentBounds.width, contentBounds.height);
+  const visible = minDimension > 0 && annotations.state?.enabled;
   const maxWidth = Math.max(1, Math.min(40, Math.floor(minDimension * 0.08)));
-  const toolbarHeight = Math.min(self ? 272 : 228, Math.max(0, bounds.height));
+  const toolbarHeight = Math.min((tools.length + (self ? 3 : 2)) * TOOL_STEP + 8, Math.max(0, bounds.height));
+  // Clamp during render so animated fullscreen resizes never feed another layout update.
+  const position = useMemo(() => positionIn(anchor, collapsed ? BALL_SIZE : TOOL_WIDTH,
+    collapsed ? BALL_SIZE : toolbarHeight, bounds), [anchor, bounds, collapsed, toolbarHeight]);
   const currentWidth = tool === 'eraser' ? eraserWidth : penWidth;
   const currentEraserCursor = useMemo(() => eraserCursor(
     annotationStrokeWidth(eraserWidth, minDimension) * minDimension,
@@ -143,14 +150,7 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
   }, [videoHostRef, annotations.state?.sessionId, annotations.state?.enabled]);
 
   useLayoutEffect(() => {
-    setPosition(previous => {
-      const next = positionIn(previous, collapsed ? BALL_SIZE : TOOL_WIDTH, collapsed ? BALL_SIZE : toolbarHeight, bounds);
-      return next.x === previous.x && next.y === previous.y ? previous : next;
-    });
-  }, [bounds, collapsed, toolbarHeight]);
-
-  useLayoutEffect(() => {
-    if (!diagnosticsMode || !annotations.localActive || !annotations.canDraw) return;
+    if (!visible || !diagnosticsMode || !annotations.localActive || !annotations.canDraw) return;
     const root = rootRef.current?.getBoundingClientRect();
     const panel = videoHostRef.current?.parentElement?.querySelector('.debug-overlay')?.getBoundingClientRect();
     if (!root || !panel) return;
@@ -166,7 +166,7 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
     ];
     const next = candidates.map(candidate => positionIn(candidate, width, height, bounds)).find(candidate => !overlaps(candidate));
     if (next) setPosition(next);
-  }, [diagnosticsMode, annotations.localActive, annotations.canDraw, position, bounds, collapsed, toolbarHeight, videoHostRef]);
+  }, [visible, diagnosticsMode, annotations.localActive, annotations.canDraw, position, bounds, collapsed, toolbarHeight, videoHostRef]);
 
   useEffect(() => {
     setCollapsed(false); setPanel(null); setPosition({ x: 12, y: 12 }); drawing.current = null;
@@ -199,17 +199,16 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
     if (collapsed) return;
     const icon = activeButtonRefs.current[tool]?.getBoundingClientRect();
     const rect = rootRef.current?.getBoundingClientRect();
-    const anchor = icon && rect ? { x: icon.left + icon.width / 2 - rect.left - BALL_SIZE / 2,
+    const ballPosition = icon && rect ? { x: icon.left + icon.width / 2 - rect.left - BALL_SIZE / 2,
       y: icon.top + icon.height / 2 - rect.top - BALL_SIZE / 2 } : position;
-    setPosition(positionIn(anchor, BALL_SIZE, BALL_SIZE, bounds)); setPanel(null); setCollapsed(true);
+    setPosition(positionIn(ballPosition, BALL_SIZE, BALL_SIZE, bounds)); setPanel(null); setCollapsed(true);
   };
   useLayoutEffect(() => { collapseAction.current = collapseAtTool; });
   const expand = () => {
     cancelCollapse();
     // Keep the selected tool at the ball anchor where space permits, then clamp
     // the entire capsule *before* displaying it near the bottom/right edges.
-    const selectedIndex = tool === 'pen' ? 0 : tool === 'laser' ? 1 : 2;
-    const next = positionIn({ x: position.x - 4, y: position.y - 4 - selectedIndex * 44 }, TOOL_WIDTH, toolbarHeight, bounds);
+    const next = positionIn({ x: position.x - 4, y: position.y - 4 - selectedIndex * TOOL_STEP }, TOOL_WIDTH, toolbarHeight, bounds);
     setPosition(next); setCollapsed(false);
     requestAnimationFrame(() => activeButtonRefs.current[tool]?.focus({ preventScroll: true }));
   };
@@ -218,14 +217,20 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
     setPosition(previous => positionIn({ ...previous, x: Math.min(previous.x, bounds.width - TOOL_WIDTH - 8 - panelWidth) }, TOOL_WIDTH, toolbarHeight, bounds));
     setPanel(previous => previous === next ? null : next);
   };
-  const chooseTool = (next: Tool) => {
-    if (next === tool && next !== 'laser') openPanel(next);
-    else { setTool(next); setPanel(null); annotations.sendLaser(null); }
-  };
   const stopDrawing = () => {
     const stroke = drawing.current;
     if (stroke) annotations.sendStroke(stroke.tool, stroke.color, stroke.width, [], stroke.id, true);
     drawing.current = null;
+  };
+  const chooseTool = (next: Tool) => {
+    if (next === tool && (next === 'pen' || next === 'eraser')) {
+      openPanel(next);
+      return;
+    }
+    stopDrawing();
+    if (tool === 'laser') annotations.sendLaser(null);
+    setTool(next);
+    setPanel(null);
   };
   const exitTools = () => {
     cancelCollapse();
@@ -237,7 +242,6 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
   const popoverWidth = Math.min(232, Math.max(0, bounds.width - TOOL_WIDTH - 8));
   const popoverLeft = Math.min(position.x + TOOL_WIDTH + 8, bounds.width - popoverWidth);
   const popoverTop = clamp(position.y, 0, bounds.height - Math.min(240, bounds.height));
-  const visible = contentBounds.width > 0 && contentBounds.height > 0 && annotations.state?.enabled;
   if (!visible) return null;
   return <div ref={rootRef} className={`screen-annotation-layer tool-${tool}`} style={bounds}
     onKeyDown={event => {
@@ -250,9 +254,9 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
     <canvas ref={canvasRef} className="annotation-canvas" aria-label="共享批注画布" />
     {Object.entries(annotations.laserPoints).map(([author, laser]) => <i key={author} className="annotation-laser-dot"
       style={{ left: `${laser.x * 100}%`, top: `${laser.y * 100}%` }} aria-hidden="true" />)}
-    {annotations.localActive && annotations.canDraw && <div className="annotation-input-surface" tabIndex={0}
+    {annotations.localActive && annotations.canDraw && tool !== 'cursor' && <div className="annotation-input-surface" tabIndex={0}
       style={tool === 'eraser' ? { cursor: currentEraserCursor } : undefined}
-      aria-label={`批注${tool === 'pen' ? '画笔' : tool === 'laser' ? '激光笔' : '橡皮'}区域`}
+      aria-label={`批注${labels[tool]}区域`}
       onPointerEnter={() => { pointerInTools.current = false; scheduleCollapse(); }}
       onContextMenu={event => event.preventDefault()}
       onPointerDown={event => {
@@ -315,11 +319,12 @@ export function ScreenAnnotationLayer({ annotations, self, videoHostRef, diagnos
         {self && Boolean(annotations.state?.requests.length) && <span className="annotation-request-count">{annotations.state!.requests.length}</span>}
       </button> : <div className="annotation-toolbar" ref={toolbarRef} {...toolInteractions}
         style={{ left: position.x, top: position.y, maxHeight: toolbarHeight,
-          transformOrigin: `26px ${26 + (tool === 'pen' ? 0 : tool === 'laser' ? 1 : 2) * 44}px` }} role="toolbar" aria-label="批注工具">
-        {(['pen', 'laser', 'eraser'] as Tool[]).map(item => {
-          const Icon = icons[item], label = item === 'pen' ? '画笔' : item === 'laser' ? '激光笔' : '橡皮';
+          transformOrigin: `26px ${26 + selectedIndex * TOOL_STEP}px` }} role="toolbar" aria-label="批注工具">
+        {tools.map(item => {
+          const Icon = icons[item], label = labels[item];
           return <button key={item} ref={button => { activeButtonRefs.current[item] = button; }}
-            className={tool === item ? 'selected' : ''} aria-label={label} title={item === 'laser' ? label : `${label}（再次点击调整）`}
+            className={tool === item ? 'selected' : ''} aria-label={label}
+            title={item === 'pen' || item === 'eraser' ? `${label}（再次点击调整）` : label}
             aria-pressed={tool === item} onClick={() => chooseTool(item)}><Icon size={21} weight={item === 'laser' ? 'fill' : 'regular'} /></button>;
         })}
         <button aria-label="清屏" title="清屏" onClick={() => { void annotations.clear(); }}><Trash size={21} /></button>

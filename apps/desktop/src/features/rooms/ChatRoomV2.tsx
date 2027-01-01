@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useRoomController, type ChatRoomProps } from './useRoomController';
 import { useSharedChatLayout } from './useSharedChatLayout';
 
@@ -34,7 +34,7 @@ import { ControlBallV2 } from '../media/components/ControlBallV2';
 import { AudioShareMenuV2 } from '../media/application-audio/AudioShareMenuV2';
 import { RoomAppearanceSettings } from './components/RoomAppearanceSettings';
 import { ScreenShareSettingsV2 } from '../media/screen/ScreenShareSettingsV2';
-import { useWindowsAccess, WindowsAccessAction } from '../remote-control/WindowsAccess';
+import { useUacServiceStatus, useWindowsAccess, WindowsAccessAction } from '../remote-control/WindowsAccess';
 import { HIGHER_INTEGRITY_NOTICE } from '../../../electron/remote-control-activation';
 import '../../styles/ui-v2.css';
 export type { RoomWithAppearance } from './appearance';
@@ -67,6 +67,8 @@ export default function ChatRoomV2({
     retryJoin,
     rtc,
     remoteSession,
+    remoteDesktopWait,
+    remoteSecureDesktop,
     remoteInputTransport,
     remoteRelativeMouse,
     pendingRemoteRequest,
@@ -102,6 +104,7 @@ export default function ChatRoomV2({
     remoteRequestCooldownSeconds,
     sendRemoteInput,
     requestRemote,
+    openUacSettings,
     stopRemote,
     diagnosticsCompact,
     setDiagnosticsCompact,
@@ -203,6 +206,12 @@ export default function ChatRoomV2({
   );
   const dismissImageError = useCallback(() => setImageError(null), [setImageError]);
   const { access: windowsAccess, retry: retryWindowsAccess } = useWindowsAccess();
+  const { status: uacServiceStatus, refresh: refreshUacService } = useUacServiceStatus();
+  const [allowUacForPending, setAllowUacForPending] = useState(false);
+  useEffect(() => {
+    setAllowUacForPending(false);
+    if (pendingRemote) refreshUacService();
+  }, [pendingRemote?.requestId, refreshUacService]);
   const chatSlotRef = useRef<HTMLDivElement>(null);
   const chatToggleRef = useRef<HTMLButtonElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -257,7 +266,7 @@ export default function ChatRoomV2({
     ? 'available'
     : 'idle';
   const remoteState: 'available' | 'pending' | 'active' | 'unsupported' =
-    remoteSession?.role === 'controller'
+    remoteSession?.role === 'controller' && remoteSession.sharerSocketId === rtc.remoteScreen?.socketId
       ? 'active'
       : pendingRemoteRequest
       ? 'pending'
@@ -628,11 +637,14 @@ export default function ChatRoomV2({
                   }}
                   remoteControl={{
                     state: remoteState,
+                    desktopWait: remoteSession?.sessionId === remoteDesktopWait?.sessionId ? remoteDesktopWait : null,
                     phone: remoteSharer?.platform === 'mobile',
                     relativeMouse: remoteSession?.role === 'controller' && remoteSession.desktopInput === 1 && remoteRelativeMouse,
                     textInput: remoteSession?.role === 'controller' && remoteSession.textInput === 1,
                     inputTransport: remoteSession ? remoteInputTransport : undefined,
                     sharerActive: remoteSession?.role === 'sharer',
+                    uacActive: remoteSession?.uacControl === 1,
+                    secureDesktop: remoteSecureDesktop,
                     controllerName: remoteSession?.controllerName
                       ? getProfileDisplayName(
                           remoteSession.controllerName,
@@ -643,9 +655,11 @@ export default function ChatRoomV2({
                     cooldownSeconds: remoteRequestCooldownSeconds,
                   }}
                   onInput={sendRemoteInput}
-                  onRequestRemote={requestRemote}
+                  onRequestRemote={() => requestRemote()}
                   onStopRemote={stopRemote}
-                  onEnd={() => (rtc.localScreen ? rtc.stopScreenShare() : rtc.stopWatchingScreen())}
+                  onEnd={() =>
+                    rtc.localScreen ? rtc.stopScreenShare() : rtc.stopWatchingScreen()
+                  }
                   onRemoteVideoSize={onRemoteVideoSize}
                   diagnosticsCompact={diagnosticsCompact}
                   onToggleDiagnosticsCompact={() => setDiagnosticsCompact((value) => !value)}
@@ -1006,10 +1020,46 @@ export default function ChatRoomV2({
                 无法确认 Cove 的 Windows 权限，请重新检测后再允许控制。
               </p>
             )}
+            {uacServiceStatus.ready ? (
+              <label className="uac-consent-option">
+                <input
+                  type="checkbox"
+                  checked={allowUacForPending}
+                  onChange={event => setAllowUacForPending(event.target.checked)}
+                />
+                <span>
+                  <b>允许对方在本次会话中查看并手动操作 Windows 管理员（UAC）提示</b>
+                  <small>
+                    仅限本次会话中的 {getProfileDisplayName(pendingRemote.controllerName, pendingRemote.controllerUserId, profileRemarks)}。
+                    不会自动批准，也不会关闭安全桌面；在 UAC 提示中同样可按 Ctrl + Alt + Shift + X 立即终止。
+                  </small>
+                </span>
+              </label>
+            ) : uacServiceStatus.supported ? (
+              <p className="uac-consent-hint">
+                如需允许对方在远控中看到并确认 Windows UAC 提示，可先在
+                <button
+                  type="button"
+                  onClick={() => {
+                    respondRemote(false);
+                    openUacSettings();
+                  }}
+                >
+                  设置 → 远程协助与 UAC
+                </button>
+                中启用 Cove 内置安全桌面服务（当前按普通远控处理，遇到 UAC 会自动暂停）。
+              </p>
+            ) : null}
             <div>
               <button onClick={() => respondRemote(false)}>拒绝</button>
               <button className="primary-wide" disabled={windowsAccess === 'checking'}
-                onClick={windowsAccess === 'unavailable' ? retryWindowsAccess : () => respondRemote(true)}>
+                onClick={
+                  windowsAccess === 'unavailable'
+                    ? retryWindowsAccess
+                    : event => {
+                        if (event.isTrusted) respondRemote(true, allowUacForPending && uacServiceStatus.ready);
+                      }
+                }>
                 {windowsAccess === 'unavailable' ? '重新检测权限' : windowsAccess === 'checking' ? '正在检测权限…' : '允许本次控制'}
               </button>
             </div>

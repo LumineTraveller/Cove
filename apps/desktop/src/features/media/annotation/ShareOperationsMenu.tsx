@@ -56,7 +56,7 @@ export function ShareOperationsMenu({ self, annotations, remoteState, remotePhon
     }
   };
   const annotate = () => {
-    if (remoteBusy) onStopRemote();
+    if (remoteState === 'pending') onStopRemote();
     if (annotations.localActive) setOpen(false);
     void annotations.start();
   };
@@ -97,7 +97,9 @@ export function ShareOperationsMenu({ self, annotations, remoteState, remotePhon
       </button> : <button className={remoteState === 'pending' ? 'remote-pending' : ''}
         disabled={remoteDisabled} title={remoteTitle} onClick={remote}>
         {remoteState === 'pending' ? <CircleNotch size={18} /> : <Cursor size={18} />}
-        {remoteState === 'active' ? '停止远程控制' : remoteState === 'pending' ? '取消请求' : cooldownSeconds > 0 ? `${cooldownSeconds} 秒后可申请` : remotePhone ? '控制手机' : '远程控制'}
+        {remoteState === 'active' ? '停止远程控制'
+          : remoteState === 'pending' ? '取消请求'
+          : cooldownSeconds > 0 ? `${cooldownSeconds} 秒后可申请` : remotePhone ? '控制手机' : '远程控制'}
       </button>}
       {self && <WindowsAccessAction variant="menu" controlled={beingControlled} />}
       {self && <button aria-label="允许批注" aria-pressed={annotations.annotationsAllowed}

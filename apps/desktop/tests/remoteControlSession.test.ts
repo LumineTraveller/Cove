@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
-import { RemoteControlLifecycle, type RemoteControlSession } from '../src/features/remote-control/remoteControlSession';
+import { RemoteControlLifecycle, type RemoteControlSession, type RemoteDesktopWait } from '../src/features/remote-control/remoteControlSession';
+import type { RemoteDesktopState } from '@cove/client-core';
 import { remoteInputEndpoint } from '../src/features/remote-control/remoteInputWire';
 
 test('WebTransport uses the signed-in host, with no ticket in the URL and no cleartext public negotiation', () => {
@@ -28,11 +29,16 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
   const events = new EventEmitter();
   const sent: { event: string; args: any[] }[] = [];
   const active: (string | null)[] = [];
+  const activeUac: (1 | undefined)[] = [];
+  const secureStates: boolean[] = [];
+  let secureDesktopListener: ((state: { sessionId: string; active: boolean; kind?: 'uac' }) => void) | undefined;
   const injected: { sessionId: string; input: unknown }[] = [];
   const sessions: (RemoteControlSession | null)[] = [];
   const playbackPeers: (string | null)[] = [];
   const notices: string[] = [];
   const mouseModes: boolean[] = [];
+  const waits: (RemoteDesktopWait | null)[] = [];
+  let desktop: ((state: RemoteDesktopState) => void) | undefined;
   let nativeMode: ((id: string, relative: boolean) => void) | undefined;
   let enable: (id: string) => Promise<boolean> = async () => true;
   let accept: () => Promise<boolean> = async () => true;
@@ -48,9 +54,12 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
   };
   const lifecycle = new RemoteControlLifecycle({ roomId: 'room', socket,
     bridge: {
+      onDesktopState: listener => { desktop = listener; return () => { desktop = undefined; }; },
+      onSecureDesktopState: listener => { secureDesktopListener = listener; return () => { secureDesktopListener = undefined; }; },
       onMouseMode: listener => { nativeMode = listener; return () => { nativeMode = undefined; }; },
-      setActive: id => {
+      setActive: (id, _desktopInput, _desktopSync, uacControl) => {
         active.push(id);
+        activeUac.push(uacControl);
         if (!id) return Promise.resolve({ ok: true });
         return enable(id).then(ok => ok ? { ok: true } : { ok: false, reason: activationFailure });
       },
@@ -59,9 +68,13 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
     },
     onSession: state => sessions.push(state), onNotice: reason => notices.push(reason),
     onMouseMode: relative => mouseModes.push(relative),
+    onDesktopWait: wait => waits.push(wait),
+    onSecureDesktop: state => secureStates.push(state),
     onPlaybackPeer: peer => playbackPeers.push(peer),
   });
-  return { events, socket, sent, active, injected, sessions, notices, playbackPeers, lifecycle,
+  return { events, socket, sent, active, activeUac, secureStates, injected, sessions, notices, playbackPeers, lifecycle,
+    waits, report: (state: RemoteDesktopState) => desktop?.(state),
+    emitSecureDesktop: (state: { sessionId: string; active: boolean; kind?: 'uac' }) => secureDesktopListener?.(state),
     mouseModes, nativeMode: (id: string, relative: boolean) => nativeMode?.(id, relative),
     setOnEmit: (fn: typeof onEmit) => { onEmit = fn; },
     setEnable: (fn: typeof enable) => { enable = fn; },
@@ -76,6 +89,81 @@ function harness(engine?: EventEmitter & { transport: { writable: boolean }; wri
     },
   };
 }
+
+test('desktop loss clears keys and backpressure, restores on the visible cycle only and preserves the grant', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const engine = Object.assign(new EventEmitter(), { transport: { writable: true }, writeBuffer: [] });
+  const h = harness(engine);
+  const state = 'remote-control:desktop-state';
+  const start = { ...session('controller'), desktopInput: 1, desktopSync: 1, sharerSocketId: 'screen' };
+  const paused = { sessionId: start.sessionId, cycle: 1, phase: 'paused' };
+  const restoring = { ...paused, phase: 'restoring' };
+  assert.ok(h.lifecycle.expectStart('controller', 'screen'));
+  h.events.emit('remote-control:started', start);
+  const motion = { type: 'pointer', relative: 1, x: 75, y: -15 } as const;
+  h.lifecycle.send(input);
+  engine.transport.writable = false;
+  h.lifecycle.send(motion);
+  assert.equal(engine.listenerCount('drain'), 1);
+  h.events.emit(state, restoring);
+  h.events.emit(state, { ...paused, sessionId: 'old' });
+  assert.equal(h.waits.length, 0);
+  h.events.emit(state, paused);
+  assert.equal(engine.listenerCount('drain'), 0);
+  engine.transport.writable = true;
+  engine.emit('drain');
+  await flush();
+  h.waits[0]?.onPresented();
+  h.lifecycle.send(motion);
+  h.lifecycle.send(input);
+  t.mock.timers.tick(5_000);
+  h.events.emit(state, restoring);
+  h.lifecycle.send(input);
+  h.events.emit(state, { ...paused, cycle: 2 });
+  h.waits[1]?.onPresented();
+  h.events.emit(state, restoring);
+  assert.equal(h.sent.length, 1);
+  h.events.emit(state, { ...restoring, cycle: 2 });
+  const next = h.waits.at(-1)!;
+  next.onPresented();
+  next.onPresented();
+  h.lifecycle.send(motion);
+  assert.deepEqual(h.sent.map(m => m.args[0].input), [input, { type: 'held', keys: [], buttons: 0, desktopResume: 2 }, motion]);
+  assert.deepEqual(h.waits.map(w => w?.phase), ['paused', 'restoring', 'paused', 'restoring', undefined]);
+  assert.deepEqual(h.sessions, [start]);
+  assert.deepEqual(h.playbackPeers, ['screen']);
+  h.events.emit(state, { ...paused, cycle: 3 });
+  h.events.emit(state, { ...restoring, cycle: 3 });
+  const stale = h.waits.at(-1)!;
+  h.disconnect();
+  h.socket.connected = true;
+  h.events.emit('connect');
+  stale.onPresented();
+  h.lifecycle.send(input);
+  assert.equal(h.waits.at(-1), null);
+  assert.equal(h.sent.length, 3);
+  h.lifecycle.dispose();
+  assert.equal(h.events.listenerCount(state), 0);
+});
+
+test('desktop switches during local activation are scoped to the approved peer, and canceled by emergency stop', async () => {
+  const h = harness();
+  const ready = deferred<boolean>();
+  h.setEnable(() => ready.promise);
+  assert.ok(h.lifecycle.expectStart('sharer', approved));
+  h.events.emit('remote-control:started', { ...session('sharer'), desktopInput: 1, desktopSync: 1 });
+  const paused = { sessionId: 'session-one', cycle: 1, phase: 'paused' } as const;
+  h.report({ ...paused, sessionId: 'old' });
+  h.report(paused);
+  h.emergency();
+  ready.resolve(true);
+  await flush();
+  h.report({ ...paused, phase: 'restoring' });
+  assert.deepEqual(h.sent.map(m => m.event), ['remote-control:desktop-state', 'remote-control:stop']);
+  assert.deepEqual(h.active, ['session-one', null]);
+  assert.deepEqual(h.sessions, [null]);
+  h.lifecycle.dispose();
+});
 
 test('mouse mode flows from the approved host only, including asynchronous startup and teardown', async () => {
   const key = 'remote-control:mouse-mode';
@@ -248,6 +336,79 @@ test('revocation during a forced movement barrier prevents its subsequent button
   h.lifecycle.dispose();
 });
 
+test('emergency stop cancels local approval before the start message arrives', async () => {
+  const h = harness();
+  assert.ok(h.lifecycle.expectStart('sharer', approved));
+  h.emergency();
+  h.events.emit('remote-control:started', session('sharer'));
+  h.events.emit('remote-control:input', { sessionId: 'session-one', input });
+  await flush();
+  assert.deepEqual(h.active, []);
+  assert.equal(h.injected.length, 0);
+  assert.ok(h.sessions.every(value => value === null));
+  assert.deepEqual(h.sent.map(item => item.event), ['remote-control:stop']);
+  h.lifecycle.dispose();
+});
+
+test('revocation wins over reentrant transport cleanup, queued input and duplicate stops', async () => {
+  const h = harness();
+  await h.start('sharer');
+  const lateInput = () => h.events.emit('remote-control:input', { sessionId: 'session-one', input });
+  let helperOffAtClose = false;
+  h.lifecycle['closeWire'] = () => {
+    helperOffAtClose = h.active.at(-1) === null;
+    lateInput();
+  };
+  h.setOnEmit(event => {
+    if (event === 'remote-control:stop') lateInput();
+  });
+  h.emergency();
+  h.emergency();
+  lateInput();
+  assert.equal(helperOffAtClose, true);
+  assert.deepEqual(h.active, ['session-one', null]);
+  assert.equal(h.sessions.at(-1), null);
+  assert.deepEqual(h.sent, []);
+  await flush();
+  assert.deepEqual(h.sent.map(item => item.event), ['remote-control:stop']);
+  assert.equal(h.injected.length, 0);
+  h.lifecycle.dispose();
+});
+
+test('a failed stop notification cannot undo local revocation', async t => {
+  const h = harness();
+  await h.start('sharer');
+  const warn = t.mock.method(console, 'warn', () => {});
+  h.setOnEmit(event => {
+    if (event === 'remote-control:stop') throw new Error('transport closed');
+  });
+  h.emergency();
+  await flush();
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(h.sessions.at(-1), null);
+  h.events.emit('remote-control:input', { sessionId: 'session-one', input });
+  assert.equal(h.injected.length, 0);
+  assert.deepEqual(h.active, ['session-one', null]);
+  h.lifecycle.dispose();
+});
+
+test('a deferred stop cannot travel on the next connection', async () => {
+  const h = harness();
+  await h.start('sharer');
+  h.lifecycle.stop();
+  h.disconnect();
+  h.socket.connected = true;
+  h.events.emit('connect');
+  await flush();
+  assert.deepEqual(h.active, ['session-one', null]);
+  assert.equal(h.sent.length, 0);
+  await h.start('sharer', 'session-two');
+  assert.equal(h.sessions.at(-1)?.sessionId, 'session-two');
+  h.lifecycle.dispose();
+  await flush();
+  assert.deepEqual(h.sent[0]?.args, [{ sessionId: 'session-two' }]);
+});
+
 test('disconnect immediately revokes native control and replay cannot restore the session', async () => {
   const h = harness();
   await h.start('sharer');
@@ -389,5 +550,29 @@ test('an activation failure surfaces the reason reported by the main process', a
   assert.deepEqual(h.active, ['session-one', null]);
   assert.equal(h.sessions.at(-1), null);
   assert.equal(h.notices.at(-1), '紧急停止快捷键已被其他程序占用');
+  h.lifecycle.dispose();
+});
+
+test('ordinary remote-control approval rejects an unsolicited uacControl upgrade and explicit UAC approval scopes secure-desktop state to that session', async () => {
+  const h = harness();
+  assert.equal(h.lifecycle.expectStart('sharer', approved), true);
+  h.events.emit('remote-control:started', { ...session('sharer'), desktopInput: 1, desktopSync: 1, uacControl: 1 });
+  await flush();
+  assert.equal(h.active.length, 0, 'sharer must never activate UAC service when B did not approve UAC');
+  assert.equal(h.sent.some(item => item.event === 'remote-control:stop'), true);
+
+  h.sent.length = 0;
+  assert.equal(h.lifecycle.expectStart('sharer', { ...approved, uacControl: 1 }), true);
+  h.events.emit('remote-control:started', { ...session('sharer', 'session-uac'), desktopInput: 1, desktopSync: 1, uacControl: 1 });
+  await flush();
+  assert.deepEqual(h.active, ['session-uac']);
+  assert.deepEqual(h.activeUac, [1]);
+
+  h.emitSecureDesktop({ sessionId: 'session-uac', active: true, kind: 'uac' });
+  assert.deepEqual(h.secureStates, [true]);
+  assert.ok(h.sent.some(item => item.event === 'remote-control:secure-desktop' && item.args[0]?.active === true));
+  h.lifecycle.stop();
+  assert.deepEqual(h.secureStates, [true, false]);
+  assert.deepEqual(h.active, ['session-uac', null]);
   h.lifecycle.dispose();
 });

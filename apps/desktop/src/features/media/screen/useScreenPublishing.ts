@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Socket } from 'socket.io-client';
 import { Device } from 'mediasoup-client';
 import type { NativeScreenColorSpace } from '../../../../electron/native-screen-capture-protocol';
@@ -144,6 +144,85 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
   const updateQueue = useRef<ScreenUpdateQueue | null>(null);
   const nativePublication = useRef<NativeScreenPublication | null>(null);
   const refreshMobileVariant = useMobileScreenVariant(deps.socket, deps.deviceRef, deps.screenProducer, deps.localScreenRef);
+
+  // Fallback when screen share runs via getDisplayMedia instead of native capture:
+  // temporarily swap the published track to a MediaStreamTrackGenerator fed by
+  // Cove's UAC secure-desktop frames while Winlogon is active, then swap back.
+  useEffect(() => {
+    if (!deps.isSharing) return;
+    const bridge = typeof window === 'undefined' ? undefined : window.coveRemoteControl;
+    if (!bridge?.onSecureDesktopFrame || !bridge?.onSecureDesktopState) return;
+    const Generator = (globalThis as typeof globalThis & {
+      MediaStreamTrackGenerator?: new (init: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> };
+    }).MediaStreamTrackGenerator;
+    if (!Generator) return;
+
+    let secureTrack: (MediaStreamTrack & { writable: WritableStream<VideoFrame> }) | null = null;
+    let secureWriter: WritableStreamDefaultWriter<VideoFrame> | null = null;
+    let swapped = false;
+    let restoring = false;
+
+    const restoreOriginalTrack = () => {
+      if (restoring) return;
+      restoring = true;
+      const producer = deps.screenProducer.current;
+      const originalTrack = deps.localScreenRef.current?.getVideoTracks()[0];
+      const finishCleanup = () => {
+        const writer = secureWriter;
+        const track = secureTrack;
+        secureWriter = null;
+        secureTrack = null;
+        swapped = false;
+        restoring = false;
+        if (writer) {
+          void writer.abort().catch(() => {}).finally(() => {
+            try { writer.releaseLock(); } catch { /* ignore */ }
+          });
+        }
+        try { track?.stop(); } catch { /* ignore */ }
+      };
+      if (swapped && producer && !producer.closed && originalTrack && originalTrack.readyState === 'live') {
+        void producer.replaceTrack({ track: originalTrack }).catch(() => {}).finally(finishCleanup);
+      } else {
+        finishCleanup();
+      }
+    };
+
+    const offState = bridge.onSecureDesktopState(state => {
+      if (!state.active) restoreOriginalTrack();
+    });
+    const offFrame = bridge.onSecureDesktopFrame(async frame => {
+      if (nativePublication.current) return;
+      const producer = deps.screenProducer.current;
+      if (!producer || producer.closed) return;
+      if (!secureTrack) {
+        try {
+          secureTrack = new Generator({ kind: 'video' });
+          secureTrack.contentHint = 'detail';
+          secureWriter = secureTrack.writable.getWriter();
+        } catch {
+          restoreOriginalTrack();
+          return;
+        }
+      }
+      if (!secureWriter) return;
+      try {
+        await secureWriter.write(frame);
+        if (!swapped && secureTrack && deps.screenProducer.current === producer && !producer.closed) {
+          swapped = true;
+          await producer.replaceTrack({ track: secureTrack });
+        }
+      } catch {
+        restoreOriginalTrack();
+      }
+    });
+
+    return () => {
+      offFrame();
+      offState();
+      restoreOriginalTrack();
+    };
+  }, [deps.isSharing, deps.localScreenRef, deps.screenProducer]);
 
   const ensureUpdateQueue = (producer: Producer, isCurrent: () => boolean): ScreenUpdateQueue => {
     const existing = updateQueue.current;

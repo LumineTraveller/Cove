@@ -2,8 +2,16 @@ import { contextBridge, ipcRenderer, sharedTexture } from "electron";
 import type { NativeScreenDisplay, NativeScreenFrame, NativeScreenOptions, NativeScreenStartResult } from './native-screen-capture-protocol';
 import type { UpdateState } from "./updater-core";
 import type { UpdateSettings, UpdateSettingsResult } from "./update-settings-types";
-import type { CoveReopenResult, CoveWindowsAccess, RemoteControlActivation } from "./remote-control-activation";
+import type {
+  CoveReopenResult,
+  CoveUacServiceActionResult,
+  CoveUacServiceStatus,
+  CoveWindowsAccess,
+  RemoteControlActivation,
+  RemoteSecureDesktopState,
+} from "./remote-control-activation";
 import type { RemoteControlInput } from "./remote-control";
+import type { RemoteDesktopState } from '@cove/client-core';
 import type { RemoteKeyboardEvent, RemoteShortcutEvent } from "./remote-control-keys";
 import type { InstallationIntegrityState } from './integrity-state';
 
@@ -424,6 +432,62 @@ if (nativeEnabled) {
       finally { nativeCpuFrameTimingRecord('handler', handlerStartedAt); }
     }
   });
+  ipcRenderer.on('cove:native-screen:secure-frame', async (_event, metadata: NativeScreenFrame, data: ArrayBuffer) => {
+    if (!nativeFrameValid(metadata) || !(data instanceof ArrayBuffer)) {
+      ipcRenderer.send('cove:native-screen:secure-frame-done', metadata);
+      return;
+    }
+    let frame: NativeCpuVideoFrame | undefined;
+    try {
+      nativeCpuReferences.delete(metadata.requestId);
+      const listener = nativeFrameListeners.get(metadata.requestId);
+      if (listener) {
+        const VideoFrameCtor = (globalThis as {
+          VideoFrame?: new (data: ArrayBuffer, init: Record<string, unknown>) => NativeCpuVideoFrame;
+        }).VideoFrame;
+        if (typeof VideoFrameCtor === 'function') {
+          const isNv12 = metadata.pixelFormat === 'nv12';
+          const expectedBytes = isNv12
+            ? metadata.width * metadata.height * 3 / 2
+            : metadata.width * metadata.height * 4;
+          if (nativeArrayBufferByteLength.call(data) === expectedBytes) {
+            if (isNv12) {
+              const matrix = metadata.colorSpace === 'bt601-limited' ? 'smpte170m' : 'bt709';
+              frame = new VideoFrameCtor(data, {
+                format: 'NV12',
+                codedWidth: metadata.width,
+                codedHeight: metadata.height,
+                displayWidth: metadata.width,
+                displayHeight: metadata.height,
+                timestamp: metadata.timestamp,
+                layout: [{ offset: 0, stride: metadata.width }, { offset: metadata.width * metadata.height, stride: metadata.width }],
+                colorSpace: { primaries: matrix, transfer: matrix, matrix, fullRange: false },
+                transfer: [data],
+              });
+            } else {
+              frame = new VideoFrameCtor(data, {
+                format: 'BGRA',
+                codedWidth: metadata.width,
+                codedHeight: metadata.height,
+                displayWidth: metadata.width,
+                displayHeight: metadata.height,
+                timestamp: metadata.timestamp,
+                layout: [{ offset: 0, stride: metadata.width * 4 }],
+                colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+                transfer: [data],
+              });
+            }
+            await listener(frame, metadata);
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[native-screen] secure_desktop_frame_error', error instanceof Error ? error.name : 'unknown');
+    } finally {
+      try { frame?.close(); } catch { /* ignore */ }
+      ipcRenderer.send('cove:native-screen:secure-frame-done', metadata);
+    }
+  });
   if (nativeGpuEnabled) sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: imported }, metadata: NativeScreenFrame) => {
     if (nativeEarlyImportRelease) return receiveEarlyImportRelease(imported, metadata);
     let frame: ReturnType<typeof imported.getVideoFrame> | undefined;
@@ -634,10 +698,67 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
     ipcRenderer.invoke("cove:remote-control:windows-access"),
   reopenAsAdministrator: (): Promise<CoveReopenResult> =>
     ipcRenderer.invoke("cove:remote-control:reopen-as-administrator"),
+  getUacServiceStatus: (): Promise<CoveUacServiceStatus> =>
+    ipcRenderer.invoke('cove:remote-control:uac-service-status'),
+  installUacService: (): Promise<CoveUacServiceActionResult> =>
+    ipcRenderer.invoke('cove:remote-control:uac-service-install'),
+  uninstallUacService: (): Promise<CoveUacServiceActionResult> =>
+    ipcRenderer.invoke('cove:remote-control:uac-service-uninstall'),
   setKeyboardCapture: (active: boolean, desktop = false): void =>
     ipcRenderer.send("cove:remote-control:keyboard-capture", active, desktop),
   gameMouseReady: (): Promise<boolean> =>
     ipcRenderer.invoke('cove:remote-control:game-mouse-ready'),
+  onDesktopState: (listener: (state: RemoteDesktopState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: RemoteDesktopState) => listener(state);
+    ipcRenderer.on('cove:remote-control:desktop-state', handler);
+    return () => ipcRenderer.off('cove:remote-control:desktop-state', handler);
+  },
+  onSecureDesktopState: (listener: (state: RemoteSecureDesktopState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: RemoteSecureDesktopState) => listener(state);
+    ipcRenderer.on('cove:remote-control:secure-desktop-state', handler);
+    return () => ipcRenderer.off('cove:remote-control:secure-desktop-state', handler);
+  },
+  onSecureDesktopFrame: (listener: (frame: unknown, metadata: { width: number; height: number; timestamp: number }) => Promise<void>) => {
+    const handler = async (
+      _event: Electron.IpcRendererEvent,
+      meta: { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: string; timestamp: number },
+      data: ArrayBuffer,
+    ) => {
+      let frame: { close(): void } | undefined;
+      try {
+        const VideoFrameCtor = (globalThis as {
+          VideoFrame?: new (buffer: ArrayBuffer, init: Record<string, unknown>) => { close(): void };
+        }).VideoFrame;
+        if (typeof VideoFrameCtor === 'function' && data instanceof ArrayBuffer && meta &&
+            meta.width >= 2 && meta.height >= 2) {
+          const isNv12 = meta.pixelFormat === 'nv12';
+          const matrix = meta.colorSpace === 'bt601-limited' ? 'smpte170m' : 'bt709';
+          frame = isNv12
+            ? new VideoFrameCtor(data, {
+                format: 'NV12', codedWidth: meta.width, codedHeight: meta.height,
+                displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
+                layout: [{ offset: 0, stride: meta.width }, { offset: meta.width * meta.height, stride: meta.width }],
+                colorSpace: { primaries: matrix, transfer: matrix, matrix, fullRange: false },
+                transfer: [data],
+              })
+            : new VideoFrameCtor(data, {
+                format: 'BGRA', codedWidth: meta.width, codedHeight: meta.height,
+                displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
+                layout: [{ offset: 0, stride: meta.width * 4 }],
+                colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+                transfer: [data],
+              });
+          await listener(frame, { width: meta.width, height: meta.height, timestamp: meta.timestamp });
+        }
+      } catch { /* fallback frame errors must never terminate active session */ }
+      finally {
+        try { frame?.close(); } catch { /* ignore */ }
+        ipcRenderer.send('cove:remote-control:secure-frame-done');
+      }
+    };
+    ipcRenderer.on('cove:remote-control:secure-frame', handler);
+    return () => ipcRenderer.off('cove:remote-control:secure-frame', handler);
+  },
   onMouseMode: (listener: (sessionId: string, relative: boolean) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, id: string, relative: boolean) => listener(id, relative);
     ipcRenderer.on('cove:remote-control:mouse-mode', handler);
@@ -653,8 +774,8 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
     ipcRenderer.on("cove:remote-control:system-shortcut", handler);
     return () => ipcRenderer.off("cove:remote-control:system-shortcut", handler);
   },
-  setActive: (sessionId: string | null, desktopInput?: 1): Promise<RemoteControlActivation> =>
-    ipcRenderer.invoke("cove:remote-control:set-active", sessionId, desktopInput),
+  setActive: (sessionId: string | null, desktopInput?: 1, desktopSync?: 1, uacControl?: 1): Promise<RemoteControlActivation> =>
+    ipcRenderer.invoke("cove:remote-control:set-active", sessionId, desktopInput, desktopSync, uacControl),
   sendInput: (sessionId: string, input: RemoteControlInput): Promise<boolean> =>
     ipcRenderer.invoke("cove:remote-control:input", sessionId, input),
   onEmergencyStop: (listener: (reason?: string) => void) => {

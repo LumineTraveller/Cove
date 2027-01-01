@@ -1,6 +1,6 @@
 {
   "name": "cove-client",
-  "version": "2.2.5",
+  "version": "2.2.6",
   "description": "Cove - 即时通讯客户端",
   "author": "Cove",
   "private": true,
@@ -8,13 +8,14 @@
   "scripts": {
     "dev": "vite",
     "remote-input:build": "node electron/build-remote-input.cjs",
+    "uac-service:build": "node electron/build-uac-service.cjs --self-test",
     "application-audio:build": "node electron/build-application-audio.cjs",
     "native-screen-capture:build": "node electron/build-native-screen-capture.cjs --output build/native-screen-capture-helper.exe --self-test",
     "test:native-screen-capture": "tsx --test tests/nativeScreenDiagnostics.test.ts tests/nativeScreenTiming.test.ts tests/nativeScreenRendererActivity.test.ts tests/screenShareActivity.test.ts tests/nativeGpuSnapshotFrameSink.test.ts tests/nativeWorkerFrameSink.test.ts tests/nativeFrameWorkerRuntime.test.ts tests/nativeFrameWriteQueue.test.ts tests/nativeCanvasFrameSink.test.ts tests/nativeScreenCapture.test.ts tests/nativeScreenCapturePolicy.test.ts tests/nativeFrameStability.test.ts tests/nativeScreenRecovery.test.ts tests/nativeScreenCaptureController.test.ts tests/nativeScreenCpuDelivery.test.ts tests/nativeScreenCpuBufferPipeline.test.ts && node --test tests/nativeScreenPreload.test.cjs tests/nativeScreenCpuAckIpc.test.cjs tests/nativeScreenBackgroundWiring.test.cjs",
     "test:application-audio-sources": "tsx --test tests/applicationAudioSources.test.ts && node tests/applicationAudioSources.native.cjs",
     "prepare:rnnoise-assets": "node tools/prepare-rnnoise-assets.cjs",
     "voice-output:build": "node electron/build-voice-output.cjs",
-    "electron:compile": "npm run voice-output:build && npm run remote-input:build && npm run application-audio:build && node electron/build-annotation-window.cjs && tsc -p electron/tsconfig.json",
+    "electron:compile": "npm run voice-output:build && npm run remote-input:build && npm run uac-service:build && npm run application-audio:build && node electron/build-annotation-window.cjs && tsc -p electron/tsconfig.json",
     "test:updater": "npm run electron:compile && node --test tests/updater.test.cjs tests/update-settings.test.cjs tests/gitee-installer-cache.test.cjs tests/differential-baseline.test.cjs tests/stable-nsis-updater.test.cjs tests/server-certificate-policy.test.cjs",
     "test:installation-integrity-manifest": "node --test tests/installation-integrity-manifest.test.cjs tests/native-capture-packaging.test.cjs",
     "test:installation-integrity": "npm run electron:compile && tsx --test tests/installationIntegrity.test.ts && node --test tests/integrityIpc.test.cjs tests/integrityHandoff.test.cjs tests/installationIntegrityView.test.cjs tests/installation-integrity-manifest.test.cjs tests/native-capture-packaging.test.cjs",
@@ -32,7 +33,7 @@
     "test:screen-capture": "tsx --test tests/screenCapture.test.ts tests/screenCaptureFeatures.test.ts tests/screenPreferences.test.ts tests/screenPublishing.test.ts tests/screenVideoPresentation.test.ts tests/screenPictureInPicture.test.ts tests/screenPublicationLifecycle.test.ts tests/screenCodecCompatibility.test.ts tests/screenEncodingParameterUpdate.test.ts tests/av1ScreenSenderWorker.test.ts tests/av1SequenceHeader.test.ts",
     "test:member-ordering": "tsx --test tests/memberOrdering.test.ts",
     "test:account-auth": "tsx --test tests/accountAuth.test.ts tests/serverIdentity.test.ts tests/serverSecurity.test.ts tests/accountPasswordStore.test.ts tests/accountPasswordMemory.test.ts tests/startupLogin.test.ts tests/serverAccessStore.test.ts tests/serverAccessMemory.test.ts",
-    "test:remote-control": "tsx --test tests/remoteControl.test.ts tests/remoteInputQueue.test.ts tests/remoteInputController.test.ts tests/remoteControlSession.test.ts tests/remoteAdministrator.test.ts tests/remotePhoneEditor.test.ts tests/remoteInputHelper.test.ts",
+    "test:remote-control": "tsx --test tests/remoteControl.test.ts tests/remoteInputQueue.test.ts tests/remoteInputController.test.ts tests/remoteControlSession.test.ts tests/remoteAdministrator.test.ts tests/remotePhoneEditor.test.ts tests/remoteInputHelper.test.ts tests/uacServiceClient.test.ts",
     "test:annotations": "tsx --test tests/annotationGeometryModel.test.ts tests/annotationCursor.test.ts tests/annotationOverlayState.test.ts tests/annotationOverlayInput.test.ts && node --test tests/annotationOverlayController.test.cjs",
     "test:rooms": "tsx --test tests/roomSettings.test.ts tests/sharedChatLayout.test.ts tests/controlBallResponsivePolicy.test.ts && node --test tests/roomNavigation.test.cjs",
     "test:window-resize": "tsx --test tests/windowResize.test.ts",
@@ -119,6 +120,10 @@
         {
           "from": "build/remote-input-helper.exe",
           "to": "remote-input-helper.exe"
+        },
+        {
+          "from": "build/cove-uac-service.exe",
+          "to": "cove-uac-service.exe"
         },
         {
           "from": "build/remote-shortcut-helper.exe",

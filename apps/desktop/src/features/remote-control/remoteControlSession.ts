@@ -1,11 +1,12 @@
 import type { RemoteControlInput } from './remoteControl';
-import type { RemoteControlActivation } from '../../../electron/remote-control-activation';
-import { needsDesktopInput, RemoteInputRoute, type RemoteInputOffer, type RemoteInputSwitch } from '@cove/client-core';
+import type { RemoteControlActivation, RemoteSecureDesktopState } from '../../../electron/remote-control-activation';
+import { needsDesktopInput, RemoteInputRoute, type RemoteDesktopState, type RemoteInputOffer, type RemoteInputSwitch } from '@cove/client-core';
 import { DesktopInputSender } from './desktopInput';
 import { interactionTiming } from '../media/diagnostics/interactionTiming';
 import { openRemoteInputWire, remoteInputHost } from './remoteInputWire';
 
 export interface ApprovedController {
+  uacControl?: 1;
   requestId: string;
   controllerSocketId: string;
   controllerUserId?: string;
@@ -13,6 +14,8 @@ export interface ApprovedController {
 
 export interface RemoteControlSession {
   desktopInput?: 1;
+  desktopSync?: 1;
+  uacControl?: 1;
   requestId?: string;
   controllerSocketId?: string;
   nativeTouch?: 1;
@@ -25,6 +28,11 @@ export interface RemoteControlSession {
   sharerUserId?: string;
   controllerName?: string;
   controllerUserId?: string;
+}
+
+export interface RemoteDesktopWait extends RemoteDesktopState {
+  sharerSocketId: string;
+  onPresented: () => void;
 }
 
 type Listener = (...args: any[]) => void;
@@ -43,7 +51,9 @@ interface SessionSocket {
   io?: { engine?: InputEngine };
 }
 interface InputBridge {
-  setActive(sessionId: string | null, desktopInput?: 1): Promise<RemoteControlActivation>;
+  setActive(sessionId: string | null, desktopInput?: 1, desktopSync?: 1, uacControl?: 1): Promise<RemoteControlActivation>;
+  onDesktopState?(listener: (state: RemoteDesktopState) => void): () => void;
+  onSecureDesktopState?(listener: (state: RemoteSecureDesktopState) => void): () => void;
   sendInput(sessionId: string, input: RemoteControlInput): Promise<boolean>;
   onEmergencyStop(listener: (reason?: string) => void): () => void;
   onMouseMode?(listener: (sessionId: string, relative: boolean) => void): () => void;
@@ -57,6 +67,7 @@ export class RemoteControlLifecycle {
     role: RemoteControlSession['role']; sharerSocketId?: string; approval?: ApprovedController;
   } | null = null;
   private generation = 0;
+  private connectionEpoch = 0;
   private connected: boolean;
   private disposed = false;
   private pendingMove: { sessionId: string; input: Extract<RemoteControlInput, { type: 'pointer' }> } | null = null;
@@ -66,6 +77,11 @@ export class RemoteControlLifecycle {
   private closeWire?: () => void;
   private readonly removeEmergencyListener: (() => void) | undefined;
   private readonly removeMouseListener: (() => void) | undefined;
+  private readonly removeDesktopListener: (() => void) | undefined;
+  private readonly removeSecureDesktopListener: (() => void) | undefined;
+  private desktopWait: RemoteDesktopWait | null = null;
+  private secureDesktopActive = false;
+  private desktopCycle = 0;
   private relativeMouse = false;
 
   constructor(
@@ -77,6 +93,8 @@ export class RemoteControlLifecycle {
       onSession: (session: RemoteControlSession | null) => void;
       onInputTransport?: (transport: 'QUIC' | 'Socket.IO') => void;
       onMouseMode?: (relative: boolean) => void;
+      onDesktopWait?: (wait: RemoteDesktopWait | null) => void;
+      onSecureDesktop?: (active: boolean) => void;
       onPlaybackPeer?: (sharerSocketId: string | null) => void;
       onNotice: (reason: string) => void;
     },
@@ -85,6 +103,23 @@ export class RemoteControlLifecycle {
     options.socket.on('remote-control:started', this.onStarted);
     options.socket.on('remote-control:input', this.onInput);
     options.socket.on('remote-control:mouse-mode', this.onRemoteMouseMode);
+    options.socket.on('remote-control:desktop-state', this.onRemoteDesktopState);
+    options.socket.on('remote-control:secure-desktop', this.onRemoteSecureDesktop);
+    this.removeDesktopListener = options.bridge?.onDesktopState?.(state => {
+      const grant = this.current ?? this.pending;
+      if (this.canUseConnection() && grant?.role === 'sharer' && grant.desktopSync === 1 &&
+          grant.sessionId === state.sessionId)
+        options.socket.emit('remote-control:desktop-state', state);
+    });
+    this.removeSecureDesktopListener = options.bridge?.onSecureDesktopState?.(state => {
+      const grant = this.current ?? this.pending;
+      if (this.canUseConnection() && grant?.role === 'sharer' && grant.uacControl === 1 &&
+          grant.sessionId === state.sessionId) {
+        this.secureDesktopActive = state.active;
+        this.options.onSecureDesktop?.(state.active);
+        options.socket.emit('remote-control:secure-desktop', state);
+      }
+    });
     this.removeMouseListener = options.bridge?.onMouseMode?.((sessionId, relative) => {
       const grant = this.current ?? this.pending;
       if (!this.canUseConnection() || grant?.role !== 'sharer' || grant.sessionId !== sessionId ||
@@ -97,7 +132,7 @@ export class RemoteControlLifecycle {
     options.socket.on('disconnect', this.onDisconnect);
     options.socket.on('connect', this.onConnect);
     this.removeEmergencyListener = options.bridge?.onEmergencyStop((reason) => {
-      if ((this.current ?? this.pending)?.role === 'sharer')
+      if ((this.current ?? this.pending ?? this.expected)?.role === 'sharer')
         this.stop(true, reason ?? '已通过紧急快捷键终止远程控制');
     });
   }
@@ -109,7 +144,10 @@ export class RemoteControlLifecycle {
     const approval = role === 'sharer' && peer && typeof peer === 'object' ? peer : undefined;
     if (role === 'sharer' && (!approval || typeof approval.requestId !== 'string' || !approval.requestId ||
         typeof approval.controllerSocketId !== 'string' || !approval.controllerSocketId)) return false;
-    this.expected = { role, sharerSocketId: target, approval: approval && { ...approval } };
+    this.expected = {
+      role, sharerSocketId: target,
+      approval: approval && { ...approval },
+    };
     // Let the receiver release extra buffering while the sharer decides.
     if (previous !== target) this.options.onPlaybackPeer?.(target ?? null);
     return true;
@@ -119,6 +157,7 @@ export class RemoteControlLifecycle {
     const restorePlayback = this.expected?.sharerSocketId;
     this.expected = null;
     if (restorePlayback) this.options.onPlaybackPeer?.(null);
+    return true;
   }
 
   private canUseConnection() {
@@ -133,17 +172,19 @@ export class RemoteControlLifecycle {
 
   private readonly onDisconnect = () => {
     this.connected = false;
+    this.connectionEpoch++;
     this.stop(false, '连接已断开，远程控制已停止');
   };
 
   private readonly onStarted = async (session: RemoteControlSession) => {
-    if (session.roomId !== this.options.roomId || !this.canUseConnection()) return;
+    if (session?.roomId !== this.options.roomId || !this.canUseConnection() || typeof session.sessionId !== 'string') return;
     const expected = this.expected;
     const approval = expected?.approval;
-    if (expected?.role !== session.role ||
+    if (!expected || expected.role !== session.role ||
         (session.role === 'sharer' && (!approval || approval.requestId !== session.requestId ||
           approval.controllerSocketId !== session.controllerSocketId ||
-          (approval.controllerUserId && approval.controllerUserId !== session.controllerUserId))) ||
+          (approval.controllerUserId && approval.controllerUserId !== session.controllerUserId) ||
+          (session.uacControl === 1) !== (approval.uacControl === 1))) ||
         (expected.sharerSocketId && session.sharerSocketId && expected.sharerSocketId !== session.sharerSocketId)) {
       // A start arriving after a local cancellation must not re-enable input.
       if (
@@ -159,7 +200,12 @@ export class RemoteControlLifecycle {
     let failure: string | null = null;
     if (session.role === 'sharer') {
       try {
-        const activation = await this.options.bridge?.setActive(session.sessionId, session.desktopInput);
+        const activation = await this.options.bridge?.setActive(
+          session.sessionId,
+          session.desktopInput,
+          session.desktopSync,
+          session.uacControl,
+        );
         if (!activation?.ok) failure = activation?.reason ?? '本机远程输入组件不可用，控制已终止';
       } catch {
         failure = '本机远程输入组件不可用，控制已终止';
@@ -186,6 +232,44 @@ export class RemoteControlLifecycle {
     this.options.onInputTransport?.('Socket.IO');
     this.options.onSession(session);
     if (session.quic === 1 && this.current === session) this.openRoute(session);
+  };
+
+  private readonly onRemoteDesktopState = (data?: RemoteDesktopState) => {
+    const session = this.current;
+    if (!this.canUseConnection() || session?.role !== 'controller' || !session.sharerSocketId ||
+        session.desktopSync !== 1 || !this.desktopSender || data?.sessionId !== session.sessionId) return;
+    const { sessionId, cycle, phase } = data;
+    if (phase === 'paused') {
+      if (cycle !== this.desktopCycle + 1 || this.desktopWait?.phase === 'paused') return;
+      this.desktopCycle = cycle;
+      this.pendingMove = null;
+      this.clearTransportWait();
+      this.desktopSender.resetDesktop();
+      interactionTiming.endMotion();
+    } else if (phase !== 'restoring' || this.desktopWait?.phase !== 'paused' || cycle !== this.desktopCycle) return;
+    const wait: RemoteDesktopWait = {
+      sessionId, cycle, phase, sharerSocketId: session.sharerSocketId,
+      onPresented: () => {
+        if (phase !== 'restoring' || this.desktopWait !== wait || this.current !== session || !this.canUseConnection()) return;
+        // Use the same reliable edge order as keyboard input. A separate
+        // Socket.IO acknowledgement could overtake an old QUIC button-down.
+        this.transmit({ type: 'held', keys: [], buttons: 0, desktopResume: cycle });
+        if (this.desktopWait !== wait) return;
+        this.desktopWait = null;
+        this.options.onDesktopWait?.(null);
+      },
+    };
+    this.desktopWait = wait;
+    this.options.onDesktopWait?.(wait);
+  };
+
+  private readonly onRemoteSecureDesktop = (data?: RemoteSecureDesktopState) => {
+    const session = this.current;
+    if (!this.canUseConnection() || session?.role !== 'controller' || session.uacControl !== 1 ||
+        data?.sessionId !== session.sessionId || typeof data.active !== 'boolean') return;
+    if (this.secureDesktopActive === data.active) return;
+    this.secureDesktopActive = data.active;
+    this.options.onSecureDesktop?.(data.active);
   };
 
   private readonly onRemoteMouseMode = (data?: { sessionId: string; relative: boolean }) => {
@@ -266,7 +350,7 @@ export class RemoteControlLifecycle {
   };
 
   send(input: RemoteControlInput) {
-    if (!this.canUseConnection() || this.current?.role !== 'controller') return;
+    if (!this.canUseConnection() || this.current?.role !== 'controller' || this.desktopWait) return;
     if (input.type === 'touch' || input.type === 'held' || (input.type === 'text' && this.current.textInput !== 1)) return;
     if (this.desktopSender) this.desktopSender.send(input);
     else if (!needsDesktopInput(input)) this.transmit(input);
@@ -332,25 +416,44 @@ export class RemoteControlLifecycle {
 
   stop(notifyServer = true, reason?: string) {
     const session = this.current ?? this.pending;
-    this.cancelExpectedStart();
+    // Revoke before any callbacks (including route.close) can deliver more input.
+    this.current = null;
+    this.pending = null;
     this.generation += 1;
+    if (session?.role === 'sharer') void this.options.bridge?.setActive(null).catch(() => {});
+    if (session && notifyServer && this.canUseConnection()) {
+      const epoch = this.connectionEpoch;
+      const { socket } = this.options;
+      const { sessionId } = session;
+      // A final stop still belongs to this socket when the room unmounts.
+      // Never let Socket.IO buffer it across a disconnect.
+      queueMicrotask(() => {
+        if (epoch !== this.connectionEpoch || !socket.connected) return;
+        try {
+          socket.emit('remote-control:stop', { sessionId });
+        } catch {
+          console.warn('[remote-control] stop notification failed after local revocation');
+        }
+      });
+    }
+    this.cancelExpectedStart();
     if (this.relativeMouse && session?.role === 'controller') this.options.onMouseMode?.(false);
     this.relativeMouse = false;
+    if (this.desktopWait) this.options.onDesktopWait?.(null);
+    this.desktopWait = null;
+    if (this.secureDesktopActive) this.options.onSecureDesktop?.(false);
+    this.secureDesktopActive = false;
+    this.desktopCycle = 0;
     this.desktopSender?.close();
     if (session?.desktopInput === 1) interactionTiming.endMotion();
     this.desktopSender = undefined;
     this.pendingMove = null;
     this.clearTransportWait();
-    this.current = null;
-    this.pending = null;
     this.inputRoute?.close();
     this.inputRoute = null;
     this.closeWire?.();
     this.closeWire = undefined;
     if (session?.role === 'controller') this.options.onPlaybackPeer?.(null);
-    if (session?.role === 'sharer') void this.options.bridge?.setActive(null).catch(() => {});
-    if (session && notifyServer && this.canUseConnection())
-      this.options.socket.emit('remote-control:stop', { sessionId: session.sessionId });
     if (!this.disposed) {
       this.options.onSession(null);
       if (session && reason) this.options.onNotice(reason);
@@ -364,11 +467,15 @@ export class RemoteControlLifecycle {
     socket.off('remote-control:started', this.onStarted);
     socket.off('remote-control:input', this.onInput);
     socket.off('remote-control:mouse-mode', this.onRemoteMouseMode);
+    socket.off('remote-control:desktop-state', this.onRemoteDesktopState);
+    socket.off('remote-control:secure-desktop', this.onRemoteSecureDesktop);
     socket.off('remote-control:quic-state', this.onRouteSignal);
     socket.off('remote-control:stopped', this.onStopped);
     socket.off('disconnect', this.onDisconnect);
     socket.off('connect', this.onConnect);
     this.removeEmergencyListener?.();
     this.removeMouseListener?.();
+    this.removeDesktopListener?.();
+    this.removeSecureDesktopListener?.();
   }
 }

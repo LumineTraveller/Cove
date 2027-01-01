@@ -65,6 +65,7 @@ test('actual main-window permission handlers allow fullscreen only for the Cove 
       if (id === './native-screen-capture') return { NativeScreenCaptureController: class {} };
       if (id === './application-audio') return { ApplicationAudioCaptureController: class {} };
       if (id === './remote-administrator') return require('../dist-electron/remote-administrator.js');
+      if (id === './uac-service-client') return { UacPipeSessionBackend: class {}, UacServiceManager: class {} };
       if (id === './remote-control') return { RemoteInputController: class { stop() {} setActive() { return true; } send() { return true; } } };
       if (id === './remote-shortcut-capture') return { RemoteShortcutCapture: class {} };
       if (id === './annotation-overlay') return { AnnotationOverlayController: class {} };

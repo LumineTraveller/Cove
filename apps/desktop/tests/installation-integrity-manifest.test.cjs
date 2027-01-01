@@ -44,6 +44,7 @@ function fixture(t) {
     'resources/application-audio-helper.exe', 'resources/elevate.exe',
     'resources/app.asar.unpacked/node_modules/loopback-capture/build/Release/capture.node',
   ]) write(file);
+  write('resources/cove-uac-service.exe', pe());
   write('resources/screen-audio-loopback.exe', pe());
   write('resources/voice-output-helper.exe', pe());
   write('resources/native-screen-capture-helper.exe', pe());
@@ -124,7 +125,7 @@ test('refuses missing mandatory helpers instead of describing a partial release'
   await assert.rejects(generateInstallationIntegrity(options), /Missing required version payload/);
 });
 
-for (const native of ['voice-output-helper.exe', 'screen-audio-loopback.exe', 'native-screen-capture-helper.exe', 'native-screen-handles.node']) {
+for (const native of ['cove-uac-service.exe', 'voice-output-helper.exe', 'screen-audio-loopback.exe', 'native-screen-capture-helper.exe', 'native-screen-handles.node']) {
   test(`requires a Windows x64 ${native} in the packaged payload`, async t => {
     const { root, write, options } = fixture(t);
     const relative = `resources/${native}`;

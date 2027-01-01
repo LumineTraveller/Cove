@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { needsDesktopInput, nextTouchMask, REMOTE_BUTTON_MASK, type RemoteControlInput } from '@cove/client-core';
+import { needsDesktopInput, nextTouchMask, REMOTE_BUTTON_MASK, type RemoteControlInput, type RemoteDesktopState } from '@cove/client-core';
 export { sanitizeRemoteControlInput, type RemoteControlInput } from '@cove/client-core';
 
 export const REMOTE_CONTROL_REQUEST_TTL_MS = 30_000;
@@ -7,6 +7,7 @@ const MAX_INPUTS_PER_SECOND = 240;
 
 export interface RemoteControlRequest {
   desktopInput?: 1;
+  desktopSync?: 1;
   requestId: string;
   roomId: string;
   controllerSocketId: string;
@@ -16,6 +17,8 @@ export interface RemoteControlRequest {
 
 export interface RemoteControlSession {
   desktopInput?: 1;
+  desktopSync?: 1;
+  uacControl?: 1;
   nativeTouch?: 1;
   textInput?: 1;
   sessionId: string;
@@ -33,6 +36,7 @@ export class RemoteControlRegistry {
   private readonly inputWindows = new Map<string, { startedAt: number; count: number }>();
   private readonly pressedInputs = new Map<string, Set<string>>();
   private readonly touches = new WeakMap<RemoteControlSession, number>();
+  private readonly desktops = new WeakMap<RemoteControlSession, { cycle: number; phase: RemoteDesktopState['phase'] | 'active' }>();
 
   constructor(private readonly createId: () => string = randomUUID) {}
 
@@ -137,6 +141,18 @@ export class RemoteControlRegistry {
     return { ok: true, value: { request, session } };
   }
 
+  reportDesktop(session: RemoteControlSession, { cycle, phase }: RemoteDesktopState): boolean {
+    if (session.desktopSync !== 1 || this.sessions.get(session.sessionId) !== session ||
+        !Number.isInteger(cycle) || cycle < 1 || cycle > 0x7fffffff) return false;
+    const previous = this.desktops.get(session);
+    if (phase === 'paused') {
+      if (cycle !== (previous?.cycle ?? 0) + 1 || previous?.phase === 'paused') return false;
+      this.pressedInputs.delete(session.sessionId);
+    } else if (phase !== 'restoring' || previous?.phase !== 'paused' || previous.cycle !== cycle) return false;
+    this.desktops.set(session, { cycle, phase });
+    return true;
+  }
+
   authorizeInput(
     sessionId: string,
     controllerSocketId: string,
@@ -147,6 +163,16 @@ export class RemoteControlRegistry {
     if (!session || session.controllerSocketId !== controllerSocketId) return null;
     if (input && needsDesktopInput(input) && session.desktopInput !== 1) return null;
     if (input?.type === 'text' && session.textInput !== 1) return null;
+    const desktop = session.desktopSync === 1 ? this.desktops.get(session) : undefined;
+    if (input?.type === 'held' && input.desktopResume !== undefined) {
+      // Admit exactly one empty fence per recovery even if a burst consumed
+      // the input budget just before Windows changed desktops.
+      if (desktop?.phase !== 'restoring' || desktop.cycle !== input.desktopResume ||
+          input.keys.length || input.buttons) return null;
+      desktop.phase = 'active';
+      return session;
+    }
+    if (desktop && desktop.phase !== 'active') return null;
     let nextContacts: number | null = null;
     if (input?.type === 'touch') {
       if (session.nativeTouch !== 1) return null;
