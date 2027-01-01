@@ -60,6 +60,7 @@ function fixture(t: TestContext) {
   const ref = () => ({ current: null as any });
   const noop = () => {};
   const mediaGeneration = { current: 0 }, screenProducer = ref(), screenAudioProducer = ref(), localScreenRef = ref();
+  const resetScreenPublishingRef = { current: null as (() => void) | null };
   const sendTransport = { current: { produce: async (options: any) => { produced.push(options); return publish(options); } } as any };
   const settings = { preset: '720p', fps: 30, gameMode: false, nativeResolution: false, audio: false };
   const signalEvents = new EventEmitter();
@@ -85,12 +86,12 @@ function fixture(t: TestContext) {
     deviceRef: { current: { rtpCapabilities: { codecs: [] }, sendRtpCapabilities: { codecs: [] } } },
     armScreenRampGuard: noop, applyScreenActivity: noop, stopScreenAnalysis: noop, startScreenAnalysis: noop,
     startScreenAudio: (isCurrent?: () => boolean) => startAudio(isCurrent), clearScreenRampGuard: noop, closeScreenAudio: () => closeAudio(),
-    clearAvailableScreens: noop, clearRemoteApplicationAudios: noop,
+    clearAvailableScreens: noop, clearRemoteApplicationAudios: noop, resetScreenPublishingRef,
   } as unknown as useScreenPublishingDependencies;
   let api!: ReturnType<typeof useScreenPublishing>;
   function Probe() { api = useScreenPublishing(deps); return null; }
   renderToStaticMarkup(createElement(Probe));
-  return { api, alerts, events, produced, captureRequests, settings, mediaGeneration, screenProducer, screenAudioProducer, localScreenRef, sendTransport, deviceRef: deps.deviceRef, socket,
+  return { api, alerts, events, produced, captureRequests, settings, mediaGeneration, screenProducer, screenAudioProducer, localScreenRef, sendTransport, deviceRef: deps.deviceRef, socket, resetScreenPublishingRef,
     captures: () => captures, sharing: () => sharing, localScreen: () => localScreen,
     signalEvents, capture: (next: typeof capture) => { capture = next; }, publish: (next: typeof publish) => { publish = next; },
     startAudio: (next: typeof startAudio) => { startAudio = next; }, closeAudio: (next: typeof closeAudio) => { closeAudio = next; } };
@@ -1053,5 +1054,45 @@ test('publishing hooks bound preset capture dimensions and keep native capture u
     { video: { frameRate: { ideal: 120, max: 120 } }, audio: false },
     { video: { frameRate: { ideal: 60, max: 60 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false },
   ]);
+  assert.deepEqual(f.alerts, []);
+});
+
+test('voice reset during active native share or recovery releases display cleanly without alert', async t => {
+  const f = fixture(t), native = nativeCaptureFixture(t);
+  assert.equal(await f.api.startScreenShare('1080p', 30, false, true), true);
+  assert.equal(f.sharing(), true);
+
+  // Trigger a native capture drop and immediately switch rooms (resetVoice path)
+  // while recovery is in flight and would otherwise fail with authorization_expired.
+  const hold = native.holdNextStart();
+  native.failures.push('authorization_expired');
+  native.failLatest('stopped');
+  await until(() => native.starts.length === 2);
+
+  f.mediaGeneration.current += 1;
+  f.resetScreenPublishingRef.current?.();
+  f.screenProducer.current?.close();
+  f.screenProducer.current = null;
+  f.localScreenRef.current?.getTracks().forEach((track: any) => { track.onended = null; track.stop(); });
+  f.localScreenRef.current = null;
+  hold.resolve();
+  await flush();
+  await flush();
+
+  assert.deepEqual(native.releases, [native.authorizationId]);
+  assert.deepEqual(f.alerts, []);
+});
+
+test('voice reset during pending native startup aborts capture without alerting', async t => {
+  const f = fixture(t), native = nativeCaptureFixture(t);
+  const hold = native.holdNextStart();
+  const starting = f.api.startScreenShare('1080p', 30, false, true);
+  await until(() => native.starts.length === 1);
+
+  f.mediaGeneration.current += 1;
+  f.resetScreenPublishingRef.current?.();
+  hold.resolve();
+  assert.equal(await starting, false);
+  assert.deepEqual(native.releases, [native.authorizationId]);
   assert.deepEqual(f.alerts, []);
 });

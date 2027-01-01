@@ -45,6 +45,9 @@ test('navigation, renderer failure, destruction and app disposal release screen 
     const f = fixture(); f.send(1, true);
     f.target.emit('did-start-navigation', {}, '', false, false);
     assert.equal(f.policy(), false, 'subframe navigation does not end screen sharing');
+    f.target.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true }, '#/room/2', true, true);
+    f.target.emit('did-start-navigation', {}, '#/room/3', true, true);
+    assert.equal(f.policy(), false, 'same-document hash navigation does not end screen sharing');
     if (event === 'dispose') f.dispose();
     else if (event === 'did-start-navigation') f.target.emit(event, {}, '', false, true);
     else f.target.emit(event);

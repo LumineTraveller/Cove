@@ -1602,3 +1602,77 @@ test('secure desktop frames inject monotonically across desktop-unavailable whil
   assert.equal(h.controller.snapshot().sessions, 0);
   assert.equal(h.timers.size, 0);
 });
+
+test('same-document hash navigation does not retire an active native capture session', async () => {
+  const h = harness();
+  const selection = { sourceId: 'screen:0:0', displayId: '123', primaryDisplayId: '123', displayCount: 1,
+    sourceWidth: 2560, sourceHeight: 1440, selectedAt: 100_000 };
+  const grant = h.controller.authorizeDisplay(h.target as any, selection)!;
+  assert.ok(grant);
+  const started = h.controller.start(h.target as any, 'same_doc_nav', options, {
+    id: grant.authorizationId,
+    currentSelection: () => selection,
+  });
+  h.children[0].emitMessage(ready);
+  assert.equal((await started).ok, true);
+  assert.equal(h.controller.snapshot().activeSessions, 1);
+
+  // React Router HashRouter room switch emits did-start-navigation with isSameDocument=true / inPlace=true.
+  h.target.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true }, 'file:///index.html#/room/2', true, true);
+  h.target.emit('did-start-navigation', {}, 'file:///index.html#/room/3', true, true);
+  h.target.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false }, 'https://subframe.example', false, false);
+  assert.equal(h.controller.snapshot().activeSessions, 1);
+  assert.equal(h.sent.some(entry => entry.channel === 'cove:native-screen:ended'), false);
+
+  // A real cross-document main-frame navigation still retires the session cleanly.
+  h.target.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false }, 'about:blank', false, true);
+  assert.equal(h.controller.snapshot().activeSessions, 0);
+  h.children[0].close();
+  assert.equal(h.timers.size, 0);
+});
+
+test('secure desktop dirty-rect patches require a valid full reference and forward update metadata zero-copy', async () => {
+  const h = harness();
+  const started = h.start('secure_patch');
+  h.children[0].emitMessage(ready);
+  assert.equal((await started).ok, true);
+
+  let resetRequests = 0;
+  const patchData = Buffer.from(new ArrayBuffer(4 * 4 * 4));
+  // Patch arriving before any full frame must request a full reference instead of sending a broken patch.
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb',
+    timestamp: 1000, data: patchData, rect: [0, 0, 4, 4],
+  }, () => { resetRequests++; }), true);
+  assert.equal(resetRequests, 1);
+  assert.equal(h.sent.filter(entry => entry.channel === 'cove:native-screen:secure-frame').length, 0);
+
+  // Full frame establishes reference.
+  const fullData = Buffer.from(new ArrayBuffer(ready.width * ready.height * 4));
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb',
+    timestamp: 1001, data: fullData,
+  }, () => { resetRequests++; }), true);
+  const firstFrame = h.sent.filter(entry => entry.channel === 'cove:native-screen:secure-frame')[0];
+  assert.equal(firstFrame.data.update, undefined);
+  assert.equal(h.controller.acknowledgeSecureFrame(h.target as any, firstFrame.data), false);
+
+  // Subsequent dirty-rect patch is forwarded with exact update bounds.
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb',
+    timestamp: 1002, data: patchData, rect: [2, 4, 4, 4],
+  }, () => { resetRequests++; }), true);
+  const secondFrame = h.sent.filter(entry => entry.channel === 'cove:native-screen:secure-frame')[1];
+  assert.deepEqual(secondFrame.data.update, [2, 4, 4, 4]);
+  assert.equal(h.controller.acknowledgeSecureFrame(h.target as any, { ...secondFrame.data, resetRef: true }), true);
+
+  // After renderer signals resetRef=true, next patch asks for a fresh full frame again.
+  assert.equal(h.controller.injectSecureDesktopFrame(h.target as any, {
+    width: ready.width, height: ready.height, pixelFormat: 'bgra', colorSpace: 'srgb',
+    timestamp: 1003, data: patchData, rect: [2, 4, 4, 4],
+  }, () => { resetRequests++; }), true);
+  assert.equal(resetRequests, 2);
+
+  h.controller.reset(); h.children[0].close();
+  assert.equal(h.timers.size, 0);
+});

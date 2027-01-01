@@ -312,7 +312,9 @@ export default function ChatRoomV2({
             roomMembers.find((member) => member.socketId === socket.id)?.userId,
             profileRemarks,
           )}
-          onRoom={(id) => navigate(`/room/${id}`)}
+          onRoom={(id) => {
+            if (id !== roomId) navigate(`/room/${id}`);
+          }}
           expanded={sidebarOpen}
           setExpanded={setSidebarOpen}
           onSettings={() => {

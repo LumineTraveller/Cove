@@ -67,6 +67,12 @@ export class RemoteInputController {
     }
   }
 
+  acknowledgeSecureFrame(resetReference = false) {
+    if (this.uacControl && this.uacSession) {
+      this.uacSession.acknowledgeSecureFrame?.(resetReference);
+    }
+  }
+
   setActive(sessionId: string | null, desktopInput?: 1, desktopSync?: 1, uacControl?: 1): Promise<boolean> {
     if (!this.supported) return Promise.resolve(false);
     if (!sessionId) { this.stop(); return Promise.resolve(true); }

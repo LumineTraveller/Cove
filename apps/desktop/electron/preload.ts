@@ -301,6 +301,58 @@ async function receiveEarlyImportRelease(imported: Electron.SharedTextureImporte
   }
 }
 
+interface SecureFrameReference {
+  sessionId?: string;
+  width: number;
+  height: number;
+  pixelFormat: 'bgra' | 'nv12';
+  colorSpace?: string;
+  bytes: Uint8Array;
+}
+
+const nativeSecureReferences = new Map<string, SecureFrameReference>();
+
+function applySecureFramePatch(
+  target: Uint8Array,
+  patch: Uint8Array,
+  frameW: number,
+  frameH: number,
+  isNv12: boolean,
+  region: readonly [number, number, number, number],
+): boolean {
+  const [rx, ry, rw, rh] = region;
+  if (!Number.isInteger(rx) || !Number.isInteger(ry) || !Number.isInteger(rw) || !Number.isInteger(rh) ||
+      (rx & 1) !== 0 || (ry & 1) !== 0 || (rw & 1) !== 0 || (rh & 1) !== 0 ||
+      rx < 0 || ry < 0 || rw < 2 || rh < 2 || rx + rw > frameW || ry + rh > frameH) {
+    return false;
+  }
+  if (isNv12) {
+    const expectedPatchBytes = rw * rh * 3 / 2;
+    if (patch.byteLength !== expectedPatchBytes || target.byteLength !== frameW * frameH * 3 / 2) return false;
+    for (let row = 0; row < rh; ++row) {
+      const srcStart = row * rw;
+      target.set(patch.subarray(srcStart, srcStart + rw), (ry + row) * frameW + rx);
+    }
+    const patchUv = rw * rh;
+    const targetUv = frameW * frameH;
+    for (let row = 0; row < rh / 2; ++row) {
+      const srcStart = patchUv + row * rw;
+      target.set(patch.subarray(srcStart, srcStart + rw), targetUv + (ry / 2 + row) * frameW + rx);
+    }
+    return true;
+  }
+  const expectedPatchBytes = rw * rh * 4;
+  if (patch.byteLength !== expectedPatchBytes || target.byteLength !== frameW * frameH * 4) return false;
+  const rowBytes = rw * 4;
+  const frameStride = frameW * 4;
+  const xOff = rx * 4;
+  for (let row = 0; row < rh; ++row) {
+    const srcStart = row * rowBytes;
+    target.set(patch.subarray(srcStart, srcStart + rowBytes), (ry + row) * frameStride + xOff);
+  }
+  return true;
+}
+
 if (nativeEnabled) {
   ipcRenderer.on('cove:native-screen:release-permit', (_event, metadata: NativeScreenFrame) => {
     if (!nativeFrameValid(metadata) || metadata.storage !== undefined) return;
@@ -312,6 +364,7 @@ if (nativeEnabled) {
   ipcRenderer.on('cove:native-screen:ended', (_event, event: { requestId: string; reason: string }) => {
     if (!event || !nativeRequestId(event.requestId) || typeof event.reason !== 'string') return;
     nativeCpuReferences.delete(event.requestId);
+    nativeSecureReferences.delete(event.requestId);
     nativeEndListeners.get(event.requestId)?.(event.reason);
   });
   ipcRenderer.on('cove:native-screen:cached-gpu-frame',
@@ -326,6 +379,7 @@ if (nativeEnabled) {
         void ipcRenderer.invoke('cove:native-screen:stop', metadata.requestId, 'receiver_failed').catch(() => {});
       };
       try {
+        nativeSecureReferences.delete(metadata.requestId);
         imported = sharedTexture.subtle.finishTransferSharedTexture({ ...transfer, timestamp: metadata.timestamp });
         const listener = nativeFrameListeners.get(metadata.requestId);
         if (listener) {
@@ -365,6 +419,7 @@ if (nativeEnabled) {
       void ipcRenderer.invoke('cove:native-screen:stop', metadata.requestId, 'receiver_failed').catch(() => {});
     };
     try {
+      nativeSecureReferences.delete(metadata.requestId);
       const expectedBytes = metadata.width * metadata.height * 3 / 2;
       const byteLength = nativeArrayBufferByteLength.call(data);
       if (expectedBytes > 16 * 1024 * 1024 || ((baseSerial === undefined || baseSerial === 0) && byteLength !== expectedBytes)) {
@@ -434,10 +489,11 @@ if (nativeEnabled) {
   });
   ipcRenderer.on('cove:native-screen:secure-frame', async (_event, metadata: NativeScreenFrame, data: ArrayBuffer) => {
     if (!nativeFrameValid(metadata) || !(data instanceof ArrayBuffer)) {
-      ipcRenderer.send('cove:native-screen:secure-frame-done', metadata);
+      ipcRenderer.send('cove:native-screen:secure-frame-done', { ...metadata, resetRef: true });
       return;
     }
     let frame: NativeCpuVideoFrame | undefined;
+    let resetRef = false;
     try {
       nativeCpuReferences.delete(metadata.requestId);
       const listener = nativeFrameListeners.get(metadata.requestId);
@@ -447,13 +503,47 @@ if (nativeEnabled) {
         }).VideoFrame;
         if (typeof VideoFrameCtor === 'function') {
           const isNv12 = metadata.pixelFormat === 'nv12';
-          const expectedBytes = isNv12
+          const pixelFormat = isNv12 ? 'nv12' : 'bgra';
+          const fullBytes = isNv12
             ? metadata.width * metadata.height * 3 / 2
             : metadata.width * metadata.height * 4;
-          if (nativeArrayBufferByteLength.call(data) === expectedBytes) {
+          const incomingBytes = nativeArrayBufferByteLength.call(data);
+          let frameData: ArrayBuffer | null = null;
+          let transfer: ArrayBuffer[] = [];
+
+          if (metadata.update) {
+            const ref = nativeSecureReferences.get(metadata.requestId);
+            if (ref && ref.sessionId === metadata.sessionId &&
+                ref.width === metadata.width && ref.height === metadata.height &&
+                ref.pixelFormat === pixelFormat && ref.colorSpace === metadata.colorSpace &&
+                applySecureFramePatch(ref.bytes, new Uint8Array(data), metadata.width, metadata.height, isNv12, metadata.update)) {
+              frameData = ref.bytes.buffer as ArrayBuffer;
+              transfer = [];
+            } else {
+              nativeSecureReferences.delete(metadata.requestId);
+              resetRef = true;
+            }
+          } else if (incomingBytes === fullBytes) {
+            // Retain a clean reference copy for subsequent dirty-rect patches,
+            // while transferring the incoming standalone ArrayBuffer directly.
+            const refBytes = new Uint8Array(fullBytes);
+            refBytes.set(new Uint8Array(data));
+            nativeSecureReferences.set(metadata.requestId, {
+              sessionId: metadata.sessionId,
+              width: metadata.width,
+              height: metadata.height,
+              pixelFormat,
+              colorSpace: metadata.colorSpace,
+              bytes: refBytes,
+            });
+            frameData = data;
+            transfer = [data];
+          }
+
+          if (frameData) {
             if (isNv12) {
               const matrix = metadata.colorSpace === 'bt601-limited' ? 'smpte170m' : 'bt709';
-              frame = new VideoFrameCtor(data, {
+              frame = new VideoFrameCtor(frameData, {
                 format: 'NV12',
                 codedWidth: metadata.width,
                 codedHeight: metadata.height,
@@ -462,10 +552,10 @@ if (nativeEnabled) {
                 timestamp: metadata.timestamp,
                 layout: [{ offset: 0, stride: metadata.width }, { offset: metadata.width * metadata.height, stride: metadata.width }],
                 colorSpace: { primaries: matrix, transfer: matrix, matrix, fullRange: false },
-                transfer: [data],
+                transfer,
               });
             } else {
-              frame = new VideoFrameCtor(data, {
+              frame = new VideoFrameCtor(frameData, {
                 format: 'BGRA',
                 codedWidth: metadata.width,
                 codedHeight: metadata.height,
@@ -474,7 +564,7 @@ if (nativeEnabled) {
                 timestamp: metadata.timestamp,
                 layout: [{ offset: 0, stride: metadata.width * 4 }],
                 colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
-                transfer: [data],
+                transfer,
               });
             }
             await listener(frame, metadata);
@@ -482,10 +572,12 @@ if (nativeEnabled) {
         }
       }
     } catch (error) {
+      nativeSecureReferences.delete(metadata.requestId);
+      resetRef = true;
       console.warn('[native-screen] secure_desktop_frame_error', error instanceof Error ? error.name : 'unknown');
     } finally {
       try { frame?.close(); } catch { /* ignore */ }
-      ipcRenderer.send('cove:native-screen:secure-frame-done', metadata);
+      ipcRenderer.send('cove:native-screen:secure-frame-done', resetRef ? { ...metadata, resetRef: true } : metadata);
     }
   });
   if (nativeGpuEnabled) sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: imported }, metadata: NativeScreenFrame) => {
@@ -719,12 +811,21 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
     return () => ipcRenderer.off('cove:remote-control:secure-desktop-state', handler);
   },
   onSecureDesktopFrame: (listener: (frame: unknown, metadata: { width: number; height: number; timestamp: number }) => Promise<void>) => {
+    let fallbackRef: SecureFrameReference | null = null;
     const handler = async (
       _event: Electron.IpcRendererEvent,
-      meta: { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: string; timestamp: number },
+      meta: {
+        width: number;
+        height: number;
+        pixelFormat: 'bgra' | 'nv12';
+        colorSpace?: string;
+        timestamp: number;
+        update?: readonly [number, number, number, number];
+      },
       data: ArrayBuffer,
     ) => {
       let frame: { close(): void } | undefined;
+      let resetRef = false;
       try {
         const VideoFrameCtor = (globalThis as {
           VideoFrame?: new (buffer: ArrayBuffer, init: Record<string, unknown>) => { close(): void };
@@ -732,32 +833,68 @@ contextBridge.exposeInMainWorld("coveRemoteControl", {
         if (typeof VideoFrameCtor === 'function' && data instanceof ArrayBuffer && meta &&
             meta.width >= 2 && meta.height >= 2) {
           const isNv12 = meta.pixelFormat === 'nv12';
-          const matrix = meta.colorSpace === 'bt601-limited' ? 'smpte170m' : 'bt709';
-          frame = isNv12
-            ? new VideoFrameCtor(data, {
-                format: 'NV12', codedWidth: meta.width, codedHeight: meta.height,
-                displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
-                layout: [{ offset: 0, stride: meta.width }, { offset: meta.width * meta.height, stride: meta.width }],
-                colorSpace: { primaries: matrix, transfer: matrix, matrix, fullRange: false },
-                transfer: [data],
-              })
-            : new VideoFrameCtor(data, {
-                format: 'BGRA', codedWidth: meta.width, codedHeight: meta.height,
-                displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
-                layout: [{ offset: 0, stride: meta.width * 4 }],
-                colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
-                transfer: [data],
-              });
-          await listener(frame, { width: meta.width, height: meta.height, timestamp: meta.timestamp });
+          const pixelFormat = isNv12 ? 'nv12' : 'bgra';
+          const fullBytes = isNv12 ? meta.width * meta.height * 3 / 2 : meta.width * meta.height * 4;
+          let frameData: ArrayBuffer | null = null;
+          let transfer: ArrayBuffer[] = [];
+
+          if (meta.update) {
+            if (fallbackRef && fallbackRef.width === meta.width && fallbackRef.height === meta.height &&
+                fallbackRef.pixelFormat === pixelFormat && fallbackRef.colorSpace === meta.colorSpace &&
+                applySecureFramePatch(fallbackRef.bytes, new Uint8Array(data), meta.width, meta.height, isNv12, meta.update)) {
+              frameData = fallbackRef.bytes.buffer as ArrayBuffer;
+              transfer = [];
+            } else {
+              fallbackRef = null;
+              resetRef = true;
+            }
+          } else if (data.byteLength === fullBytes) {
+            const refBytes = new Uint8Array(fullBytes);
+            refBytes.set(new Uint8Array(data));
+            fallbackRef = {
+              width: meta.width,
+              height: meta.height,
+              pixelFormat,
+              colorSpace: meta.colorSpace,
+              bytes: refBytes,
+            };
+            frameData = data;
+            transfer = [data];
+          }
+
+          if (frameData) {
+            const matrix = meta.colorSpace === 'bt601-limited' ? 'smpte170m' : 'bt709';
+            frame = isNv12
+              ? new VideoFrameCtor(frameData, {
+                  format: 'NV12', codedWidth: meta.width, codedHeight: meta.height,
+                  displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
+                  layout: [{ offset: 0, stride: meta.width }, { offset: meta.width * meta.height, stride: meta.width }],
+                  colorSpace: { primaries: matrix, transfer: matrix, matrix, fullRange: false },
+                  transfer,
+                })
+              : new VideoFrameCtor(frameData, {
+                  format: 'BGRA', codedWidth: meta.width, codedHeight: meta.height,
+                  displayWidth: meta.width, displayHeight: meta.height, timestamp: meta.timestamp,
+                  layout: [{ offset: 0, stride: meta.width * 4 }],
+                  colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true },
+                  transfer,
+                });
+            await listener(frame, { width: meta.width, height: meta.height, timestamp: meta.timestamp });
+          }
         }
-      } catch { /* fallback frame errors must never terminate active session */ }
-      finally {
+      } catch {
+        fallbackRef = null;
+        resetRef = true;
+      } finally {
         try { frame?.close(); } catch { /* ignore */ }
-        ipcRenderer.send('cove:remote-control:secure-frame-done');
+        ipcRenderer.send('cove:remote-control:secure-frame-done', resetRef);
       }
     };
     ipcRenderer.on('cove:remote-control:secure-frame', handler);
-    return () => ipcRenderer.off('cove:remote-control:secure-frame', handler);
+    return () => {
+      fallbackRef = null;
+      ipcRenderer.off('cove:remote-control:secure-frame', handler);
+    };
   },
   onMouseMode: (listener: (sessionId: string, relative: boolean) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, id: string, relative: boolean) => listener(id, relative);

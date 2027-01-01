@@ -12,8 +12,11 @@ import { RemoteInputQueue } from '../electron/remote-input-queue';
 import { HIGHER_INTEGRITY_NOTICE, type RemoteSecureDesktopState } from '../electron/remote-control-activation';
 import type { RemoteInputController } from '../electron/remote-control';
 import {
+  UAC_FRAME_ACK_OK,
+  UAC_FRAME_ACK_RESET_REF,
   UAC_FRAME_AUTH_MAGIC,
   UAC_FRAME_MAGIC,
+  UAC_FRAME_PATCH_MAGIC,
   UacPipeSessionBackend,
   UacServiceManager,
   createUacFrameParser,
@@ -38,6 +41,30 @@ function buildBinaryFrame(width: number, height: number, pixelFormat: 'bgra' | '
   header.writeUInt32LE(colorCode, 16);
   header.writeUInt32LE(data.byteLength, 20);
   header.writeBigUInt64LE(timestamp, 24);
+  return Buffer.concat([header, data]);
+}
+
+function buildBinaryPatchFrame(
+  width: number,
+  height: number,
+  pixelFormat: 'bgra' | 'nv12',
+  colorCode: number,
+  timestamp: bigint,
+  rect: readonly [number, number, number, number],
+  data: Buffer,
+): Buffer {
+  const header = Buffer.alloc(48);
+  header.writeUInt32LE(UAC_FRAME_PATCH_MAGIC, 0);
+  header.writeUInt32LE(width, 4);
+  header.writeUInt32LE(height, 8);
+  header.writeUInt32LE(pixelFormat === 'nv12' ? 1 : 0, 12);
+  header.writeUInt32LE(colorCode, 16);
+  header.writeUInt32LE(data.byteLength, 20);
+  header.writeBigUInt64LE(timestamp, 24);
+  header.writeUInt32LE(rect[0], 32);
+  header.writeUInt32LE(rect[1], 36);
+  header.writeUInt32LE(rect[2], 40);
+  header.writeUInt32LE(rect[3], 44);
   return Buffer.concat([header, data]);
 }
 
@@ -101,6 +128,44 @@ test('createUacFrameParser decodes split BGRA and NV12 frames and rejects malfor
   assert.equal(errors, 1);
 });
 
+test('createUacFrameParser decodes split CVUP dirty-rect patches with standalone ArrayBuffers and rejects bad bounds', () => {
+  const frames: UacSecureFrame[] = [];
+  let errors = 0;
+  const parser = createUacFrameParser(f => frames.push(f), () => { errors++; });
+
+  const fullBgra = Buffer.alloc(8 * 6 * 4, 0x33);
+  const bgraPatch = Buffer.alloc(4 * 2 * 4, 0x99);
+  const nv12Patch = Buffer.alloc((4 * 2 * 3) / 2, 0x55);
+  const stream = Buffer.concat([
+    buildBinaryFrame(8, 6, 'bgra', 0, 100n, fullBgra),
+    buildBinaryPatchFrame(8, 6, 'bgra', 0, 101n, [2, 2, 4, 2], bgraPatch),
+    buildBinaryPatchFrame(8, 6, 'nv12', 1, 102n, [4, 2, 4, 2], nv12Patch),
+  ]);
+
+  // Feed in tiny 7-byte slices to stress header/payload boundary handling.
+  for (let i = 0; i < stream.length; i += 7) {
+    parser.push(stream.subarray(i, Math.min(stream.length, i + 7)));
+  }
+
+  assert.equal(errors, 0);
+  assert.equal(frames.length, 3);
+  assert.equal(frames[0].rect, undefined);
+  assert.equal(frames[0].data.byteOffset, 0);
+  assert.equal(frames[0].data.byteLength, frames[0].data.buffer.byteLength);
+  assert.deepEqual(frames[1].rect, [2, 2, 4, 2]);
+  assert.deepEqual(frames[1].data, bgraPatch);
+  assert.equal(frames[1].data.byteOffset, 0);
+  assert.equal(frames[1].data.byteLength, frames[1].data.buffer.byteLength);
+  assert.deepEqual(frames[2].rect, [4, 2, 4, 2]);
+  assert.equal(frames[2].pixelFormat, 'nv12');
+  assert.deepEqual(frames[2].data, nv12Patch);
+
+  // Odd rect coordinate must fail closed.
+  const oddPatch = buildBinaryPatchFrame(8, 6, 'bgra', 0, 103n, [1, 2, 4, 2], bgraPatch);
+  parser.push(oddPatch);
+  assert.equal(errors, 1);
+});
+
 test('UacPipeSessionBackend authenticates over real local pipes, streams secure frames, and revokes on stop', async t => {
   const servicePipe = pipeName('svc');
   const ctrlPipe = pipeName('ctrl');
@@ -110,6 +175,7 @@ test('UacPipeSessionBackend authenticates over real local pipes, streams secure 
   const serviceCommands: Record<string, unknown>[] = [];
   const ctrlReceived: Record<string, unknown>[] = [];
   let frameAuthOk = false;
+  const frameAcks: number[] = [];
   let ctrlPeerSocket: net.Socket | null = null;
   let framePeerSocket: net.Socket | null = null;
 
@@ -137,13 +203,17 @@ test('UacPipeSessionBackend authenticates over real local pipes, streams secure 
     framePeerSocket = sock;
     let authBuf: Buffer = Buffer.alloc(0);
     sock.on('data', chunk => {
-      if (frameAuthOk) return;
+      if (frameAuthOk) {
+        for (const byte of chunk) frameAcks.push(byte);
+        return;
+      }
       authBuf = Buffer.concat([authBuf, chunk]);
       if (authBuf.length >= 68) {
         const magic = authBuf.readUInt32LE(0);
         const receivedToken = authBuf.subarray(4, 68).toString('ascii');
         frameAuthOk = magic === UAC_FRAME_AUTH_MAGIC && receivedToken === token;
         if (frameAuthOk) {
+          for (const byte of authBuf.subarray(68)) frameAcks.push(byte);
           const pixels = Buffer.alloc(4 * 2 * 4, 0xaa);
           sock.write(buildBinaryFrame(4, 2, 'bgra', 0, 9999n, pixels));
         }
@@ -204,9 +274,14 @@ test('UacPipeSessionBackend authenticates over real local pipes, streams secure 
   assert.equal(frames[0].height, 2);
   assert.equal(frames[0].timestamp, 9999);
 
+  handle.acknowledgeSecureFrame?.(false);
+  handle.acknowledgeSecureFrame?.(true);
+  await new Promise(resolve => setTimeout(resolve, 50));
   handle.updateCaptureFormat({ width: 1280, height: 720, pixelFormat: 'nv12', colorSpace: 'bt709-limited' });
   handle.stop();
   await new Promise(resolve => setTimeout(resolve, 100));
+
+  assert.deepEqual(frameAcks, [UAC_FRAME_ACK_OK, UAC_FRAME_ACK_RESET_REF]);
 
   assert.ok(ctrlReceived.some(m => m.type === 'capture-config' && m.pixelFormat === 'nv12'));
   assert.ok(ctrlReceived.some(m => m.type === 'stop'));

@@ -169,6 +169,7 @@ export function useWebRTC(socket: Socket, roomId: string) {
   const mediaGeneration = useRef(0);
   const connectionGrace = useRef(new DisconnectGrace());
   const resetVoiceRef = useRef<(notifyServer?: boolean, reason?: string) => void>(() => {});
+  const resetScreenPublishingRef = useRef<(() => void) | null>(null);
   const voiceSocketId = useRef<string>();
   const iceRecovery = useRef<TransportIceRecovery | null>(null);
   const recoveryDiagnostics = useRef(createRecoveryDiagnostics());
@@ -1219,6 +1220,9 @@ export function useWebRTC(socket: Socket, roomId: string) {
     get resetVoiceRef() {
       return resetVoiceRef;
     },
+    get resetScreenPublishingRef() {
+      return resetScreenPublishingRef;
+    },
     get recvTransport() {
       return recvTransport;
     },
@@ -1596,6 +1600,9 @@ export function useWebRTC(socket: Socket, roomId: string) {
     },
     get clearRemoteApplicationAudios() {
       return clearRemoteApplicationAudios;
+    },
+    get resetScreenPublishingRef() {
+      return resetScreenPublishingRef;
     },
   });
   const { stopApplicationAudioShare, startApplicationAudioShare, startSystemAudioShare } =

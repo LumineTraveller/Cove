@@ -97,6 +97,7 @@ interface Session {
   serialOffset: number;
   slotHelperSerial: [number, number, number];
   secureFrameInFlight: boolean;
+  secureRefValid: boolean;
   secureFrameTimer?: ReturnType<typeof setTimeout>;
   resetCpuPatchReference?: () => void;
   lastTimestamp: number;
@@ -293,7 +294,7 @@ export class NativeScreenCaptureController {
     const session: Session = { target, frame, child, requestId, sessionId: randomUUID(), options: { ...options }, selection, authorization,
       storage, pixelFormat, cpuOwnership, packedScreenCapture,
       active: true, closed: false, notified: false, childHandlesClosed: false,
-      lastSerial: 0, lastHelperSerial: 0, serialOffset: 0, slotHelperSerial: [0, 0, 0], secureFrameInFlight: false,
+      lastSerial: 0, lastHelperSerial: 0, serialOffset: 0, slotHelperSerial: [0, 0, 0], secureFrameInFlight: false, secureRefValid: false,
       lastTimestamp: 0, lastHelperTimestamp: 0, pending: Buffer.alloc(0),
       leases: new Map(), resolveStart, stopPromise, resolveStop, detach: () => {} };
     if (!options.conservativeDelivery && this.config.reuseGpuTextures && process.versions.electron === '44.0.0' && storage !== 'cpu' &&
@@ -321,8 +322,13 @@ export class NativeScreenCaptureController {
     };
     const data = (chunk: Buffer) => this.receive(session, chunk);
     const destroy = () => this.retire(session, 'target_unavailable', false);
-    const navigation = (_event: unknown, _url: string, _inPlace: boolean, isMainFrame: boolean) => {
-      if (isMainFrame) destroy();
+    const navigation = (details: unknown, _url?: string, inPlace?: boolean, isMainFrame?: boolean) => {
+      const info = details && typeof details === 'object'
+        ? details as { isMainFrame?: boolean; isSameDocument?: boolean }
+        : undefined;
+      const mainFrame = typeof info?.isMainFrame === 'boolean' ? info.isMainFrame : Boolean(isMainFrame);
+      const sameDocument = typeof info?.isSameDocument === 'boolean' ? info.isSameDocument : Boolean(inPlace);
+      if (mainFrame && !sameDocument) destroy();
     };
     child.stdout.on('data', data);
     child.stdout.on('end', failed);
@@ -413,16 +419,37 @@ export class NativeScreenCaptureController {
 
   injectSecureDesktopFrame(
     target: WebContents,
-    frame: { width: number; height: number; pixelFormat: 'bgra' | 'nv12'; colorSpace?: 'srgb' | NativeScreenColorSpace; timestamp: number; data: Buffer },
+    frame: {
+      width: number;
+      height: number;
+      pixelFormat: 'bgra' | 'nv12';
+      colorSpace?: 'srgb' | NativeScreenColorSpace;
+      timestamp: number;
+      data: Buffer;
+      rect?: readonly [number, number, number, number];
+    },
+    onNeedReference?: () => void,
   ): boolean {
     const session = [...this.sessions].find(value => value.active && value.ready && value.target === target &&
       value.frame === target.mainFrame);
     if (!session?.ready) return false;
     if (frame.width !== session.ready.width || frame.height !== session.ready.height ||
         frame.pixelFormat !== session.ready.pixelFormat) return false;
-    const expectedBytes = frame.pixelFormat === 'nv12'
-      ? frame.width * frame.height * 3 / 2
-      : frame.width * frame.height * 4;
+    const rect = frame.rect;
+    let expectedBytes: number;
+    if (rect) {
+      const [rx, ry, rw, rh] = rect;
+      if (!Number.isInteger(rx) || !Number.isInteger(ry) || !Number.isInteger(rw) || !Number.isInteger(rh) ||
+          (rx & 1) !== 0 || (ry & 1) !== 0 || (rw & 1) !== 0 || (rh & 1) !== 0 ||
+          rx < 0 || ry < 0 || rw < 2 || rh < 2 || rx + rw > frame.width || ry + rh > frame.height) {
+        return false;
+      }
+      expectedBytes = frame.pixelFormat === 'nv12' ? rw * rh * 3 / 2 : rw * rh * 4;
+    } else {
+      expectedBytes = frame.pixelFormat === 'nv12'
+        ? frame.width * frame.height * 3 / 2
+        : frame.width * frame.height * 4;
+    }
     if (frame.data.byteLength !== expectedBytes) return false;
     // Keep the paused normal-desktop capture session healthy while Winlogon is active.
     this.watchHealth(session);
@@ -431,11 +458,22 @@ export class NativeScreenCaptureController {
       lease.transferTimer?.refresh();
       lease.referenceTimer?.refresh();
     }
-    if (session.secureFrameInFlight) return true;
+    if (rect && !session.secureRefValid) {
+      onNeedReference?.();
+      return true;
+    }
+    if (session.secureFrameInFlight) {
+      if (rect) {
+        session.secureRefValid = false;
+        onNeedReference?.();
+      }
+      return true;
+    }
     session.secureFrameInFlight = true;
     clearTimeout(session.secureFrameTimer);
     session.secureFrameTimer = setTimeout(() => {
       session.secureFrameInFlight = false;
+      session.secureRefValid = false;
       session.secureFrameTimer = undefined;
     }, 1000);
     session.secureFrameTimer.unref?.();
@@ -461,29 +499,43 @@ export class NativeScreenCaptureController {
       refresh: false,
       ...(session.ready.pixelFormat === 'nv12' ? { pixelFormat: 'nv12' as const } : {}),
       ...(session.ready.storage === 'cpu' ? { storage: 'cpu' as const, colorSpace: session.ready.colorSpace! } : {}),
+      ...(rect ? { update: rect } : {}),
     };
-    const copy = new ArrayBuffer(frame.data.byteLength);
-    new Uint8Array(copy).set(frame.data);
+    const rawBuffer = frame.data.buffer;
+    let payload: ArrayBuffer;
+    if (rawBuffer instanceof ArrayBuffer &&
+        frame.data.byteOffset === 0 &&
+        frame.data.byteLength === rawBuffer.byteLength) {
+      payload = rawBuffer;
+    } else {
+      payload = new ArrayBuffer(frame.data.byteLength);
+      new Uint8Array(payload).set(frame.data);
+    }
     try {
-      session.frame.send('cove:native-screen:secure-frame', metadata, copy);
+      session.frame.send('cove:native-screen:secure-frame', metadata, payload);
+      if (!rect) session.secureRefValid = true;
       this.frames++;
       return true;
     } catch {
       session.secureFrameInFlight = false;
+      session.secureRefValid = false;
       clearTimeout(session.secureFrameTimer);
       session.secureFrameTimer = undefined;
       return false;
     }
   }
 
-  acknowledgeSecureFrame(target: WebContents, metadata: unknown): void {
-    if (!record(metadata)) return;
+  acknowledgeSecureFrame(target: WebContents, metadata: unknown): boolean {
+    if (!record(metadata)) return false;
     const session = [...this.sessions].find(value => value.active && value.target === target &&
       value.requestId === metadata.requestId && value.sessionId === metadata.sessionId);
-    if (!session) return;
+    if (!session) return false;
     session.secureFrameInFlight = false;
     clearTimeout(session.secureFrameTimer);
     session.secureFrameTimer = undefined;
+    const resetRef = metadata.resetRef === true;
+    if (resetRef) session.secureRefValid = false;
+    return resetRef;
   }
 
   acknowledgeCpuFrame(target: WebContents, metadata: unknown): boolean {
@@ -1004,6 +1056,7 @@ export class NativeScreenCaptureController {
     if (!session.active) return;
     session.active = false;
     session.secureFrameInFlight = false;
+    session.secureRefValid = false;
     clearTimeout(session.secureFrameTimer); session.secureFrameTimer = undefined;
     this.config.onSessionFormatChange?.(session.target, this.activeCaptureFormat(session.target));
     const releaseRendererActivity = session.releaseRendererActivity;

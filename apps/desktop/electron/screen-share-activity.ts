@@ -46,8 +46,13 @@ function registerActivity(
       if (active.get(target)?.dispose === dispose) active.delete(target);
       try { release?.(); } catch { /* A renderer can already be gone. */ }
     };
-    const navigating = (_event: unknown, _url: string, _inPlace: boolean, mainFrame: boolean) => {
-      if (mainFrame) dispose();
+    const navigating = (details: unknown, _url?: string, inPlace?: boolean, mainFrame?: boolean) => {
+      const info = details && typeof details === 'object'
+        ? details as { isMainFrame?: boolean; isSameDocument?: boolean }
+        : undefined;
+      const isMainFrame = typeof info?.isMainFrame === 'boolean' ? info.isMainFrame : Boolean(mainFrame);
+      const isSameDocument = typeof info?.isSameDocument === 'boolean' ? info.isSameDocument : Boolean(inPlace);
+      if (isMainFrame && !isSameDocument) dispose();
     };
     active.set(target, { id: id as number, dispose });
     target.once('destroyed', dispose);

@@ -112,6 +112,7 @@ export interface useScreenPublishingDependencies {
   readonly setStats: import('react').Dispatch<import('react').SetStateAction<MediaStats>>;
   readonly clearAvailableScreens: () => void;
   readonly clearRemoteApplicationAudios: () => void;
+  readonly resetScreenPublishingRef?: import('react').MutableRefObject<(() => void) | null>;
 }
 
 class CancelledScreenPublication extends Error {}
@@ -144,6 +145,19 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
   const updateQueue = useRef<ScreenUpdateQueue | null>(null);
   const nativePublication = useRef<NativeScreenPublication | null>(null);
   const refreshMobileVariant = useMobileScreenVariant(deps.socket, deps.deviceRef, deps.screenProducer, deps.localScreenRef);
+
+  const latestScreenSettings = useRef({
+    preset: deps.screenPreset,
+    fps: deps.fps,
+    nativeResolution: deps.screenNativeResolution,
+    gameMode: deps.screenGameMode,
+  });
+  latestScreenSettings.current = {
+    preset: deps.screenPreset,
+    fps: deps.fps,
+    nativeResolution: deps.screenNativeResolution,
+    gameMode: deps.screenGameMode,
+  };
 
   // Fallback when screen share runs via getDisplayMedia instead of native capture:
   // temporarily swap the published track to a MediaStreamTrackGenerator fed by
@@ -188,8 +202,28 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
       }
     };
 
+    let secureDesktopActive = false;
     const offState = bridge.onSecureDesktopState(state => {
-      if (!state.active) restoreOriginalTrack();
+      const cfg = latestScreenSettings.current;
+      if (state.active) {
+        secureDesktopActive = true;
+        // Keep full interactive frame rate while operating UAC prompts; a
+        // dimmed static UAC background with a moving cursor would otherwise
+        // trip static-screen detection and throttle WebRTC down to 15 FPS.
+        deps.stopScreenAnalysis();
+        if (deps.screenActivityRef.current === 'static') {
+          deps.applyScreenActivity(cfg.preset, cfg.fps, 'active', cfg.nativeResolution);
+        }
+        return;
+      }
+      if (secureDesktopActive) {
+        secureDesktopActive = false;
+        const activeStream = deps.localScreenRef.current;
+        if (!cfg.gameMode && activeStream && deps.screenProducer.current && !deps.screenProducer.current.closed) {
+          deps.startScreenAnalysis(activeStream, cfg.preset, cfg.fps, cfg.nativeResolution);
+        }
+      }
+      restoreOriginalTrack();
     });
     const offFrame = bridge.onSecureDesktopFrame(async frame => {
       if (nativePublication.current) return;
@@ -1003,7 +1037,7 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
     ],
   );
 
-  const stopScreenShare = useCallback(() => {
+  const resetScreenPublishing = useCallback(() => {
     publicationGeneration.current += 1;
     pendingStart.current?.cancel();
     pendingStart.current = null;
@@ -1012,6 +1046,18 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
     setIsStartingScreenShare(false);
     updateQueue.current?.release();
     updateQueue.current = null;
+    if (nativePublication.current) {
+      nativePublication.current.lease.release();
+      nativePublication.current = null;
+    }
+    deps.setScreenActivity('active');
+    deps.screenActivityRef.current = 'active';
+  }, [deps.setScreenActivity, deps.screenActivityRef]);
+
+  if (deps.resetScreenPublishingRef) deps.resetScreenPublishingRef.current = resetScreenPublishing;
+
+  const stopScreenShare = useCallback(() => {
+    resetScreenPublishing();
     deps.stopScreenAnalysis();
     deps.clearScreenRampGuard();
     if (deps.screenProducer.current) {
@@ -1028,13 +1074,12 @@ export function useScreenPublishing(deps: useScreenPublishingDependencies) {
     deps.setIsSharing(false);
     deps.screenDemandActiveRef.current = false;
     deps.setScreenViewerCount(0);
-    deps.setScreenActivity('active');
-    deps.screenActivityRef.current = 'active';
     deps.setScreenEncodingPlan(null);
     deps.videoCounterPrev.current = null;
     deps.remoteLossPrev.current = null;
     if (!deps.watchingScreenPeerRef.current) deps.setStats(EMPTY_STATS);
   }, [
+    resetScreenPublishing,
     deps.clearAvailableScreens,
     deps.clearRemoteApplicationAudios,
     deps.socket,

@@ -89,6 +89,7 @@ export interface useVoiceSessionDependencies {
   readonly resetVoiceRef: import('react').MutableRefObject<
     (notifyServer?: boolean, reason?: string) => void
   >;
+  readonly resetScreenPublishingRef?: import('react').MutableRefObject<(() => void) | null>;
   readonly recvTransport: import('react').MutableRefObject<Transport | null>;
   readonly connectionGrace: import('react').MutableRefObject<DisconnectGrace>;
   readonly playPresenceTone: (action: 'join' | 'leave') => void;
@@ -450,6 +451,7 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
       deps.iceRecovery?.current?.cancelAll();
       deps.recoveryDiagnostics?.current.cancelActive();
       deps.mediaGeneration.current += 1;
+      deps.resetScreenPublishingRef?.current?.();
       deps.connectionGrace.current.clear();
       const shouldPlayLeaveTone = deps.voiceSessionActiveRef.current;
       deps.voiceSessionActiveRef.current = false;
@@ -493,7 +495,7 @@ export function useVoiceSession(deps: useVoiceSessionDependencies) {
       void window.coveSystemAudio?.stop();
       deps.setIsApplicationAudioSharing(false);
       deps.setApplicationAudioLabel(null);
-      deps.localScreenRef.current?.getTracks().forEach((t) => t.stop());
+      deps.localScreenRef.current?.getTracks().forEach((t) => { t.onended = null; t.stop(); });
       deps.localScreenRef.current = null;
       deps.setLocalScreen(null);
       if (deps.screenAnalysisTimer.current) clearInterval(deps.screenAnalysisTimer.current);

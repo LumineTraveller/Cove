@@ -8,9 +8,13 @@ import type {
 } from './remote-control-activation';
 
 export const COVE_UAC_SERVICE_PIPE = '\\\\.\\pipe\\CoveUacServiceV1';
-export const UAC_FRAME_MAGIC = 0x46555643; // 'CVUF'
+export const UAC_FRAME_MAGIC = 0x46555643; // 'CVUF' (full frame)
+export const UAC_FRAME_PATCH_MAGIC = 0x50555643; // 'CVUP' (dirty-rect patch)
 export const UAC_FRAME_AUTH_MAGIC = 0x41555643; // 'CVUA'
+export const UAC_FRAME_ACK_OK = 0x01;
+export const UAC_FRAME_ACK_RESET_REF = 0x02;
 const UAC_FRAME_HEADER_BYTES = 32;
+const UAC_FRAME_PATCH_HEADER_BYTES = 48;
 const MAX_UAC_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_CONTROL_LINE_BYTES = 8 * 1024;
 
@@ -28,6 +32,8 @@ export interface UacSecureFrame {
   colorSpace?: 'srgb' | 'bt709-limited' | 'bt601-limited';
   timestamp: number;
   data: Buffer;
+  /** Even-aligned dirty sub-rectangle [x, y, w, h] when transmitted as a CVUP patch. */
+  rect?: readonly [number, number, number, number];
 }
 
 export interface UacControlMessage {
@@ -48,6 +54,7 @@ export interface RemoteUacSessionHandle {
   readonly writer: Pick<Writable, 'write' | 'on' | 'off' | 'writableLength'>;
   readonly closed: Promise<void>;
   updateCaptureFormat(format: UacCaptureFormat): void;
+  acknowledgeSecureFrame?(resetReference?: boolean): void;
   stop(): void;
 }
 
@@ -348,50 +355,135 @@ async function connectPipe(pipePath: string, timeoutMs = 3000): Promise<net.Sock
 }
 
 export function createUacFrameParser(onFrame: (frame: UacSecureFrame) => void, onError: () => void) {
-  let pending: Buffer = Buffer.alloc(0);
+  // Zero-reallocation streaming parser: header bytes accumulate into a 48-byte
+  // scratch buffer, and each frame body writes directly into one exact-sized
+  // ArrayBuffer (eliminating O(N^2) Buffer.concat copies across 64KB pipe chunks).
+  const headerBuf = Buffer.alloc(UAC_FRAME_PATCH_HEADER_BYTES);
+  let headerFill = 0;
+  let headerNeeded = UAC_FRAME_HEADER_BYTES;
+  let payloadBuf: Buffer | null = null;
+  let payloadFill = 0;
+  let payloadMeta: {
+    width: number;
+    height: number;
+    pixelFormat: 'bgra' | 'nv12';
+    colorSpace: 'srgb' | 'bt709-limited' | 'bt601-limited';
+    timestamp: number;
+    rect?: readonly [number, number, number, number];
+  } | null = null;
   let failed = false;
+
+  const fail = () => {
+    failed = true;
+    headerFill = 0;
+    headerNeeded = UAC_FRAME_HEADER_BYTES;
+    payloadBuf = null;
+    payloadFill = 0;
+    payloadMeta = null;
+    onError();
+  };
+
   return {
     push(chunk: Buffer) {
       if (failed || chunk.length === 0) return;
-      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
-      while (pending.length >= UAC_FRAME_HEADER_BYTES) {
-        const magic = pending.readUInt32LE(0);
-        const width = pending.readUInt32LE(4);
-        const height = pending.readUInt32LE(8);
-        const formatCode = pending.readUInt32LE(12);
-        const colorCode = pending.readUInt32LE(16);
-        const byteLength = pending.readUInt32LE(20);
-        const timestampBig = pending.readBigUInt64LE(24);
+      let offset = 0;
+      while (offset < chunk.length && !failed) {
+        if (payloadBuf !== null && payloadMeta !== null) {
+          const take = Math.min(chunk.length - offset, payloadBuf.length - payloadFill);
+          chunk.copy(payloadBuf, payloadFill, offset, offset + take);
+          payloadFill += take;
+          offset += take;
+          if (payloadFill === payloadBuf.length) {
+            const meta = payloadMeta;
+            const data = payloadBuf;
+            payloadBuf = null;
+            payloadMeta = null;
+            payloadFill = 0;
+            headerFill = 0;
+            headerNeeded = UAC_FRAME_HEADER_BYTES;
+            onFrame({
+              width: meta.width,
+              height: meta.height,
+              pixelFormat: meta.pixelFormat,
+              colorSpace: meta.colorSpace,
+              timestamp: meta.timestamp,
+              data,
+              ...(meta.rect ? { rect: meta.rect } : {}),
+            });
+          }
+          continue;
+        }
+
+        // First read at least 4 bytes to know whether this is a 32B full header or 48B patch header.
+        const stageTarget = headerFill < 4 ? 4 : headerNeeded;
+        const take = Math.min(chunk.length - offset, stageTarget - headerFill);
+        chunk.copy(headerBuf, headerFill, offset, offset + take);
+        headerFill += take;
+        offset += take;
+
+        if (headerFill === 4) {
+          const magic = headerBuf.readUInt32LE(0);
+          if (magic === UAC_FRAME_MAGIC) headerNeeded = UAC_FRAME_HEADER_BYTES;
+          else if (magic === UAC_FRAME_PATCH_MAGIC) headerNeeded = UAC_FRAME_PATCH_HEADER_BYTES;
+          else { fail(); return; }
+          continue;
+        }
+
+        if (headerFill < headerNeeded) continue;
+
+        const magic = headerBuf.readUInt32LE(0);
+        const width = headerBuf.readUInt32LE(4);
+        const height = headerBuf.readUInt32LE(8);
+        const formatCode = headerBuf.readUInt32LE(12);
+        const colorCode = headerBuf.readUInt32LE(16);
+        const byteLength = headerBuf.readUInt32LE(20);
+        const timestampBig = headerBuf.readBigUInt64LE(24);
         if (
-          magic !== UAC_FRAME_MAGIC ||
           width < 2 || width > 4096 || height < 2 || height > 2560 ||
           (formatCode !== 0 && formatCode !== 1) ||
           byteLength === 0 || byteLength > MAX_UAC_FRAME_BYTES
         ) {
-          failed = true;
-          pending = Buffer.alloc(0);
-          onError();
+          fail();
           return;
         }
-        const expectedBytes = formatCode === 1 ? (width * height * 3) / 2 : width * height * 4;
+        let rect: readonly [number, number, number, number] | undefined;
+        let expectedBytes: number;
+        if (magic === UAC_FRAME_PATCH_MAGIC) {
+          const rx = headerBuf.readUInt32LE(32);
+          const ry = headerBuf.readUInt32LE(36);
+          const rw = headerBuf.readUInt32LE(40);
+          const rh = headerBuf.readUInt32LE(44);
+          if (
+            (rx & 1) !== 0 || (ry & 1) !== 0 || (rw & 1) !== 0 || (rh & 1) !== 0 ||
+            rw < 2 || rh < 2 || rx + rw > width || ry + rh > height
+          ) {
+            fail();
+            return;
+          }
+          rect = [rx, ry, rw, rh];
+          expectedBytes = formatCode === 1 ? (rw * rh * 3) / 2 : rw * rh * 4;
+        } else {
+          expectedBytes = formatCode === 1 ? (width * height * 3) / 2 : width * height * 4;
+        }
         if (byteLength !== expectedBytes) {
-          failed = true;
-          pending = Buffer.alloc(0);
-          onError();
+          fail();
           return;
         }
-        const total = UAC_FRAME_HEADER_BYTES + byteLength;
-        if (pending.length < total) return;
-        const data = Buffer.from(pending.subarray(UAC_FRAME_HEADER_BYTES, total));
-        pending = pending.length === total ? Buffer.alloc(0) : Buffer.from(pending.subarray(total));
         const pixelFormat = formatCode === 1 ? 'nv12' : 'bgra';
         const colorSpace = colorCode === 2 ? 'bt601-limited' : colorCode === 1 ? 'bt709-limited' : 'srgb';
         const timestamp = Number(timestampBig <= BigInt(Number.MAX_SAFE_INTEGER) ? timestampBig : BigInt(Number.MAX_SAFE_INTEGER));
-        onFrame({ width, height, pixelFormat, colorSpace, timestamp, data });
+        // Back the Buffer with an exact-sized standalone ArrayBuffer so downstream IPC needs no extra copy.
+        payloadBuf = Buffer.from(new ArrayBuffer(byteLength));
+        payloadFill = 0;
+        payloadMeta = { width, height, pixelFormat, colorSpace, timestamp, rect };
       }
     },
     reset() {
-      pending = Buffer.alloc(0);
+      headerFill = 0;
+      headerNeeded = UAC_FRAME_HEADER_BYTES;
+      payloadBuf = null;
+      payloadFill = 0;
+      payloadMeta = null;
     },
   };
 }
@@ -503,6 +595,8 @@ export class UacPipeSessionBackend implements RemoteUacBackend {
     ctrlSocket.on('error', () => finalize('UAC 远控服务连接已断开，控制已终止'));
     ctrlSocket.on('close', () => finalize('UAC 远控服务已退出，控制已终止'));
 
+    const ackOkBuf = Buffer.from([UAC_FRAME_ACK_OK]);
+    const ackResetBuf = Buffer.from([UAC_FRAME_ACK_RESET_REF]);
     const servicePipe = this.servicePipePath;
     const sessionId = options.sessionId;
     return {
@@ -518,6 +612,12 @@ export class UacPipeSessionBackend implements RemoteUacBackend {
             pixelFormat: format.pixelFormat,
             colorSpace: format.colorSpace ?? 'srgb',
           })}\n`);
+        } catch { /* best effort */ }
+      },
+      acknowledgeSecureFrame(resetReference = false) {
+        if (stopped || frameSocket.destroyed) return;
+        try {
+          frameSocket.write(resetReference ? ackResetBuf : ackOkBuf);
         } catch { /* best effort */ }
       },
       stop() {

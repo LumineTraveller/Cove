@@ -234,6 +234,7 @@ function fallbackUacCaptureFormat(): UacCaptureFormat {
 }
 
 let fallbackSecureFrameInFlight = false;
+let fallbackSecureRefValid = false;
 let fallbackSecureFrameTimer: ReturnType<typeof setTimeout> | undefined;
 
 const uacBackend = new UacPipeSessionBackend();
@@ -270,6 +271,7 @@ const remoteInputController = new RemoteInputController((reason) => {
     return fallbackUacCaptureFormat();
   },
   onSecureDesktop: state => {
+    if (!state.active) fallbackSecureRefValid = false;
     const owner = mainWindow;
     if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()) {
       owner.webContents.send('cove:remote-control:secure-desktop-state', state);
@@ -278,18 +280,41 @@ const remoteInputController = new RemoteInputController((reason) => {
   onSecureFrame: frame => {
     const owner = mainWindow;
     if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
-    if (nativeScreenCapture.injectSecureDesktopFrame(owner.webContents, frame)) return;
+    if (nativeScreenCapture.injectSecureDesktopFrame(
+      owner.webContents,
+      frame,
+      () => remoteInputController.acknowledgeSecureFrame(true),
+    )) return;
     // Fallback when screen share is using getDisplayMedia instead of native capture.
-    if (fallbackSecureFrameInFlight) return;
+    if (frame.rect && !fallbackSecureRefValid) {
+      remoteInputController.acknowledgeSecureFrame(true);
+      return;
+    }
+    if (fallbackSecureFrameInFlight) {
+      if (frame.rect) {
+        fallbackSecureRefValid = false;
+        remoteInputController.acknowledgeSecureFrame(true);
+      }
+      return;
+    }
     fallbackSecureFrameInFlight = true;
     clearTimeout(fallbackSecureFrameTimer);
     fallbackSecureFrameTimer = setTimeout(() => {
       fallbackSecureFrameInFlight = false;
+      fallbackSecureRefValid = false;
       fallbackSecureFrameTimer = undefined;
     }, 1000);
     fallbackSecureFrameTimer.unref?.();
-    const copy = new ArrayBuffer(frame.data.byteLength);
-    new Uint8Array(copy).set(frame.data);
+    const rawBuffer = frame.data.buffer;
+    let payload: ArrayBuffer;
+    if (rawBuffer instanceof ArrayBuffer &&
+        frame.data.byteOffset === 0 &&
+        frame.data.byteLength === rawBuffer.byteLength) {
+      payload = rawBuffer;
+    } else {
+      payload = new ArrayBuffer(frame.data.byteLength);
+      new Uint8Array(payload).set(frame.data);
+    }
     try {
       owner.webContents.send('cove:remote-control:secure-frame', {
         width: frame.width,
@@ -297,9 +322,12 @@ const remoteInputController = new RemoteInputController((reason) => {
         pixelFormat: frame.pixelFormat,
         colorSpace: frame.colorSpace ?? 'srgb',
         timestamp: frame.timestamp,
-      }, copy);
+        ...(frame.rect ? { update: frame.rect } : {}),
+      }, payload);
+      if (!frame.rect) fallbackSecureRefValid = true;
     } catch {
       fallbackSecureFrameInFlight = false;
+      fallbackSecureRefValid = false;
       clearTimeout(fallbackSecureFrameTimer);
       fallbackSecureFrameTimer = undefined;
     }
@@ -449,9 +477,13 @@ function createWindow() {
     nativeScreenCapture.reset();
     annotationOverlay.setCaptureSource(null);
   });
-  win.webContents.on('did-start-navigation', (details, _url, _inPlace, isMainFrame) => {
-    if (details.isMainFrame && !details.isSameDocument) releaseScreenInput();
-    if (isMainFrame) { nativeScreenCapture.reset(); annotationOverlay.setCaptureSource(null); }
+  win.webContents.on('did-start-navigation', (details, _url, inPlace, isMainFrame) => {
+    const mainFrame = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : Boolean(isMainFrame);
+    const sameDocument = typeof details?.isSameDocument === 'boolean' ? details.isSameDocument : Boolean(inPlace);
+    if (!mainFrame || sameDocument) return;
+    releaseScreenInput();
+    nativeScreenCapture.reset();
+    annotationOverlay.setCaptureSource(null);
   });
   const notifyWindowState = () => {
     if (!win.isDestroyed()) win.webContents.send("cove:window-state", win.isMaximized());
@@ -688,15 +720,19 @@ app.whenReady().then(async () => {
   });
   ipcMain.on('cove:native-screen:secure-frame-done', (event, metadata) => {
     if (event.sender === mainWindow?.webContents && !event.sender.isDestroyed() &&
-        event.senderFrame === mainWindow?.webContents.mainFrame)
-      nativeScreenCapture.acknowledgeSecureFrame(event.sender, metadata);
+        event.senderFrame === mainWindow?.webContents.mainFrame) {
+      const resetRef = nativeScreenCapture.acknowledgeSecureFrame(event.sender, metadata);
+      remoteInputController.acknowledgeSecureFrame(resetRef);
+    }
   });
-  ipcMain.on('cove:remote-control:secure-frame-done', (event) => {
+  ipcMain.on('cove:remote-control:secure-frame-done', (event, resetRef) => {
     if (event.sender === mainWindow?.webContents && !event.sender.isDestroyed() &&
         event.senderFrame === mainWindow?.webContents.mainFrame) {
       fallbackSecureFrameInFlight = false;
+      if (resetRef === true) fallbackSecureRefValid = false;
       clearTimeout(fallbackSecureFrameTimer);
       fallbackSecureFrameTimer = undefined;
+      remoteInputController.acknowledgeSecureFrame(resetRef === true);
     }
   });
   const unavailableIntegrityState: InstallationIntegrityState = {
