@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SCREEN_FIELD_TRIALS, screenCaptureFeaturePolicy } from '../electron/screen-capture-features';
 
-test('screen and motion senders target the same sub-frame queue budget at 120 Hz', () => {
+test('screen and motion senders target a one-frame 60 Hz queue budget', () => {
   const trials = SCREEN_FIELD_TRIALS.split('/');
   assert.equal(trials.pop(), '');
   const settings = new Map<string, string>();
@@ -14,7 +14,7 @@ test('screen and motion senders target the same sub-frame queue budget at 120 Hz
   const [factor, budget, ...probe] = settings.get('WebRTC-ProbingScreenshareBwe')!.split(',');
   assert.equal(factor, '1.35');
   assert.deepEqual(probe, ['80', '40', '-60', '3']);
-  assert.equal(budget, '6');
+  assert.equal(budget, '16');
   assert.equal(settings.get('WebRTC-Video-Pacing'), `factor:${factor},max_delay:${budget}ms`);
   assert.equal(settings.size, 3);
 });

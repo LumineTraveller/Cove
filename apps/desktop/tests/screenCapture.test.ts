@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   createScreenEncodingPlan,
   av1HardwareBitrateLimit,
+  av1HardwareScreenBitrateCap,
   isScreenEncodingWithinPlan,
   screenEncodingPlanLabel,
   screenCaptureVideoConstraints,
@@ -103,16 +104,41 @@ test('every preset, frame-rate and activity overrides the implicit 2.5 Mbps defa
 
 test('the Windows AV1 bitrate product never wraps, even at 120 FPS or while a desktop is idle', () => {
   for (const maxFps of SCREEN_FPS_OPTIONS) {
-    for (const activity of ['static', 'active', 'motion'] as const) {
-      const plan = createScreenEncodingPlan({ maxFps, preset: '1080p', activity, gpuEncoding: true, gameMode: true });
-      const { maxBitrate, maxFramerate, scaleResolutionDownBy } = toScreenRtpEncoding(plan);
-      assert.equal(maxBitrate, { 30: 143_100_000, 60: 71_500_000, 120: 35_700_000 }[maxFps]);
-      assert.equal((maxBitrate * maxFps) >>> 0, maxBitrate * maxFps);
-      assert.ok((maxBitrate + 100_000) * maxFps > 0xffff_ffff);
-      assert.equal(maxFramerate, activity === 'static' ? 15 : maxFps);
-      assert.equal(scaleResolutionDownBy, 1);
+    const limit = av1HardwareBitrateLimit(maxFps);
+    assert.equal(limit, { 30: 143_100_000, 60: 71_500_000, 120: 35_700_000 }[maxFps]);
+    assert.equal((limit * maxFps) >>> 0, limit * maxFps);
+    assert.ok((limit + 100_000) * maxFps > 0xffff_ffff);
+  }
+  const expected: Record<ScreenPreset, Record<30 | 60 | 120, number>> = {
+    '540p': { 30: 10_000_000, 60: 14_000_000, 120: 18_000_000 },
+    '720p': { 30: 14_000_000, 60: 20_000_000, 120: 26_000_000 },
+    '1080p': { 30: 20_000_000, 60: 28_000_000, 120: 35_700_000 },
+    '1440p': { 30: 28_000_000, 60: 35_000_000, 120: 35_000_000 },
+  };
+  for (const preset of Object.keys(SCREEN_PRESETS) as ScreenPreset[]) {
+    for (const maxFps of SCREEN_FPS_OPTIONS) {
+      for (const activity of ['static', 'active', 'motion'] as const) {
+        const plan = createScreenEncodingPlan({ maxFps, preset, activity, gpuEncoding: true, gameMode: true });
+        const { maxBitrate, maxFramerate, scaleResolutionDownBy } = toScreenRtpEncoding(plan);
+        assert.equal(maxBitrate, expected[preset][maxFps], `${preset}/${maxFps}/${activity}`);
+        assert.equal((maxBitrate * 120) >>> 0, maxBitrate * 120, `${preset}/${maxFps}/${activity}`);
+        assert.equal(maxFramerate, activity === 'static' ? 15 : maxFps);
+        assert.equal(scaleResolutionDownBy, 1);
+      }
     }
   }
+  const native4k = createScreenEncodingPlan({
+    maxFps: 60, preset: '1080p', activity: 'motion',
+    sourceWidth: 3840, sourceHeight: 2160, nativeResolution: true, gpuEncoding: true,
+  });
+  assert.equal(toScreenRtpEncoding(native4k).maxBitrate, 35_000_000);
+  const scaled16x10 = createScreenEncodingPlan({
+    maxFps: 60, preset: '1080p', activity: 'motion',
+    sourceWidth: 2560, sourceHeight: 1600, gpuEncoding: true,
+  });
+  assert.equal(toScreenRtpEncoding(scaled16x10).maxBitrate, 28_000_000);
+  assert.equal(av1HardwareScreenBitrateCap(120, 1920, 1080), 35_700_000);
+  assert.equal(av1HardwareScreenBitrateCap(60, 1920, 1200), 28_000_000);
 });
 
 test('changing frame rate keeps the hardware encoder safe until renegotiation', () => {
@@ -120,13 +146,14 @@ test('changing frame rate keeps the hardware encoder safe until renegotiation', 
     createScreenEncodingPlan({ maxFps, preset: '1440p', activity: 'motion', gpuEncoding });
   const original = { encodings: [{ maxBitrate: 2_500_000 }] } as RTCRtpSendParameters;
   const initial = withScreenEncodingPlan(original, plan(30));
-  assert.equal(initial.encodings[0].maxBitrate, av1HardwareBitrateLimit(30));
+  assert.equal(initial.encodings[0].maxBitrate, 28_000_000);
   const faster = withScreenEncodingPlan(initial, plan(120));
-  assert.equal(faster.encodings[0].maxBitrate, av1HardwareBitrateLimit(120));
+  assert.equal(faster.encodings[0].maxBitrate, 35_000_000);
   const slower = withScreenEncodingPlan(faster, plan(30));
   assert.equal(slower.encodings[0].maxFramerate, 30);
-  assert.equal(slower.encodings[0].maxBitrate, av1HardwareBitrateLimit(120));
-  assert.equal(toScreenRtpEncoding(plan(30)).maxBitrate, av1HardwareBitrateLimit(30));
+  assert.equal(slower.encodings[0].maxBitrate, 28_000_000);
+  const legacyPlan = { ...plan(30), hardwareBitrateLimit: av1HardwareBitrateLimit(30) };
+  assert.equal(toScreenRtpEncoding(legacyPlan, av1HardwareBitrateLimit(120)).maxBitrate, av1HardwareBitrateLimit(120));
   assert.equal(withScreenEncodingPlan(slower, plan(30, false)).encodings[0].maxBitrate, 200_000_000);
 });
 

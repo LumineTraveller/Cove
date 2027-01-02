@@ -2587,3 +2587,80 @@ test('a locally ended track cannot display the frames still counted by a live re
     if (mode === 'replaced') assert.equal(probes, 1);
   }
 });
+
+test('sustained zero-loss keyframe-only decode starvation triggers decoder recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['starved', 'starved-minor-nack', 'retransmission', 'healthy', 'slight-drop', 'static', 'slow-15fps', 'loss']) {
+    const reasons: string[] = [];
+    const row = {
+      type: 'inbound-rtp', kind: 'video', ssrc: 77, codecId: 'av1',
+      framesReceived: 60, framesDecoded: 60, keyFramesDecoded: 1,
+      packetsReceived: 1_200, packetsLost: 0, pliCount: 0, nackCount: 0, timestamp: 1_000,
+    };
+    const receiver = { track: {}, async getStats() { return new Map([['v', { ...row }]]); } };
+    const stop = guardScreenVideo(receiver as never, () => true, reason => {
+      reasons.push(reason ?? 'unknown');
+    });
+    const tick = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      for (let j = 0; j < 4; j++) await Promise.resolve();
+    };
+    await tick(850);
+    for (let i = 0; i < 6; i++) {
+      row.timestamp += 1_000;
+      if (mode === 'starved' || mode === 'starved-minor-nack') {
+        row.packetsReceived += 400;
+        row.framesReceived += 60;
+        if (mode === 'starved-minor-nack') row.nackCount += [2, 1, 1, 0, 0, 0][i];
+        if (i % 2 === 0) {
+          row.framesDecoded += 1;
+          row.keyFramesDecoded += 1;
+          row.pliCount += 1;
+        } else if (i === 1) {
+          row.framesDecoded += 2;
+          row.keyFramesDecoded += 1;
+          row.pliCount += 1;
+        }
+      } else if (mode === 'retransmission') {
+        row.packetsReceived += 400;
+        row.framesReceived += 60;
+        row.nackCount += 1;
+        if (i % 2 === 0) {
+          row.framesDecoded += 1;
+          row.keyFramesDecoded += 1;
+          row.pliCount += 1;
+        }
+      } else if (mode === 'healthy') {
+        row.packetsReceived += 600;
+        row.framesReceived += 60;
+        row.framesDecoded += 60;
+      } else if (mode === 'slight-drop') {
+        row.packetsReceived += 600;
+        row.framesReceived += 60;
+        row.framesDecoded += 54;
+      } else if (mode === 'slow-15fps') {
+        row.packetsReceived += 150;
+        row.framesReceived += 15;
+        row.framesDecoded += 15;
+      } else if (mode === 'loss') {
+        row.packetsReceived += 400;
+        row.packetsLost += 25;
+        row.framesReceived += 60;
+        if (i % 2 === 0) {
+          row.framesDecoded += 1;
+          row.keyFramesDecoded += 1;
+          row.pliCount += 1;
+        }
+      }
+      await tick(1_000);
+      if (mode === 'starved' && i === 2) {
+        assert.deepEqual(reasons, ['decoder'], 'should recover around 3s instead of stalling for 10-26s');
+      }
+      if (mode === 'starved-minor-nack' && i === 3) {
+        assert.deepEqual(reasons, ['decoder'], 'should recover once a clean zero-NACK window arrives');
+      }
+    }
+    assert.deepEqual(reasons, mode === 'starved' || mode === 'starved-minor-nack' ? ['decoder'] : [], mode);
+    stop();
+  }
+});

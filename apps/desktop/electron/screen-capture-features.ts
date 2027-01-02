@@ -1,10 +1,10 @@
 const ZERO_COPY_CAPTURE = 'ZeroCopyDesktopCapture';
 const MF_SOFTWARE_RATE_CONTROL = 'MediaFoundationUseSoftwareRateCtrl';
 
-// Give screen sharing and motion-hinted video the same send queue target,
-// shorter than a 120 Hz frame. This controls how fast WebRTC drains bursts
-// while keeping its bandwidth estimator, pacing factor and playout policy.
-const SCREEN_SEND_QUEUE_MS = 6;
+// Give screen sharing and motion-hinted video a one-frame (60 Hz) send queue
+// target. On fast links ordinary frames still drain in 2-4 ms via 1.35x BWE,
+// while oversized keyframes/scene cuts avoid multi-hundred-Mbps UDP micro-bursts.
+const SCREEN_SEND_QUEUE_MS = 16;
 export const SCREEN_FIELD_TRIALS = 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
   `WebRTC-ProbingScreenshareBwe/1.35,${SCREEN_SEND_QUEUE_MS},80,40,-60,3/` +
   `WebRTC-Video-Pacing/factor:1.35,max_delay:${SCREEN_SEND_QUEUE_MS}ms/`;

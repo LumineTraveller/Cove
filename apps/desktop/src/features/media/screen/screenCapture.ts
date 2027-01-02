@@ -30,6 +30,23 @@ export function av1HardwareBitrateLimit(fps: ScreenFps): number {
   return Math.min(SCREEN_MAX_BITRATE_BPS, Math.floor(0xffff_ffff / fps / 100_000) * 100_000);
 }
 
+/** Keep Windows AV1 hardware streams inside a realistic quality ceiling so
+ * driver rate control cannot overshoot into multi-hundred-Mbps bursts, while
+ * remaining safely below Chromium 152's uint32 AdjustBitrateToFrameRate limit. */
+export function av1HardwareScreenBitrateCap(
+  fps: ScreenFps,
+  width: number,
+  height: number,
+): number {
+  const pixels = Math.max(1, Math.round(width) * Math.round(height));
+  const tiers: Record<ScreenFps, number> =
+    pixels <= 600_000 ? { 30: 10_000_000, 60: 14_000_000, 120: 18_000_000 }
+    : pixels <= 1_050_000 ? { 30: 14_000_000, 60: 20_000_000, 120: 26_000_000 }
+    : pixels <= 2_304_000 ? { 30: 20_000_000, 60: 28_000_000, 120: 35_700_000 }
+    : { 30: 28_000_000, 60: 35_000_000, 120: 35_000_000 };
+  return Math.min(av1HardwareBitrateLimit(fps), av1HardwareBitrateLimit(120), tiers[fps]);
+}
+
 /** Preferred cadence and optional maximum dimensions, without requesting upscaling. */
 export function screenCaptureVideoConstraints(
   maxFps: ScreenFps,
@@ -110,17 +127,19 @@ export function createScreenEncodingPlan({
     ? 1
     : Math.max(1, width / definition.width, height / definition.height);
   const profile = screenEncodingProfile(maxFps, activity);
+  const outputWidth = nativeResolution ? Math.round(width) : evenFloor(width / scaleResolutionDownBy);
+  const outputHeight = nativeResolution ? Math.round(height) : evenFloor(height / scaleResolutionDownBy);
 
   return {
     preset,
     nativeResolution,
     sourceWidth: width,
     sourceHeight: height,
-    outputWidth: nativeResolution ? Math.round(width) : evenFloor(width / scaleResolutionDownBy),
-    outputHeight: nativeResolution ? Math.round(height) : evenFloor(height / scaleResolutionDownBy),
+    outputWidth,
+    outputHeight,
     scaleResolutionDownBy,
     fps: profile.fps,
-    ...(gpuEncoding ? { hardwareBitrateLimit: av1HardwareBitrateLimit(maxFps) } : {}),
+    ...(gpuEncoding ? { hardwareBitrateLimit: av1HardwareScreenBitrateCap(maxFps, outputWidth, outputHeight) } : {}),
     contentHint: activity === 'motion' && !gameMode ? 'motion' : 'detail',
     degradationPreference: gpuEncoding
       ? 'maintain-framerate-and-resolution'

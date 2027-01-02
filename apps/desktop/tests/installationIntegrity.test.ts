@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { createInstallationIntegrityController, type InstallationIntegrityOptions } from '../electron/installation-integrity';
+
+const sha512 = (data: string | Buffer) => createHash('sha512').update(data).digest('base64');
 
 const version = '2.0.2';
 const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
@@ -689,5 +692,187 @@ test('final launch guard checks every official inventory parent without recursiv
   assert.equal(controller.getState().errorCode, 'UNSAFE_INSTALL_PATH');
   assert.equal(f.opens(), 0);
   assert.equal(f.quits(), 0);
+  assert.equal(fs.readFileSync(path.join(f.userDataDir, 'keep-private.txt'), 'utf8'), 'must never change');
+});
+
+const serverBase = 'https://cove.luxe';
+const serverAssetUrl = (name: string) => `${serverBase}/releases/v${version}/${name}`;
+const latestYmlFor = (bytes: Buffer) => [
+  `version: ${version}`,
+  'files:',
+  `  - url: ${installerName}`,
+  `    sha512: ${sha512(bytes)}`,
+  `    size: ${bytes.length}`,
+  `path: ${installerName}`,
+  `sha512: ${sha512(bytes)}`,
+  '',
+].join('\n');
+
+test('configured HTTPS update server is checked first and repairs with SHA-512 verification without touching GitHub', async t => {
+  const f = fixture(t);
+  const manifestJson = JSON.stringify(f.manifest);
+  f.intercept(async url => {
+    if (url === serverAssetUrl(manifestName)) return response(manifestJson);
+    if (url === serverAssetUrl('latest.yml')) return response(latestYmlFor(installer));
+    if (url === serverAssetUrl(installerName)) return response(installer);
+  });
+  const controller = f.create({ getUpdateServerUrl: () => `${serverBase}/` });
+  const checked = await controller.checkNow();
+  assert.equal(checked.status, 'healthy');
+  assert.equal(checked.repairAvailable, true);
+  assert.deepEqual(f.requests, [serverAssetUrl(manifestName), serverAssetUrl('latest.yml')]);
+  const downloaded = await controller.downloadRepair();
+  assert.equal(downloaded.status, 'downloaded');
+  assert.equal(f.requests.some(url => url.includes('github.com')), false);
+  assert.equal(JSON.stringify(f.states).includes('https:'), false);
+  assert.equal(JSON.stringify(f.states).includes(f.root), false);
+  assert.equal(await controller.launchRepair(), true);
+  assert.equal(f.opens(), 1);
+  assert.equal(f.quits(), 1);
+});
+
+test('blank or non-HTTPS update server stays GitHub-only; update server failures and untrusted redirects fall back to GitHub', async t => {
+  for (const configured of ['', 'http://cove.luxe', 'https://user:pass@cove.luxe']) {
+    const f = fixture(t);
+    const state = await f.create({ getUpdateServerUrl: () => configured }).checkNow();
+    assert.equal(state.status, 'healthy');
+    assert.equal(f.requests.some(url => url.includes('cove.luxe')), false);
+  }
+  const f1 = fixture(t);
+  f1.intercept(async url => url.startsWith(serverBase) ? new Response(null, { status: 503 }) : undefined);
+  assert.equal((await f1.create({ getUpdateServerUrl: () => serverBase }).checkNow()).status, 'healthy');
+  assert.ok(f1.requests.includes(releaseUrl));
+  assert.equal((await f1.create({ getUpdateServerUrl: () => serverBase }).downloadRepair()).status, 'downloaded');
+  assert.ok(f1.requests.includes(assetUrl(installerName)));
+
+  for (const badRedirect of ['https://attacker.invalid/manifest.json', 'http://cove.luxe/manifest.json']) {
+    const f2 = fixture(t);
+    f2.intercept(async url => url === serverAssetUrl(manifestName)
+      ? new Response(null, { status: 302, headers: { location: badRedirect } }) : undefined);
+    const state = await f2.create({ getUpdateServerUrl: () => serverBase }).checkNow();
+    assert.equal(state.status, 'healthy', badRedirect);
+    assert.equal(f2.requests.includes(badRedirect), false, badRedirect);
+    assert.ok(f2.requests.includes(releaseUrl));
+  }
+
+  const f3 = fixture(t);
+  const manifestJson = JSON.stringify(f3.manifest);
+  f3.intercept(async url => {
+    if (url === serverAssetUrl(manifestName)) return response(manifestJson);
+    if (url === serverAssetUrl('latest.yml')) return response(latestYmlFor(installer));
+    if (url === serverAssetUrl(installerName)) return response(Buffer.alloc(installer.length, 0x58));
+  });
+  assert.equal((await f3.create({ getUpdateServerUrl: () => serverBase }).downloadRepair()).status, 'downloaded');
+  assert.ok(f3.requests.includes(assetUrl(installerName)), 'corrupt update-server installer falls back to verified GitHub release');
+});
+
+test('repair reuses a verified same-version local updater cache installer with zero installer download', async t => {
+  const f = fixture(t);
+  const updaterCacheDir = path.join(f.root, 'updater-cache');
+  fs.mkdirSync(updaterCacheDir);
+  fs.writeFileSync(path.join(updaterCacheDir, 'installer.exe'), installer);
+  const manifestJson = JSON.stringify(f.manifest);
+  f.intercept(async url => {
+    if (url === serverAssetUrl(manifestName)) return response(manifestJson);
+    if (url === serverAssetUrl('latest.yml')) return response(latestYmlFor(installer));
+    if (url === serverAssetUrl(installerName)) throw new Error('must not download when verified local baseline matches');
+  });
+  const controller = f.create({ getUpdateServerUrl: () => serverBase, updaterCacheDir });
+  const state = await controller.downloadRepair();
+  assert.equal(state.status, 'downloaded');
+  assert.match(state.message ?? '', /复用本地缓存/);
+  assert.equal(f.requests.includes(serverAssetUrl(installerName)), false);
+  assert.deepEqual(fs.readFileSync(f.cachedFile()), installer);
+  assert.equal(await controller.launchRepair(), true);
+  assert.equal(f.opens(), 1);
+  assert.equal(f.quits(), 1);
+
+  // Corrupt same-size local cache installer must never launch and falls back to full download.
+  const f2 = fixture(t);
+  const badCacheDir = path.join(f2.root, 'updater-cache-bad');
+  fs.mkdirSync(badCacheDir);
+  fs.writeFileSync(path.join(badCacheDir, 'installer.exe'), Buffer.alloc(installer.length, 0x5a));
+  f2.intercept(async url => {
+    if (url === serverAssetUrl(manifestName)) return response(JSON.stringify(f2.manifest));
+    if (url === serverAssetUrl('latest.yml')) return response(latestYmlFor(installer));
+    if (url === serverAssetUrl(installerName)) return response(installer);
+  });
+  const state2 = await f2.create({ getUpdateServerUrl: () => serverBase, updaterCacheDir: badCacheDir }).downloadRepair();
+  assert.equal(state2.status, 'downloaded');
+  assert.equal(f2.requests.includes(serverAssetUrl(installerName)), true);
+  assert.deepEqual(fs.readFileSync(f2.cachedFile()), installer);
+});
+
+test('repair reconstructs installer differentially via blockmap Range requests and falls back cleanly on Range failure', async t => {
+  const oldBytes = Buffer.from('A'.repeat(64) + 'B'.repeat(16) + 'C'.repeat(64));
+  const newBytes = Buffer.from('A'.repeat(64) + 'X'.repeat(16) + 'C'.repeat(64));
+  const makeMap = (checksums: string[]) => gzipSync(JSON.stringify({
+    version: '2',
+    files: [{ name: 'file', offset: 0, checksums, sizes: [64, 16, 64] }],
+  }));
+  const oldMap = makeMap(['blk-a', 'blk-b', 'blk-c']);
+  const newMap = makeMap(['blk-a', 'blk-x', 'blk-c']);
+
+  const runDiffCase = async (mode: 'ok' | 'ignore-range' | 'bad-content-range' | 'corrupt-range') => {
+    const f = fixture(t);
+    const updaterCacheDir = path.join(f.root, `updater-cache-${mode}`);
+    fs.mkdirSync(updaterCacheDir);
+    fs.writeFileSync(path.join(updaterCacheDir, 'installer.exe'), oldBytes);
+    fs.writeFileSync(path.join(updaterCacheDir, 'current.blockmap'), oldMap);
+    fs.writeFileSync(path.join(updaterCacheDir, 'cove-baseline.json'), JSON.stringify({
+      schema: 1, version: '2.0.1', sha512: sha512(oldBytes), size: oldBytes.length, blockmapSha512: sha512(oldMap),
+    }));
+    const ranges: string[] = [];
+    let fullGets = 0;
+    f.intercept(async (url, init) => {
+      if (url === serverAssetUrl(manifestName)) return response(JSON.stringify(f.manifest));
+      if (url === serverAssetUrl('latest.yml')) return response(latestYmlFor(newBytes));
+      if (url === serverAssetUrl(`${installerName}.blockmap`)) return response(newMap);
+      if (url === serverAssetUrl(installerName)) {
+        const range = new Headers(init?.headers).get('range');
+        if (range) {
+          ranges.push(range);
+          if (mode === 'ignore-range') return response(newBytes);
+          if (mode === 'bad-content-range') {
+            return new Response(newBytes.subarray(64, 80), {
+              status: 206, headers: { 'content-range': `bytes 0-15/${newBytes.length}`, 'content-length': '16' },
+            });
+          }
+          if (mode === 'corrupt-range') {
+            return new Response(Buffer.from('Z'.repeat(16)), {
+              status: 206, headers: { 'content-range': `bytes 64-79/${newBytes.length}`, 'content-length': '16' },
+            });
+          }
+          return new Response(newBytes.subarray(64, 80), {
+            status: 206, headers: { 'content-range': `bytes 64-79/${newBytes.length}`, 'content-length': '16' },
+          });
+        }
+        fullGets++;
+        return response(newBytes);
+      }
+    });
+    const controller = f.create({ getUpdateServerUrl: () => serverBase, updaterCacheDir });
+    const state = await controller.downloadRepair();
+    assert.equal(state.status, 'downloaded', mode);
+    assert.deepEqual(ranges, ['bytes=64-79'], mode);
+    assert.equal(fullGets, mode === 'ok' ? 0 : 1, mode);
+    assert.deepEqual(fs.readFileSync(f.cachedFile()), newBytes, mode);
+    if (mode === 'ok') assert.match(state.message ?? '', /差分补充/);
+    assert.equal(await controller.launchRepair(), true, mode);
+    assert.equal(f.opens(), 1, mode);
+    assert.equal(f.quits(), 1, mode);
+  };
+
+  for (const mode of ['ok', 'ignore-range', 'bad-content-range', 'corrupt-range'] as const) {
+    await runDiffCase(mode);
+  }
+});
+
+test('junctioned updater cache directory is safely ignored during repair', async t => {
+  const f = fixture(t);
+  const linkedCache = path.join(f.root, 'linked-updater-cache');
+  fs.symlinkSync(f.userDataDir, linkedCache, process.platform === 'win32' ? 'junction' : 'dir');
+  const state = await f.create({ updaterCacheDir: linkedCache }).downloadRepair();
+  assert.equal(state.status, 'downloaded');
   assert.equal(fs.readFileSync(path.join(f.userDataDir, 'keep-private.txt'), 'utf8'), 'must never change');
 });

@@ -15,7 +15,7 @@ import {
   screen,
 } from "electron";
 import path from "path";
-import { cpus } from "node:os";
+import { cpus, homedir } from "node:os";
 import { AccountPasswordStore } from './account-password-store';
 import { SCREEN_FIELD_TRIALS, screenCaptureFeaturePolicy } from './screen-capture-features';
 import { nativeScreenCaptureEnabled, supportsPackedScreenCapture } from './native-screen-capture-policy';
@@ -1145,6 +1145,8 @@ app.whenReady().then(async () => {
     installRoot: path.dirname(process.execPath),
     userDataDir: app.getPath('userData'),
     cacheRoot: path.join(app.getPath('temp'), 'cove-installation-integrity'),
+    getUpdateServerUrl: () => updaterController?.getSettings().serverUrl ?? '',
+    updaterCacheDir: path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'cove-client-updater'),
     publishState: state => {
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
         mainWindow.webContents.send('cove:integrity:state', state);

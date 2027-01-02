@@ -1,11 +1,44 @@
 import { constants } from 'node:fs';
-import * as fsSync from 'node:fs';
-import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
-import { createHash } from 'node:crypto';
+import type * as nodeFsSync from 'node:fs';
+import type * as nodeFsPromises from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
+import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import type { InstallationIntegrityIssue, InstallationIntegrityState } from './integrity-state';
+import {
+  MAX_BLOCKMAP_BYTES,
+  MAX_LATEST_YML_BYTES,
+  parseBlockmapBuffer,
+  parseContentRange,
+  parseUpdateServerInstaller,
+  planDifferentialDownload,
+  resolveConfiguredUpdateServer,
+  type AssetDigest,
+  type ConfiguredUpdateServer,
+  type ParsedBlockmap,
+} from './installation-integrity-source';
+
+function loadRawFs(): { sync: typeof nodeFsSync; promises: typeof nodeFsPromises } {
+  try {
+    // Electron patches node:fs so .asar archives look like virtual directories.
+    // original-fs inspects and hashes the real on-disk archive file without ASAR virtualization.
+    const originalFs = require('original-fs') as typeof nodeFsSync & { promises: typeof nodeFsPromises };
+    if (originalFs && typeof originalFs.lstatSync === 'function' && originalFs.promises) {
+      return { sync: originalFs, promises: originalFs.promises };
+    }
+  } catch {
+    // Plain Node.js (unit tests) has no ASAR virtualization or original-fs module.
+  }
+  return {
+    sync: require('node:fs') as typeof nodeFsSync,
+    promises: require('node:fs/promises') as typeof nodeFsPromises,
+  };
+}
+
+const rawFs = loadRawFs();
+const fsSync = rawFs.sync;
+const fs = rawFs.promises;
 
 const REPOSITORY = 'LumineTraveller/Cove';
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
@@ -26,6 +59,11 @@ const RUNTIME_DIRECTORIES = new Set(['userdata', 'user-data', 'user_data', 'data
   '.git', '.aws', '.codex', '.agents', '.cove', 'appdata', 'config', 'accounts', 'settings', 'chats', 'chat',
   'voicepacks', 'soundpacks', 'sound-packs', 'dawngraphitecache', 'dawnwebgpucache', 'blob_storage', 'databases']);
 const RUNTIME_FILES = /^(?:uninstall.*\.exe|.*\.lnk|.*\.(?:log|sqlite|sqlite3|db)|(?:accounts?|settings|chats?|credentials)\.json|\.env(?:\..*)?|\.npmrc|\.pypirc)$/i;
+const FALLBACK_ELIGIBLE_CODES = new Set([
+  'NETWORK', 'TIMEOUT', 'RELEASE_UNAVAILABLE', 'INVALID_RELEASE', 'INVALID_MANIFEST',
+  'MANIFEST_DIGEST_MISMATCH', 'MANIFEST_UNAVAILABLE', 'REPAIR_PREFLIGHT_UNAVAILABLE',
+  'INSTALLER_UNAVAILABLE', 'SIZE_MISMATCH', 'INSTALLER_DIGEST_MISMATCH', 'UNTRUSTED_URL',
+]);
 
 export interface InstallationIntegrityOptions {
   isPackaged: boolean;
@@ -36,6 +74,10 @@ export interface InstallationIntegrityOptions {
   userDataDir: string;
   /** A dedicated cache, preferably under the OS temporary directory. */
   cacheRoot: string;
+  /** Optional configured HTTPS update server URL (empty = GitHub only). */
+  getUpdateServerUrl?: () => string;
+  /** Optional read-only updater cache dir for verified local baseline / blockmap diff. */
+  updaterCacheDir?: string;
   publishState(state: InstallationIntegrityState): void;
   isExternalBusy(): boolean;
   confirmInstall(): Promise<boolean>;
@@ -49,8 +91,19 @@ export interface InstallationIntegrityOptions {
 }
 
 interface ManifestFile { path: string; size: number; sha256: string }
-interface OfficialAsset { name: string; size: number; sha256: string; url: string }
-interface OfficialRelease { manifest?: OfficialAsset; installer?: OfficialAsset }
+interface OfficialAsset { name: string; size: number; digest: AssetDigest; url: string; allowedOrigin?: string }
+interface OptionalRemoteAsset { name: string; url: string; size?: number; digest?: AssetDigest; allowedOrigin?: string }
+interface OfficialRelease { manifest?: OfficialAsset; installer?: OfficialAsset; blockmap?: OptionalRemoteAsset }
+interface ResolvedReleaseData {
+  source: 'update-server' | 'github';
+  inventory: ManifestFile[];
+  installer?: OfficialAsset;
+  blockmap?: OptionalRemoteAsset;
+}
+type RepairAcquisition =
+  | { mode: 'local-cache' }
+  | { mode: 'differential'; downloadBytes: number }
+  | { mode: 'full' };
 interface Operation { controller: AbortController; previous: InstallationIntegrityState; confirmationPending?: boolean; committed?: boolean }
 interface OwnedDirectory { directory: string; directoryStat: Stats }
 interface OwnedDownload extends OwnedDirectory {
@@ -80,6 +133,16 @@ function contained(parent: string, target: string): boolean {
 function snapshot(state: InstallationIntegrityState): InstallationIntegrityState {
   return { ...state, ...(state.issues ? { issues: state.issues.map(issue => ({ ...issue })) } : {}),
     ...(state.progress ? { progress: { ...state.progress } } : {}) };
+}
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function digestBuffer(bytes: Buffer, digest: AssetDigest): string {
+  return createHash(digest.algorithm).update(bytes).digest(digest.encoding);
+}
+function canFallbackRemoteError(error: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted) return false;
+  return error instanceof IntegrityError && FALLBACK_ELIGIBLE_CODES.has(error.code);
 }
 
 /** Windows has more aliases than POSIX. Validate before any filesystem access. */
@@ -131,11 +194,15 @@ function parseManifest(bytes: Buffer, version: string): ManifestFile[] {
   });
 }
 
-function trustedUrl(value: string): URL {
+function trustedUrl(value: string, allowedOrigin?: string): URL {
   let url: URL;
   try { url = new URL(value); } catch { fail('UNTRUSTED_URL', '官方发布下载地址无效。'); }
-  if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') ||
-      url.hash || !TRUSTED_HOSTS.has(url.hostname)) {
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
+    fail('UNTRUSTED_URL', '已阻止不受信任的发布下载地址。');
+  }
+  if (allowedOrigin !== undefined) {
+    if (url.origin !== allowedOrigin) fail('UNTRUSTED_URL', '已阻止不受信任的发布下载地址。');
+  } else if ((url.port && url.port !== '443') || !TRUSTED_HOSTS.has(url.hostname)) {
     fail('UNTRUSTED_URL', '已阻止不受信任的发布下载地址。');
   }
   return url;
@@ -156,6 +223,7 @@ async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
 async function receive(
   fetchImpl: typeof fetch, initialUrl: string, signal: AbortSignal, maximum: number,
   expectedSize?: number, onChunk?: (chunk: Uint8Array, transferred: number) => Promise<void>,
+  allowedOrigin?: string,
 ): Promise<Buffer> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -163,21 +231,24 @@ async function receive(
   let timedOut = false;
   const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, onChunk ? DOWNLOAD_TIMEOUT_MS : METADATA_TIMEOUT_MS);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const headers: Record<string, string> = allowedOrigin !== undefined
+    ? { Accept: '*/*', 'Cache-Control': 'no-cache', 'User-Agent': 'Cove-installation-integrity' }
+    : { Accept: 'application/vnd.github+json', 'User-Agent': 'Cove-installation-integrity', 'X-GitHub-Api-Version': '2022-11-28' };
   try {
     abortIfNeeded(signal);
-    let url = trustedUrl(initialUrl);
+    let url = trustedUrl(initialUrl, allowedOrigin);
     let response: Response | undefined;
     for (let hop = 0; hop <= 5; hop++) {
       response = await abortable(fetchImpl(url.href, {
         method: 'GET', redirect: 'manual', signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer',
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Cove-installation-integrity', 'X-GitHub-Api-Version': '2022-11-28' },
+        headers,
       }), controller.signal);
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
       void response.body?.cancel().catch(() => {});
       const location = response.headers.get('location');
       if (hop === 5 || !location) fail('UNTRUSTED_URL', '官方发布下载重定向无效。');
       // Signed GitHub redirect queries are used only in memory, never persisted or exposed.
-      url = trustedUrl(new URL(location, url).href);
+      url = trustedUrl(new URL(location, url).href, allowedOrigin);
     }
     if (!response || response.status !== 200) {
       if (response?.status === 404) fail('RELEASE_UNAVAILABLE', '当前版本尚无可核验的官方发布。');
@@ -218,6 +289,77 @@ async function receive(
   }
 }
 
+async function receiveRange(
+  fetchImpl: typeof fetch, initialUrl: string, start: number, endInclusive: number, totalSize: number,
+  signal: AbortSignal, allowedOrigin: string | undefined, onChunk: (chunk: Uint8Array) => Promise<void>,
+): Promise<void> {
+  const expectedLength = endInclusive - start + 1;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, DOWNLOAD_TIMEOUT_MS);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const headers: Record<string, string> = {
+    Accept: '*/*',
+    'Accept-Encoding': 'identity',
+    'Cache-Control': 'no-cache',
+    'User-Agent': 'Cove-installation-integrity',
+    Range: `bytes=${start}-${endInclusive}`,
+  };
+  try {
+    abortIfNeeded(signal);
+    let url = trustedUrl(initialUrl, allowedOrigin);
+    let response: Response | undefined;
+    for (let hop = 0; hop <= 5; hop++) {
+      response = await abortable(fetchImpl(url.href, {
+        method: 'GET', redirect: 'manual', signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer',
+        headers,
+      }), controller.signal);
+      if (![301, 302, 303, 307, 308].includes(response.status)) break;
+      void response.body?.cancel().catch(() => {});
+      const location = response.headers.get('location');
+      if (hop === 5 || !location) fail('DIFFERENTIAL_UNAVAILABLE', '差分下载重定向无效。');
+      url = trustedUrl(new URL(location, url).href, allowedOrigin);
+    }
+    if (!response || response.status !== 206) {
+      void response?.body?.cancel().catch(() => {});
+      fail('DIFFERENTIAL_UNAVAILABLE', '下载源未返回分段响应。');
+    }
+    if (!parseContentRange(response.headers.get('content-range'), start, endInclusive, totalSize)) {
+      void response.body?.cancel().catch(() => {});
+      fail('DIFFERENTIAL_UNAVAILABLE', '分段响应范围与请求不一致。');
+    }
+    const length = response.headers.get('content-length');
+    if (length !== null && (!/^\d+$/.test(length) || Number(length) !== expectedLength)) {
+      void response.body?.cancel().catch(() => {});
+      fail('DIFFERENTIAL_UNAVAILABLE', '分段响应大小与请求不一致。');
+    }
+    if (!response.body) fail('DIFFERENTIAL_UNAVAILABLE', '分段响应没有可读取的内容。');
+    reader = response.body.getReader();
+    let received = 0;
+    while (true) {
+      const { done, value } = await abortable(reader.read(), controller.signal);
+      abortIfNeeded(signal);
+      if (done) break;
+      received += value.byteLength;
+      if (received > expectedLength) fail('DIFFERENTIAL_UNAVAILABLE', '分段响应超出预期大小。');
+      await onChunk(value);
+    }
+    if (received !== expectedLength) fail('DIFFERENTIAL_UNAVAILABLE', '分段响应未完整接收。');
+  } catch (error) {
+    if (timedOut) fail('DIFFERENTIAL_UNAVAILABLE', '差分下载超时。');
+    if (signal.aborted) fail('CANCELLED', '操作已取消。');
+    if (error instanceof IntegrityError) throw error;
+    fail('DIFFERENTIAL_UNAVAILABLE', '差分下载网络异常。');
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', abort);
+    controller.abort();
+    void reader?.cancel().catch(() => {});
+  }
+}
+
 async function officialRelease(fetchImpl: typeof fetch, version: string, signal: AbortSignal): Promise<OfficialRelease> {
   const bytes = await receive(fetchImpl, `https://api.github.com/repos/${REPOSITORY}/releases/tags/v${version}`, signal, MAX_JSON_BYTES);
   let release: any;
@@ -226,7 +368,7 @@ async function officialRelease(fetchImpl: typeof fetch, version: string, signal:
       !Array.isArray(release.assets) || release.assets.length > 256) {
     fail('INVALID_RELEASE', '官方发布元数据的版本或发布状态无效。');
   }
-  const asset = (name: string, maximum: number): OfficialAsset | undefined => {
+  const asset = (name: string, maximum: number, requiredDigest = true): OfficialAsset | undefined => {
     const matches = release.assets.filter((item: any) => item?.name === name);
     if (!matches.length) return undefined;
     if (matches.length !== 1) fail('INVALID_RELEASE', '官方发布包含重复附件。');
@@ -235,13 +377,80 @@ async function officialRelease(fetchImpl: typeof fetch, version: string, signal:
     const url = `https://github.com/${REPOSITORY}/releases/download/v${version}/${name}`;
     if (item.state !== 'uploaded' || !Number.isSafeInteger(item.id) || item.id <= 0 || !digest ||
         !Number.isSafeInteger(item.size) || item.size <= 0 || item.size > maximum || item.browser_download_url !== url) {
+      if (!requiredDigest) return undefined;
       fail('INVALID_RELEASE', '官方发布附件缺少可信 SHA-256 或有效下载元数据。');
     }
     trustedUrl(url);
-    return { name, size: item.size, sha256: digest[1].toLowerCase(), url };
+    return {
+      name,
+      size: item.size,
+      digest: { algorithm: 'sha256', encoding: 'hex', value: digest[1].toLowerCase() },
+      url,
+    };
   };
-  return { manifest: asset(`Cove-Integrity-${version}-win32-x64.json`, MAX_JSON_BYTES),
-    installer: asset(`Cove-Setup-${version}.exe`, MAX_INSTALLER_BYTES) };
+  return {
+    manifest: asset(`Cove-Integrity-${version}-win32-x64.json`, MAX_JSON_BYTES),
+    installer: asset(`Cove-Setup-${version}.exe`, MAX_INSTALLER_BYTES),
+    blockmap: asset(`Cove-Setup-${version}.exe.blockmap`, MAX_BLOCKMAP_BYTES, false),
+  };
+}
+
+async function resolveUpdateServerRelease(
+  fetchImpl: typeof fetch, server: ConfiguredUpdateServer, version: string, signal: AbortSignal, requireInstaller: boolean,
+): Promise<ResolvedReleaseData> {
+  const manifestUrl = `${server.baseUrl}/releases/v${version}/Cove-Integrity-${version}-win32-x64.json`;
+  const manifestBytes = await receive(fetchImpl, manifestUrl, signal, MAX_JSON_BYTES, undefined, undefined, server.origin);
+  const inventory = parseManifest(manifestBytes, version);
+  const latestYmlUrl = `${server.baseUrl}/releases/v${version}/latest.yml`;
+  try {
+    const ymlBytes = await receive(fetchImpl, latestYmlUrl, signal, MAX_LATEST_YML_BYTES, undefined, undefined, server.origin);
+    const parsed = parseUpdateServerInstaller(ymlBytes, server, version, MAX_INSTALLER_BYTES);
+    if (!parsed) fail('INVALID_RELEASE', '更新服务器安装包元数据格式或版本无效。');
+    trustedUrl(parsed.url, server.origin);
+    trustedUrl(parsed.blockmapUrl, server.origin);
+    return {
+      source: 'update-server',
+      inventory,
+      installer: { name: parsed.name, size: parsed.size, digest: parsed.digest, url: parsed.url, allowedOrigin: server.origin },
+      blockmap: { name: parsed.blockmapName, url: parsed.blockmapUrl, allowedOrigin: server.origin },
+    };
+  } catch (error) {
+    if (signal.aborted || (error instanceof IntegrityError && error.code === 'CANCELLED')) throw error;
+    if (requireInstaller) throw error;
+    // Manifest succeeded from the configured update server even if latest.yml is missing.
+    // Check GitHub only as an optional probe for installer availability without failing the check if offline.
+    let installer: OfficialAsset | undefined;
+    let blockmap: OptionalRemoteAsset | undefined;
+    try {
+      const github = await officialRelease(fetchImpl, version, signal);
+      installer = github.installer;
+      blockmap = github.blockmap;
+    } catch (githubError) {
+      if (signal.aborted || (githubError instanceof IntegrityError && githubError.code === 'CANCELLED')) throw githubError;
+    }
+    return { source: 'update-server', inventory, installer, blockmap };
+  }
+}
+
+async function resolveGithubRelease(
+  fetchImpl: typeof fetch, version: string, signal: AbortSignal, mode: 'check' | 'repair',
+): Promise<{ release: OfficialRelease; data?: ResolvedReleaseData }> {
+  const release = await officialRelease(fetchImpl, version, signal);
+  if (!release.manifest) {
+    if (mode === 'repair') {
+      fail('REPAIR_PREFLIGHT_UNAVAILABLE', '此版本缺少官方完整性清单，无法安全检查覆盖安装路径。请前往官方发布页手动恢复。');
+    }
+    return { release };
+  }
+  if (mode === 'repair' && !release.installer) {
+    fail('INSTALLER_UNAVAILABLE', '当前版本没有可验证的官方安装器，请前往官方发布页。');
+  }
+  const bytes = await receive(fetchImpl, release.manifest.url, signal, MAX_JSON_BYTES, release.manifest.size);
+  if (digestBuffer(bytes, release.manifest.digest) !== release.manifest.digest.value) {
+    fail('MANIFEST_DIGEST_MISMATCH', '官方完整性清单校验失败，请稍后重试。');
+  }
+  const inventory = parseManifest(bytes, version);
+  return { release, data: { source: 'github', inventory, installer: release.installer, blockmap: release.blockmap } };
 }
 
 /** Check every component; lstat detects Windows directory junctions as symbolic links. */
@@ -315,7 +524,10 @@ function regularFile(stat: Stats): void {
   if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) fail('UNSAFE_PATH', '文件不是安全的单链接普通文件。');
 }
 
-async function hashSafeFile(file: string, expectedSize: number, signal: AbortSignal, verifyParents: () => Promise<void>): Promise<{ sha256: string; stat: Stats }> {
+async function hashSafeFile(
+  file: string, expectedSize: number, signal: AbortSignal, verifyParents: () => Promise<void>,
+  digestSpec: { algorithm: 'sha256' | 'sha512'; encoding: 'hex' | 'base64' } = { algorithm: 'sha256', encoding: 'hex' },
+): Promise<{ digest: string; sha256: string; stat: Stats }> {
   abortIfNeeded(signal);
   await verifyParents();
   const before = await fs.lstat(file);
@@ -327,7 +539,7 @@ async function hashSafeFile(file: string, expectedSize: number, signal: AbortSig
     regularFile(opened);
     if (!unchangedFile(before, opened)) fail('UNSAFE_PATH', '核验期间文件发生变化，请重试。');
     if (opened.size !== expectedSize) fail('FILE_MODIFIED', '文件大小与官方清单不一致。');
-    const hash = createHash('sha256');
+    const hash = createHash(digestSpec.algorithm);
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     let transferred = 0;
     while (true) {
@@ -347,8 +559,48 @@ async function hashSafeFile(file: string, expectedSize: number, signal: AbortSig
         folded(await fs.realpath(file)) !== folded(path.resolve(file))) {
       fail('UNSAFE_PATH', '核验期间文件或路径发生变化，请重试。');
     }
-    return { sha256: hash.digest('hex'), stat: named };
+    const digest = hash.digest(digestSpec.encoding);
+    return { digest, sha256: digestSpec.algorithm === 'sha256' ? digest : '', stat: named };
   } finally { await handle?.close(); }
+}
+
+async function readBoundedSafeFile(file: string, maxBytes: number, signal: AbortSignal): Promise<Buffer | null> {
+  abortIfNeeded(signal);
+  let before: Stats;
+  try { before = await fs.lstat(file); } catch { return null; }
+  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > maxBytes) return null;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const opened = await handle.stat();
+    if (!unchangedFile(before, opened) || opened.size > maxBytes) return null;
+    const buffer = Buffer.allocUnsafe(opened.size);
+    let offset = 0;
+    while (offset < opened.size) {
+      abortIfNeeded(signal);
+      const read = await handle.read(buffer, offset, opened.size - offset, offset);
+      if (read.bytesRead === 0) return null;
+      offset += read.bytesRead;
+    }
+    const after = await handle.stat();
+    const named = await fs.lstat(file);
+    if (!unchangedFile(opened, after) || !unchangedFile(after, named)) return null;
+    return buffer;
+  } catch (error) {
+    if (signal.aborted || (error instanceof IntegrityError && error.code === 'CANCELLED')) throw error;
+    return null;
+  } finally { await handle?.close().catch(() => {}); }
+}
+
+async function writeFullAt(handle: FileHandle, chunk: Uint8Array, position: number, signal: AbortSignal): Promise<number> {
+  let written = 0;
+  while (written < chunk.byteLength) {
+    abortIfNeeded(signal);
+    const result = await handle.write(chunk, written, chunk.byteLength - written, position + written);
+    if (!result.bytesWritten) fail('IO_ERROR', '无法保存修复安装器。');
+    written += result.bytesWritten;
+  }
+  return position + written;
 }
 
 async function markInternetDownload(file: string): Promise<void> {
@@ -376,7 +628,8 @@ export function createInstallationIntegrityController(options: InstallationInteg
     try { userDataDir = fsSync.realpathSync.native(options.userDataDir); } catch { /* May not exist yet. */ }
     options = { ...options, userDataDir,
       installRoot: canonicalDirectorySpelling(options.installRoot),
-      cacheRoot: canonicalDirectorySpelling(options.cacheRoot) };
+      cacheRoot: canonicalDirectorySpelling(options.cacheRoot),
+      ...(options.updaterCacheDir ? { updaterCacheDir: canonicalDirectorySpelling(options.updaterCacheDir) } : {}) };
   }
   const base = { version: options.version, platform: options.platform, arch: options.arch };
   let state: InstallationIntegrityState = { ...base, status: enabled ? 'idle' : 'disabled',
@@ -440,8 +693,8 @@ export function createInstallationIntegrityController(options: InstallationInteg
     catch { /* Only the empty directory created by this operation may be removed. */ }
   };
   const verifyDownloaded = async (record: OwnedDownload, signal: AbortSignal) => {
-    const result = await hashSafeFile(record.file, record.asset.size, signal, () => verifyOwnedParents(record));
-    if (!sameFile(record.fileStat, result.stat) || result.sha256 !== record.asset.sha256) {
+    const result = await hashSafeFile(record.file, record.asset.size, signal, () => verifyOwnedParents(record), record.asset.digest);
+    if (!sameFile(record.fileStat, result.stat) || result.digest !== record.asset.digest.value) {
       fail('INSTALLER_CHANGED', '修复安装器已发生变化，请重新下载。');
     }
     return result.stat;
@@ -501,21 +754,218 @@ export function createInstallationIntegrityController(options: InstallationInteg
     }
   };
 
+  const resolveSafeUpdaterCacheDir = async (signal: AbortSignal): Promise<{ directory: string; stat: Stats } | null> => {
+    if (!options.updaterCacheDir) return null;
+    abortIfNeeded(signal);
+    const directory = path.resolve(options.updaterCacheDir);
+    if (contained(options.installRoot, directory) || contained(options.userDataDir, directory) ||
+        contained(options.cacheRoot, directory)) {
+      return null;
+    }
+    try {
+      const stat = await safeDirectory(directory);
+      return { directory, stat };
+    } catch (error) {
+      if (signal.aborted || (error instanceof IntegrityError && error.code === 'CANCELLED')) throw error;
+      return null;
+    }
+  };
+
+  const tryReuseLocalBaseline = async (
+    op: Operation, handle: FileHandle, asset: OfficialAsset, updaterCache: { directory: string; stat: Stats },
+  ): Promise<boolean> => {
+    const signal = op.controller.signal;
+    const candidates: Array<{ parent: string; file: string }> = [
+      { parent: updaterCache.directory, file: path.join(updaterCache.directory, 'installer.exe') },
+      { parent: path.join(updaterCache.directory, 'pending'), file: path.join(updaterCache.directory, 'pending', asset.name) },
+    ];
+    for (const candidate of candidates) {
+      abortIfNeeded(signal);
+      let sourceHandle: FileHandle | undefined;
+      let wroteAny = false;
+      try {
+        const parentStat = await safeDirectory(candidate.parent);
+        if (candidate.parent === updaterCache.directory && !sameFile(updaterCache.stat, parentStat)) continue;
+        const before = await fs.lstat(candidate.file);
+        if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 || before.size !== asset.size) continue;
+        sourceHandle = await fs.open(candidate.file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+        const opened = await sourceHandle.stat();
+        if (!unchangedFile(before, opened) || opened.size !== asset.size) continue;
+        const hash = createHash(asset.digest.algorithm);
+        const buffer = Buffer.allocUnsafe(1024 * 1024);
+        let transferred = 0;
+        let lastProgress = 0;
+        while (transferred < asset.size) {
+          abortIfNeeded(signal);
+          const read = await sourceHandle.read(buffer, 0, Math.min(buffer.length, asset.size - transferred), transferred);
+          if (read.bytesRead === 0) break;
+          const slice = buffer.subarray(0, read.bytesRead);
+          hash.update(slice);
+          wroteAny = true;
+          await writeFullAt(handle, slice, transferred, signal);
+          transferred += read.bytesRead;
+          if (current(op) && (Date.now() - lastProgress >= 100 || transferred === asset.size)) {
+            lastProgress = Date.now();
+            publish({ ...base, status: 'downloading', repairAvailable: true,
+              progress: { transferred, total: asset.size, percent: Math.floor(transferred * 100 / asset.size) } });
+          }
+        }
+        const after = await sourceHandle.stat();
+        const named = await fs.lstat(candidate.file);
+        if (transferred === asset.size && unchangedFile(opened, after) && unchangedFile(after, named) &&
+            hash.digest(asset.digest.encoding) === asset.digest.value) {
+          return true;
+        }
+      } catch (error) {
+        if (signal.aborted || (error instanceof IntegrityError && error.code === 'CANCELLED')) throw error;
+      } finally {
+        await sourceHandle?.close().catch(() => {});
+      }
+      if (wroteAny) await handle.truncate(0);
+    }
+    return false;
+  };
+
+  const readMatchingLocalBlockmap = async (
+    updaterCache: { directory: string; stat: Stats }, oldInstallerSize: number, signal: AbortSignal,
+  ): Promise<ParsedBlockmap | null> => {
+    const orderedCandidates: Array<{ mapFile: string; expectedSha512?: string }> = [];
+    for (const [identityFile, mapFile] of [['cove-baseline.json', 'current.blockmap'], ['cove-next-baseline.json', 'cove-next.blockmap']] as const) {
+      const data = await readBoundedSafeFile(path.join(updaterCache.directory, identityFile), 16_384, signal);
+      if (!data) continue;
+      try {
+        const record = JSON.parse(data.toString('utf8'));
+        if (record?.schema === 1 && record?.size === oldInstallerSize && typeof record?.blockmapSha512 === 'string') {
+          orderedCandidates.push({ mapFile, expectedSha512: record.blockmapSha512 });
+        }
+      } catch { /* Ignore corrupt local baseline identity; try fallback candidates. */ }
+    }
+    orderedCandidates.push({ mapFile: 'current.blockmap' }, { mapFile: 'cove-next.blockmap' });
+    const seen = new Set<string>();
+    for (const candidate of orderedCandidates) {
+      const key = `${candidate.mapFile}:${candidate.expectedSha512 ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const bytes = await readBoundedSafeFile(path.join(updaterCache.directory, candidate.mapFile), MAX_BLOCKMAP_BYTES, signal);
+      if (!bytes) continue;
+      if (candidate.expectedSha512 && createHash('sha512').update(bytes).digest('base64') !== candidate.expectedSha512) continue;
+      const parsed = parseBlockmapBuffer(bytes, oldInstallerSize);
+      if (parsed) return parsed;
+    }
+    return null;
+  };
+
+  const tryDifferentialDownload = async (
+    op: Operation, handle: FileHandle, asset: OfficialAsset, blockmap: OptionalRemoteAsset | undefined,
+    updaterCache: { directory: string; stat: Stats },
+  ): Promise<{ downloadBytes: number } | null> => {
+    if (!blockmap) return null;
+    const signal = op.controller.signal;
+    const oldInstallerPath = path.join(updaterCache.directory, 'installer.exe');
+    let oldHandle: FileHandle | undefined;
+    let wroteAny = false;
+    try {
+      const dirStat = await safeDirectory(updaterCache.directory);
+      if (!sameFile(updaterCache.stat, dirStat)) return null;
+      const before = await fs.lstat(oldInstallerPath);
+      if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1 ||
+          before.size <= 0 || before.size > MAX_INSTALLER_BYTES) {
+        return null;
+      }
+      const oldMap = await readMatchingLocalBlockmap(updaterCache, before.size, signal);
+      if (!oldMap) return null;
+      const newMapBytes = await receive(
+        fetchImpl, blockmap.url, signal, MAX_BLOCKMAP_BYTES, blockmap.size, undefined, blockmap.allowedOrigin,
+      );
+      if (blockmap.digest && digestBuffer(newMapBytes, blockmap.digest) !== blockmap.digest.value) return null;
+      const newMap = parseBlockmapBuffer(newMapBytes, asset.size);
+      if (!newMap) return null;
+      const plan = planDifferentialDownload(oldMap, newMap);
+      if (!plan) return null;
+      oldHandle = await fs.open(oldInstallerPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      const opened = await oldHandle.stat();
+      if (!unchangedFile(before, opened) || opened.size !== oldMap.totalSize) return null;
+      const hash = createHash(asset.digest.algorithm);
+      const copyBuffer = Buffer.allocUnsafe(1024 * 1024);
+      let writeOffset = 0;
+      let downloadedBytes = 0;
+      let lastProgress = 0;
+      const reportDiffProgress = (force = false) => {
+        if (!current(op) || plan.downloadBytes <= 0) return;
+        if (force || Date.now() - lastProgress >= 100 || downloadedBytes === plan.downloadBytes) {
+          lastProgress = Date.now();
+          publish({ ...base, status: 'downloading', repairAvailable: true,
+            progress: { transferred: downloadedBytes, total: plan.downloadBytes,
+              percent: Math.floor(downloadedBytes * 100 / plan.downloadBytes) } });
+        }
+      };
+      for (const step of plan.ops) {
+        abortIfNeeded(signal);
+        if (step.kind === 'copy') {
+          let readPos = step.start;
+          while (readPos < step.end) {
+            abortIfNeeded(signal);
+            const read = await oldHandle.read(copyBuffer, 0, Math.min(copyBuffer.length, step.end - readPos), readPos);
+            if (read.bytesRead === 0) fail('DIFFERENTIAL_UNAVAILABLE', '本地基准文件读取提前结束。');
+            const slice = copyBuffer.subarray(0, read.bytesRead);
+            hash.update(slice);
+            wroteAny = true;
+            writeOffset = await writeFullAt(handle, slice, writeOffset, signal);
+            readPos += read.bytesRead;
+          }
+        } else {
+          await receiveRange(fetchImpl, asset.url, step.start, step.end - 1, asset.size, signal, asset.allowedOrigin, async chunk => {
+            abortIfNeeded(signal);
+            hash.update(chunk);
+            wroteAny = true;
+            writeOffset = await writeFullAt(handle, chunk, writeOffset, signal);
+            downloadedBytes += chunk.byteLength;
+            reportDiffProgress();
+          });
+        }
+      }
+      const after = await oldHandle.stat();
+      const named = await fs.lstat(oldInstallerPath);
+      if (writeOffset === asset.size && unchangedFile(opened, after) && unchangedFile(after, named) &&
+          hash.digest(asset.digest.encoding) === asset.digest.value) {
+        reportDiffProgress(true);
+        return { downloadBytes: plan.downloadBytes };
+      }
+    } catch (error) {
+      if (signal.aborted || (error instanceof IntegrityError && error.code === 'CANCELLED')) throw error;
+    } finally {
+      await oldHandle?.close().catch(() => {});
+    }
+    if (wroteAny) await handle.truncate(0);
+    return null;
+  };
+
   async function checkNow(): Promise<InstallationIntegrityState> {
     const op = begin('checking');
     if (!op) return getState();
     let repairAvailable = false;
     try {
-      const release = await officialRelease(fetchImpl, options.version, op.controller.signal);
-      repairAvailable = !!release.installer;
-      if (!release.manifest) {
-        if (current(op)) publish({ ...base, status: 'unavailable', repairAvailable: false,
-          errorCode: 'MANIFEST_UNAVAILABLE', message: '此版本未发布官方完整性清单，无法核验或安全启动覆盖安装。请前往官方发布页手动恢复。' });
-        return getState();
+      const server = resolveConfiguredUpdateServer(options.getUpdateServerUrl);
+      let resolved: ResolvedReleaseData | undefined;
+      if (server) {
+        try {
+          resolved = await resolveUpdateServerRelease(fetchImpl, server, options.version, op.controller.signal, false);
+        } catch (error) {
+          if (!canFallbackRemoteError(error, op.controller.signal)) throw error;
+        }
       }
-      const bytes = await receive(fetchImpl, release.manifest.url, op.controller.signal, MAX_JSON_BYTES, release.manifest.size);
-      if (createHash('sha256').update(bytes).digest('hex') !== release.manifest.sha256) fail('MANIFEST_DIGEST_MISMATCH', '官方完整性清单校验失败，请稍后重试。');
-      const files = parseManifest(bytes, options.version);
+      if (!resolved) {
+        const github = await resolveGithubRelease(fetchImpl, options.version, op.controller.signal, 'check');
+        repairAvailable = !!github.release.installer;
+        if (!github.data) {
+          if (current(op)) publish({ ...base, status: 'unavailable', repairAvailable: false,
+            errorCode: 'MANIFEST_UNAVAILABLE', message: '此版本未发布官方完整性清单，无法核验或安全启动覆盖安装。请前往官方发布页手动恢复。' });
+          return getState();
+        }
+        resolved = github.data;
+      }
+      repairAvailable = !!resolved.installer;
+      const files = resolved.inventory;
       const root = path.resolve(options.installRoot);
       if (contained(options.userDataDir, root)) fail('UNSAFE_PATH', '安装目录与用户数据目录重叠，无法安全核验。');
       const rootStat = await safeDirectory(root);
@@ -551,14 +1001,17 @@ export function createInstallationIntegrityController(options: InstallationInteg
         }
         if (current(op)) publish({ ...base, status: 'checking', repairAvailable, checkedFiles: index + 1, totalFiles: files.length, issueCount, issues });
       }
+      const healthyMessage = resolved.source === 'update-server'
+        ? '已通过更新服务器核验，安装文件与当前版本的完整性清单一致。'
+        : '安装文件与当前版本的官方完整性清单一致。';
       if (current(op)) publish({ ...base, status: damaged ? 'damaged' : unreadable ? 'unavailable' : 'healthy', repairAvailable,
         checkedAt: Date.now(), checkedFiles: files.length, totalFiles: files.length, issueCount, issues,
         ...(unreadable ? { errorCode: 'UNREADABLE_FILES' } : {}),
         message: damaged ? repairAvailable
-          ? '部分安装文件缺失或被修改。可使用同版本官方安装器覆盖安装。'
+          ? '部分安装文件缺失或被修改。可下载同版本官方安装器（优先复用本地缓存或差分补充），退出后覆盖安装。'
           : '安装文件存在异常或不安全的映射，无法自动覆盖安装。请前往官方发布页手动恢复。'
           : unreadable ? '部分安装文件无法读取，尚不能判断安装是否完整。请检查文件权限后重试。'
-            : '安装文件与当前版本的官方完整性清单一致。' });
+            : healthyMessage });
     } catch (error) { report(op, error, 'unavailable', repairAvailable && !(error instanceof IntegrityError && error.code === 'UNSAFE_PATH')); }
     finally { finish(op); }
     return getState();
@@ -567,88 +1020,118 @@ export function createInstallationIntegrityController(options: InstallationInteg
   async function downloadRepair(): Promise<InstallationIntegrityState> {
     const op = begin('downloading');
     if (!op) return getState();
-    let record: OwnedDownload | undefined;
-    let ownedDirectory: OwnedDirectory | undefined;
-    let handle: FileHandle | undefined;
-    let retained = false;
     let repairAvailable = false;
-    try {
-      const release = await officialRelease(fetchImpl, options.version, op.controller.signal);
-      if (!release.manifest) fail('REPAIR_PREFLIGHT_UNAVAILABLE', '此版本缺少官方完整性清单，无法安全检查覆盖安装路径。请前往官方发布页手动恢复。');
-      if (!release.installer) fail('INSTALLER_UNAVAILABLE', '当前版本没有可验证的官方安装器，请前往官方发布页。');
-      const manifestBytes = await receive(fetchImpl, release.manifest.url, op.controller.signal, MAX_JSON_BYTES, release.manifest.size);
-      if (createHash('sha256').update(manifestBytes).digest('hex') !== release.manifest.sha256) fail('MANIFEST_DIGEST_MISMATCH', '官方完整性清单校验失败，请稍后重试。');
-      const inventory = parseManifest(manifestBytes, options.version);
-      abortIfNeeded(op.controller.signal);
-      const installRootStat = verifyRepairDestination(inventory);
-      repairAvailable = true;
-      abortIfNeeded(op.controller.signal);
-      const cacheRoot = path.resolve(options.cacheRoot);
-      if (contained(options.installRoot, cacheRoot) || contained(options.userDataDir, cacheRoot)) {
-        fail('UNSAFE_PATH', '修复缓存必须位于安装目录和用户资料目录之外。');
-      }
-      await safeDirectory(path.dirname(cacheRoot));
-      abortIfNeeded(op.controller.signal);
-      try { await fs.mkdir(cacheRoot, { mode: 0o700 }); }
-      catch (error) { if (errorCode(error) !== 'EEXIST') throw error; }
-      abortIfNeeded(op.controller.signal);
-      await safeDirectory(cacheRoot);
-      abortIfNeeded(op.controller.signal);
-      const directory = await fs.mkdtemp(path.join(path.resolve(options.cacheRoot), 'repair-'));
-      // Record ownership synchronously before the next cancellable await.
-      ownedDirectory = { directory, directoryStat: fsSync.lstatSync(directory) };
-      abortIfNeeded(op.controller.signal);
-      await verifyOwnedParents(ownedDirectory);
-      abortIfNeeded(op.controller.signal);
-      const file = path.join(directory, release.installer.name);
-      handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
-      record = { ...ownedDirectory, file, fileStat: fsSync.fstatSync(handle.fd), asset: release.installer, inventory, installRootStat };
-      abortIfNeeded(op.controller.signal);
-      regularFile(record.fileStat);
-      const hash = createHash('sha256');
-      let lastProgress = 0;
-      await receive(fetchImpl, release.installer.url, op.controller.signal, MAX_INSTALLER_BYTES, release.installer.size, async (chunk, transferred) => {
+    const server = resolveConfiguredUpdateServer(options.getUpdateServerUrl);
+    const attemptSource = async (sourceKind: 'update-server' | 'github'): Promise<void> => {
+      let record: OwnedDownload | undefined;
+      let ownedDirectory: OwnedDirectory | undefined;
+      let handle: FileHandle | undefined;
+      let retained = false;
+      try {
+        const resolved = sourceKind === 'update-server'
+          ? await resolveUpdateServerRelease(fetchImpl, server!, options.version, op.controller.signal, true)
+          : (await resolveGithubRelease(fetchImpl, options.version, op.controller.signal, 'repair')).data!;
+        if (!resolved.installer) fail('INSTALLER_UNAVAILABLE', '当前版本没有可验证的官方安装器，请前往官方发布页。');
+        const installer = resolved.installer;
+        const inventory = resolved.inventory;
         abortIfNeeded(op.controller.signal);
-        hash.update(chunk);
-        let written = 0;
-        while (written < chunk.byteLength) {
-          abortIfNeeded(op.controller.signal);
-          const result = await handle!.write(chunk, written, chunk.byteLength - written);
-          if (!result.bytesWritten) fail('IO_ERROR', '无法保存修复安装器。');
-          written += result.bytesWritten;
+        const installRootStat = verifyRepairDestination(inventory);
+        repairAvailable = true;
+        abortIfNeeded(op.controller.signal);
+        const cacheRoot = path.resolve(options.cacheRoot);
+        if (contained(options.installRoot, cacheRoot) || contained(options.userDataDir, cacheRoot)) {
+          fail('UNSAFE_PATH', '修复缓存必须位于安装目录和用户资料目录之外。');
         }
-        if (current(op) && (Date.now() - lastProgress >= 100 || transferred === release.installer!.size)) {
-          lastProgress = Date.now();
-          publish({ ...base, status: 'downloading', repairAvailable: true,
-            progress: { transferred, total: release.installer!.size, percent: Math.floor(transferred * 100 / release.installer!.size) } });
+        await safeDirectory(path.dirname(cacheRoot));
+        abortIfNeeded(op.controller.signal);
+        try { await fs.mkdir(cacheRoot, { mode: 0o700 }); }
+        catch (error) { if (errorCode(error) !== 'EEXIST') throw error; }
+        abortIfNeeded(op.controller.signal);
+        await safeDirectory(cacheRoot);
+        abortIfNeeded(op.controller.signal);
+        const directory = await fs.mkdtemp(path.join(path.resolve(options.cacheRoot), 'repair-'));
+        // Record ownership synchronously before the next cancellable await.
+        ownedDirectory = { directory, directoryStat: fsSync.lstatSync(directory) };
+        abortIfNeeded(op.controller.signal);
+        await verifyOwnedParents(ownedDirectory);
+        abortIfNeeded(op.controller.signal);
+        const file = path.join(directory, installer.name);
+        handle = await fs.open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
+        record = { ...ownedDirectory, file, fileStat: fsSync.fstatSync(handle.fd), asset: installer, inventory, installRootStat };
+        abortIfNeeded(op.controller.signal);
+        regularFile(record.fileStat);
+
+        let acquisition: RepairAcquisition | undefined;
+        const updaterCache = await resolveSafeUpdaterCacheDir(op.controller.signal);
+        if (updaterCache && await tryReuseLocalBaseline(op, handle, installer, updaterCache)) {
+          acquisition = { mode: 'local-cache' };
         }
-      });
-      if (hash.digest('hex') !== release.installer.sha256) fail('INSTALLER_DIGEST_MISMATCH', '官方安装器 SHA-256 校验失败，请重新下载。');
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await verifyDownloaded(record, op.controller.signal);
-      abortIfNeeded(op.controller.signal);
-      try { await (options.markDownloadedFile ?? markInternetDownload)(record.file); }
-      catch { fail('MOTW_FAILED', '无法保留 Windows 下载安全标记。请在浏览器中打开官方发布页下载安装器。'); }
-      abortIfNeeded(op.controller.signal);
-      await verifyDownloaded(record, op.controller.signal);
-      abortIfNeeded(op.controller.signal);
-      if (current(op)) {
-        const previous = downloaded;
-        downloaded = record;
-        retained = true;
-        publish({ ...base, status: 'downloaded', repairAvailable: true,
-          message: '同版本官方安装器已下载并验证。覆盖安装前仍需确认，完成后请重启并再次检查。' });
-        if (previous) cleanup(previous);
+        if (!acquisition && updaterCache) {
+          const diff = await tryDifferentialDownload(op, handle, installer, resolved.blockmap, updaterCache);
+          if (diff) acquisition = { mode: 'differential', downloadBytes: diff.downloadBytes };
+        }
+        if (!acquisition) {
+          const hash = createHash(installer.digest.algorithm);
+          let writeOffset = 0;
+          let lastProgress = 0;
+          await receive(fetchImpl, installer.url, op.controller.signal, MAX_INSTALLER_BYTES, installer.size, async (chunk, transferred) => {
+            abortIfNeeded(op.controller.signal);
+            hash.update(chunk);
+            writeOffset = await writeFullAt(handle!, chunk, writeOffset, op.controller.signal);
+            if (current(op) && (Date.now() - lastProgress >= 100 || transferred === installer.size)) {
+              lastProgress = Date.now();
+              publish({ ...base, status: 'downloading', repairAvailable: true,
+                progress: { transferred, total: installer.size, percent: Math.floor(transferred * 100 / installer.size) } });
+            }
+          }, installer.allowedOrigin);
+          if (hash.digest(installer.digest.encoding) !== installer.digest.value) {
+            fail('INSTALLER_DIGEST_MISMATCH', '官方安装器校验失败，请重新下载。');
+          }
+          acquisition = { mode: 'full' };
+        }
+
+        await handle.sync();
+        await handle.close();
+        handle = undefined;
+        await verifyDownloaded(record, op.controller.signal);
+        abortIfNeeded(op.controller.signal);
+        try { await (options.markDownloadedFile ?? markInternetDownload)(record.file); }
+        catch { fail('MOTW_FAILED', '无法保留 Windows 下载安全标记。请在浏览器中打开官方发布页下载安装器。'); }
+        abortIfNeeded(op.controller.signal);
+        await verifyDownloaded(record, op.controller.signal);
+        abortIfNeeded(op.controller.signal);
+        if (current(op)) {
+          const previous = downloaded;
+          downloaded = record;
+          retained = true;
+          const message = acquisition.mode === 'local-cache'
+            ? '已校验并复用本地缓存的同版本官方安装器（无需重新下载）。覆盖安装前仍需确认，完成后请重启并再次检查。'
+            : acquisition.mode === 'differential'
+              ? `已通过差分补充完成同版本官方安装器校验（实际下载 ${formatMegabytes(acquisition.downloadBytes)} / 完整包 ${formatMegabytes(installer.size)}）。覆盖安装前仍需确认，完成后请重启并再次检查。`
+              : sourceKind === 'update-server'
+                ? '已通过更新服务器下载并验证同版本官方安装器。覆盖安装前仍需确认，完成后请重启并再次检查。'
+                : '同版本官方安装器已下载并验证。覆盖安装前仍需确认，完成后请重启并再次检查。';
+          publish({ ...base, status: 'downloaded', repairAvailable: true, message });
+          if (previous) cleanup(previous);
+        }
+      } finally {
+        await handle?.close().catch(() => {});
+        if (record && !retained) cleanup(record);
+        else if (ownedDirectory && !retained) cleanupDirectory(ownedDirectory);
       }
+    };
+    try {
+      if (server) {
+        try {
+          await attemptSource('update-server');
+          return getState();
+        } catch (error) {
+          if (!canFallbackRemoteError(error, op.controller.signal)) throw error;
+        }
+      }
+      await attemptSource('github');
     } catch (error) { report(op, error, 'error', repairAvailable); }
-    finally {
-      await handle?.close().catch(() => {});
-      if (record && !retained) cleanup(record);
-      else if (ownedDirectory && !retained) cleanupDirectory(ownedDirectory);
-      finish(op);
-    }
+    finally { finish(op); }
     return getState();
   }
 
