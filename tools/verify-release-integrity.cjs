@@ -5,7 +5,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const Module = require('node:module');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
@@ -116,11 +115,6 @@ async function main() {
   assert.equal(packed.name, 'cove-client');
   assert.equal(packed.version, version);
   assert.equal(packed.coveBuildFlavor, undefined);
-  const code = asar.extractFile(archive, path.normalize('dist-electron/installation-integrity.js')).toString('utf8');
-  const loaded = new Module(path.join(runtime, 'packaged-integrity-under-test.cjs'), module);
-  loaded.filename = path.join(runtime, 'packaged-integrity-under-test.cjs');
-  loaded.paths = module.paths;
-  loaded._compile(code, loaded.filename);
   const manifestBytes = fs.readFileSync(manifestFile);
   const manifest = JSON.parse(manifestBytes);
   for (const required of ['Cove.exe', 'resources/app.asar', 'resources/elevate.exe',
@@ -129,30 +123,44 @@ async function main() {
     'resources/native-screen-capture-helper.exe', 'resources/native-screen-handles.node']) {
     assert(manifest.files.some(file => file.path === required), required);
   }
-  const requests = [];
-  const controller = loaded.exports.createInstallationIntegrityController({
-    isPackaged: true, platform: 'win32', arch: 'x64', version, installRoot: payloadRoot,
-    userDataDir: path.join(runtime, 'unused-user-profile'), cacheRoot: path.join(runtime, 'unused-repair-cache'),
-    publishState() {}, isExternalBusy: () => false,
-    fetchImpl: async url => {
-      requests.push(String(url));
-      // The API bytes and file hashes were validated by the caller. This offline
-      // payload check emulates publication; it never trusts a draft in production.
-      if (url === `https://api.github.com/repos/LumineTraveller/Cove/releases/tags/v${version}`) return new Response(JSON.stringify({ ...release, draft: false,
-        assets: release.assets.map(asset => ({ ...asset, browser_download_url: `https://github.com/LumineTraveller/Cove/releases/download/v${version}/${asset.name}` })) }));
-      if (url === `https://github.com/LumineTraveller/Cove/releases/download/v${version}/${manifestName}`) return new Response(manifestBytes);
-      throw new Error('No other network request is permitted');
-    },
-    confirmInstall: async () => { throw new Error('No repair confirmation permitted'); },
-    openInstaller: async () => { throw new Error('No installer execution permitted'); },
-    quit: () => { throw new Error('No application exit permitted'); },
-  });
-  const state = await controller.checkNow();
-  assert.equal(state.status, 'healthy', JSON.stringify(state));
-  assert.equal(state.issueCount, 0);
-  assert.equal(state.checkedFiles, manifest.files.length);
-  assert.equal(requests.length, 2);
-  controller.dispose();
+  const extractedAsar = fs.mkdtempSync(path.join(runtime, 'asar-'));
+  assert(path.resolve(extractedAsar).startsWith(path.resolve(runtime) + path.sep));
+  let state;
+  try {
+    asar.extractAll(archive, extractedAsar);
+    const loaded = require(path.join(extractedAsar, 'dist-electron', 'installation-integrity.js'));
+    const requests = [];
+    const controller = loaded.createInstallationIntegrityController({
+      isPackaged: true, platform: 'win32', arch: 'x64', version, installRoot: payloadRoot,
+      userDataDir: path.join(runtime, 'unused-user-profile'), cacheRoot: path.join(runtime, 'unused-repair-cache'),
+      publishState() {}, isExternalBusy: () => false,
+      fetchImpl: async url => {
+        requests.push(String(url));
+        // The API bytes and file hashes were validated by the caller. This offline
+        // payload check emulates publication; it never trusts a draft in production.
+        if (url === `https://api.github.com/repos/LumineTraveller/Cove/releases/tags/v${version}`) return new Response(JSON.stringify({ ...release, draft: false,
+          assets: release.assets.map(asset => ({ ...asset, browser_download_url: `https://github.com/LumineTraveller/Cove/releases/download/v${version}/${asset.name}` })) }));
+        if (url === `https://github.com/LumineTraveller/Cove/releases/download/v${version}/${manifestName}`) return new Response(manifestBytes);
+        throw new Error('No other network request is permitted');
+      },
+      confirmInstall: async () => { throw new Error('No repair confirmation permitted'); },
+      openInstaller: async () => { throw new Error('No installer execution permitted'); },
+      quit: () => { throw new Error('No application exit permitted'); },
+    });
+    try {
+      state = await controller.checkNow();
+      assert.equal(state.status, 'healthy', JSON.stringify(state));
+      assert.equal(state.issueCount, 0);
+      assert.equal(state.checkedFiles, manifest.files.length);
+      assert.equal(requests.length, 2);
+    } finally {
+      controller.dispose();
+    }
+  } finally {
+    asar.uncache(archive);
+    assert(path.dirname(extractedAsar) === runtime && path.basename(extractedAsar).startsWith('asar-'));
+    fs.rmSync(extractedAsar, { recursive: true, force: true });
+  }
   report.status = 'passed';
   report.managedFiles = state.checkedFiles;
   report.packagedCoreMatchedActualPayload = true;
