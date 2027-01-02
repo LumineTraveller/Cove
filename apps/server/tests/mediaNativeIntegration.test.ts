@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { Server, type Socket as ServerSocket } from 'socket.io';
 import { io as connect } from 'socket.io-client';
 import { createWorker, type types as T } from 'mediasoup';
-import { createPeer, openMediaListener, peers, removePeer } from '../src/features/media/ms';
+import { createPeer, openMediaListener, peers, removePeer, workerRtcPortRange } from '../src/features/media/ms';
 import { registerMediaSocketHandlers } from '../src/features/media/socketHandlers';
 import { createMediaService } from '../src/features/media/mediaService';
 import { createVoiceService } from '../src/features/voice/voiceService';
@@ -54,6 +54,18 @@ test('one shared media listener absorbs large UDP frames and only retries a reje
     async createWebRtcServer() { binds++; throw new Error('address already in use'); },
   }), /address already in use/);
   assert.equal(binds, 1);
+});
+
+test('worker RTC port range stays within 16-bit bounds and avoids the shared media port', () => {
+  assert.deepEqual(workerRtcPortRange(40000), { rtcMinPort: 40001, rtcMaxPort: 40200 });
+  assert.deepEqual(workerRtcPortRange(65335), { rtcMinPort: 65336, rtcMaxPort: 65535 });
+  assert.deepEqual(workerRtcPortRange(65336), { rtcMinPort: 65136, rtcMaxPort: 65335 });
+  assert.deepEqual(workerRtcPortRange(65535), { rtcMinPort: 65335, rtcMaxPort: 65534 });
+  for (const port of [40000, 65335, 65336, 65400, 65535]) {
+    const { rtcMinPort, rtcMaxPort } = workerRtcPortRange(port);
+    assert.ok(rtcMinPort >= 1024 && rtcMinPort <= rtcMaxPort && rtcMaxPort <= 65535);
+    assert.ok(port < rtcMinPort || port > rtcMaxPort);
+  }
 });
 
 for (const separate of [false, true])

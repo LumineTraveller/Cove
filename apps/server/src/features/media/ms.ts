@@ -85,12 +85,20 @@ export async function openMediaListener(
   }
 }
 
+export function workerRtcPortRange(mediaPort: number): { rtcMinPort: number; rtcMaxPort: number } {
+  if (mediaPort + 200 <= 65535) {
+    return { rtcMinPort: mediaPort + 1, rtcMaxPort: mediaPort + 200 };
+  }
+  return { rtcMinPort: Math.max(1024, mediaPort - 200), rtcMaxPort: Math.max(1024, mediaPort - 1) };
+}
+
 export async function initMediasoup() {
   if (worker && !worker.closed) return;
+  const { rtcMinPort, rtcMaxPort } = workerRtcPortRange(MS_PORT);
   worker = await openScreenWorker({
     logLevel: 'warn',
-    rtcMinPort: MS_PORT + 1,
-    rtcMaxPort: MS_PORT + 200,
+    rtcMinPort,
+    rtcMaxPort,
   });
   if (process.env.COVE_NETWORK_PROFILE) {
     console.log(`[network-lab] active=${process.env.COVE_NETWORK_PROFILE} pacing=${process.env.COVE_MEDIA_PACING ?? 'off'} pid=${worker.pid} binary=${process.env.MEDIASOUP_WORKER_BIN ?? 'upstream'}`);
